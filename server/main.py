@@ -41,8 +41,11 @@ ESP32-S3-EYE 真实传感数据接收与存储服务（Web 平台端，FastAPI�
   查询/管理接口：GET /api/v1/photos（列表）· GET /api/v1/photos/{id}（JPEG 字节）
   · DELETE /api/v1/photos/{id}（删库行 + 删文件）。
   隐私保留：照片默认只留 SENSOR_PHOTO_RETENTION_DAYS 天（默认 7，<=0 关闭），且每台设备
-  至少保留最近 SENSOR_PHOTO_MIN_KEEP 张（默认 10）。列表 / 取图 / health / 上传成功时
-  惰性清理超期照片（库行与磁盘 JPEG 一起删），POST /api/v1/photos/cleanup 可手动清一次。
+  至少保留最近 SENSOR_PHOTO_MIN_KEEP 张（默认 10）；超过 SENSOR_PHOTO_MAX_AGE_DAYS 天
+  （默认 30）无条件失效。列表 / 取图 / health / 上传成功时惰性清理，另有常驻线程每
+  SENSOR_PHOTO_CLEANUP_INTERVAL_S 秒（默认 3600）清一次：磁盘 JPEG 删除、库行转
+  purged_at 失效墓碑（画廊显示「已失效」留历史），DELETE 才彻底抹掉库行。
+  POST /api/v1/photos/cleanup 可手动清一次。
 
 摄像头实时直播（live camera）—— 对应板端长按 Button A 的「实时画面」：
   * 板端侧：长按 Button A 开启后，live_stream_task 循环「拍一帧 JPEG → POST /api/v1/live」
@@ -191,11 +194,15 @@ PHOTO_ID_RE = re.compile(r"^\d{1,18}$")
 
 # 隐私保留：照片只在服务器上留一段时间（默认 7 天，<=0 表示关闭自动清理），
 # 且**每台设备至少保留最近 N 张** —— 即使全部超期也不会把画廊清空。
-# 清理由读路径（列表 / 取图 / health）与上传成功后**惰性触发**，不引入后台线程：
-# 与 tasks、events 的超时判定同一套模式（uvicorn reload / 多 worker 下后台线程会
-# 互相打架，惰性清理天然重启自洽）。删的是「库行 + 磁盘 JPEG」两处，缺一不可。
+# 清理由读路径（列表 / 取图 / health）与上传成功后惰性触发，另加一条常驻定时线程
+# 兜底：没有任何请求的安静服务上惰性清理永远不跑，老照片就永远删不掉。
+# 删除动作幂等（第二遍删不到东西、文件缺失只记日志），多 worker / reload 下
+# 各跑各的循环也不破坏正确性。删的是「库行 + 磁盘 JPEG」两处，缺一不可。
 PHOTO_RETENTION_DAYS = float(os.environ.get("SENSOR_PHOTO_RETENTION_DAYS", "7"))
 PHOTO_RETENTION_MIN_KEEP = int(os.environ.get("SENSOR_PHOTO_MIN_KEEP", "10"))
+# 硬上限：超过即无条件删（含最少保留豁免内的老照片），0 = 关闭。
+PHOTO_MAX_AGE_DAYS = float(os.environ.get("SENSOR_PHOTO_MAX_AGE_DAYS", "30"))
+PHOTO_CLEANUP_INTERVAL_S = float(os.environ.get("SENSOR_PHOTO_CLEANUP_INTERVAL_S", "3600"))
 
 # 数据采集历史（GET /api/v1/uploads*）：uploads 一行 = 一批采集数据
 # （周期上报一批 / 手动采集一批）。/api/v1/latest 只回答「最近一批」，
@@ -313,6 +320,8 @@ async def _lifespan(app: FastAPI):
     init_db 定义在文件下方：函数体在 startup 时才执行，前向引用没问题。
     """
     init_db()
+    threading.Thread(target=_photo_cleanup_loop, daemon=True,
+                     name="photo-retention").start()
     yield
 
 
@@ -327,6 +336,19 @@ app = FastAPI(
 _UI_DIR = os.path.join(_BASE_DIR, "static")
 os.makedirs(_UI_DIR, exist_ok=True)
 app.mount("/ui", StaticFiles(directory=_UI_DIR, html=True), name="ui")
+
+
+@app.middleware("http")
+async def _ui_no_store(request, call_next):
+    """/ui 静态资源 no-store：服务端升级后浏览器必须立刻拿到新 app.js。
+
+    StaticFiles 只发 Last-Modified/ETag，浏览器按启发式新鲜度缓存，窗口内
+    连复验请求都不发，页面会继续跑旧 JS（无头验收里表现为断言到旧 DOM）。
+    """
+    response = await call_next(request)
+    if request.url.path.startswith("/ui"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 # ---------------------------------------------------------------------------
 # AI Agent 路由（自然语言 → 意图 → 受限工具调用）
@@ -529,19 +551,34 @@ def _migrate_photos_index(conn):
       * 没有重复行 → 建唯一索引，并顺手删掉被它完全覆盖的普通索引。
     """
     dup = conn.execute(
-        "SELECT request_id FROM photos WHERE request_id IS NOT NULL"
+        "SELECT request_id FROM photos"
+        " WHERE request_id IS NOT NULL AND purged_at IS NULL"
         " GROUP BY request_id HAVING COUNT(*) > 1 LIMIT 1"
     ).fetchone()
     if dup is not None:
         print(f"[sensor-server] photos: request_id={dup['request_id']!r} 存在重复行，"
               "跳过唯一索引（去重后可自动创建）")
         return
+    # 失效行不参与唯一性：同一 request_id 的照片失效后允许重新上传入库
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_photos_request_uq"
-        " ON photos (request_id) WHERE request_id IS NOT NULL"
+        " ON photos (request_id)"
+        " WHERE request_id IS NOT NULL AND purged_at IS NULL"
     )
     # idx_photos_request 是 (request_id) 上的普通索引，被上面的部分唯一索引完全覆盖。
     conn.execute("DROP INDEX IF EXISTS idx_photos_request")
+
+
+def _migrate_photos_purged(conn):
+    """老库补 photos.purged_at：自动清理从「删行」改为「失效墓碑」。
+
+    索引谓词随之变化（失效行不再占用 request_id 唯一性），所以先删旧索引，
+    由 _migrate_photos_index 用新谓词重建。
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(photos)")}
+    if "purged_at" not in cols:
+        conn.execute("ALTER TABLE photos ADD COLUMN purged_at REAL")
+    conn.execute("DROP INDEX IF EXISTS idx_photos_request_uq")
 
 
 def init_db():
@@ -637,7 +674,8 @@ def init_db():
                     height      INTEGER,
                     ip          TEXT,
                     path        TEXT NOT NULL,    -- 相对 _BASE_DIR 的 jpg 路径
-                    note        TEXT
+                    note        TEXT,
+                    purged_at   REAL              -- 自动清理失效时刻；NULL=有效。字节已删、元数据留历史
                 );
                 CREATE INDEX IF NOT EXISTS idx_photos_device_time
                     ON photos (device_id, received_at);
@@ -725,6 +763,7 @@ def init_db():
             )
             _migrate_uploads_columns(conn)
             _migrate_tasks_columns(conn)
+            _migrate_photos_purged(conn)
             _migrate_photos_index(conn)
             conn.commit()
         finally:
@@ -1125,6 +1164,9 @@ def _photo_view(row):
     photo["ts_ms_str"] = _fmt_epoch_ms(photo["ts_ms"]) if photo.get("ts_ms") else None
     photo["size_kb"] = round((photo.get("bytes") or 0) / 1024.0, 1)
     photo["url"] = f"/api/v1/photos/{photo['id']}"
+    photo["purged"] = bool(photo.get("purged_at"))
+    photo["purged_at_str"] = (_fmt_time(photo["purged_at"])
+                              if photo.get("purged_at") else None)
     return photo
 
 
@@ -1134,6 +1176,8 @@ def photo_retention_policy():
         "enabled": PHOTO_RETENTION_DAYS > 0,
         "retention_days": PHOTO_RETENTION_DAYS,
         "min_keep_per_device": PHOTO_RETENTION_MIN_KEEP,
+        "max_age_days": PHOTO_MAX_AGE_DAYS,
+        "cleanup_interval_s": PHOTO_CLEANUP_INTERVAL_S,
     }
 
 
@@ -1147,26 +1191,36 @@ _photo_cleanup_state = {
 
 
 def _expire_stale_photos(conn, now=None):
-    """删除超过保留期的照片（先删库行并提交，再删磁盘文件）。
+    """失效超过保留期的照片：删 JPEG 字节，库行留 purged_at 墓碑（页面显示已失效）。
 
-    返回 (deleted_rows, deleted_files)。判据是「比它新的同设备照片已经够
-    PHOTO_RETENTION_MIN_KEEP 张」，这样每台设备永远留得下最近 N 张。
+    返回 (purged_rows, deleted_files)。两条判据命中其一即失效：
+    1) 超保留期且「比它新的同设备**有效**照片已经够 PHOTO_RETENTION_MIN_KEEP 张」，
+       这样每台设备永远留得下最近 N 张；
+    2) 超硬上限 PHOTO_MAX_AGE_DAYS：无条件失效，最少保留豁免不适用。
 
-    为什么先提交再删文件：事务回滚时绝不能把**仍在库里**的照片文件删掉
+    为什么先提交再删文件：事务回滚时绝不能把**仍有效**的照片文件删掉
     （delete_photo 也是这个顺序）。文件删不掉只算磁盘垃圾，不让整次清理失败。
+    墓碑行本身不再参与判据，也不会被重复失效；彻底删除走 DELETE 接口。
     """
     if PHOTO_RETENTION_DAYS <= 0:
         return 0, 0
-    cutoff = (time.time() if now is None else now) - PHOTO_RETENTION_DAYS * 86400
+    now = time.time() if now is None else now
+    cutoff = now - PHOTO_RETENTION_DAYS * 86400
+    # 硬上限关闭时取 -1：received_at 恒为正，不会命中任何行
+    hard_cutoff = (now - PHOTO_MAX_AGE_DAYS * 86400
+                   if PHOTO_MAX_AGE_DAYS > 0 else -1.0)
     with _photo_cleanup_lock:
         rows = conn.execute(
             "SELECT id, path FROM photos p"
-            " WHERE p.received_at < ?"
-            "   AND (SELECT COUNT(*) FROM photos q"
-            "         WHERE q.device_id = p.device_id"
-            "           AND (q.received_at > p.received_at"
-            "                OR (q.received_at = p.received_at AND q.id > p.id))) >= ?",
-            (cutoff, PHOTO_RETENTION_MIN_KEEP),
+            " WHERE p.purged_at IS NULL"
+            "   AND ((p.received_at < ?"
+            "     AND (SELECT COUNT(*) FROM photos q"
+            "           WHERE q.device_id = p.device_id"
+            "             AND q.purged_at IS NULL"
+            "             AND (q.received_at > p.received_at"
+            "                  OR (q.received_at = p.received_at AND q.id > p.id))) >= ?)"
+            "    OR p.received_at < ?)",
+            (cutoff, PHOTO_RETENTION_MIN_KEEP, hard_cutoff),
         ).fetchall()
         deleted_at = time.time()
         _photo_cleanup_state["last_run"] = deleted_at
@@ -1176,8 +1230,9 @@ def _expire_stale_photos(conn, now=None):
             return 0, 0
         ids = [r["id"] for r in rows]
         conn.execute(
-            "DELETE FROM photos WHERE id IN (%s)" % ",".join("?" * len(ids)),
-            ids,
+            "UPDATE photos SET purged_at=? WHERE id IN (%s)"
+            % ",".join("?" * len(ids)),
+            [deleted_at] + ids,
         )
         conn.commit()
         deleted_files = 0
@@ -1191,13 +1246,14 @@ def _expire_stale_photos(conn, now=None):
                     os.remove(abs_path)
                     deleted_files += 1
             except OSError:
-                pass          # 库行已删，文件残留只是磁盘垃圾
+                pass          # 库行已失效，文件残留只是磁盘垃圾
     _photo_cleanup_state["last_deleted"] = len(ids)
     _photo_cleanup_state["last_files_deleted"] = deleted_files
     _photo_cleanup_state["total_deleted"] += len(ids)
-    print(f"[sensor-server] photo retention: deleted {len(ids)} row(s),"
+    print(f"[sensor-server] photo retention: purged {len(ids)} row(s),"
           f" {deleted_files} file(s) older than {PHOTO_RETENTION_DAYS:g} day(s)"
-          f" (min keep {PHOTO_RETENTION_MIN_KEEP}/device)")
+          f" (min keep {PHOTO_RETENTION_MIN_KEEP}/device,"
+          f" hard cap {PHOTO_MAX_AGE_DAYS:g} day(s); metadata kept as history)")
     return len(ids), deleted_files
 
 
@@ -1222,6 +1278,16 @@ def cleanup_expired_photos():
         conn.close()
 
 
+def _photo_cleanup_loop():
+    """常驻定时清理：启动先清一次，之后每 PHOTO_CLEANUP_INTERVAL_S 秒一次。"""
+    while True:
+        try:
+            cleanup_expired_photos()
+        except Exception as e:                      # noqa: BLE001 - 定时任务不能因一次失败死掉
+            print(f"[sensor-server] photo retention loop: {e}")
+        time.sleep(PHOTO_CLEANUP_INTERVAL_S)
+
+
 def _store_photo_row(data):
     """一个事务内写 photos 行 + 落盘 JPEG；带 request_id 时联动 camera 任务收尾。
 
@@ -1241,7 +1307,8 @@ def _store_photo_row(data):
         conn.execute("BEGIN IMMEDIATE")
         if request_id:
             row = conn.execute(
-                "SELECT id FROM photos WHERE request_id=? ORDER BY id LIMIT 1",
+                "SELECT id FROM photos WHERE request_id=? AND purged_at IS NULL"
+                " ORDER BY id LIMIT 1",
                 (request_id,),
             ).fetchone()
             if row is not None:
@@ -1298,7 +1365,8 @@ def _store_photo_row(data):
                     pass          # 清理失败不应掩盖原始错误
         if request_id:
             row = conn.execute(
-                "SELECT id FROM photos WHERE request_id=? ORDER BY id LIMIT 1",
+                "SELECT id FROM photos WHERE request_id=? AND purged_at IS NULL"
+                " ORDER BY id LIMIT 1",
                 (request_id,),
             ).fetchone()
             if row is not None:
@@ -1945,25 +2013,32 @@ def list_photos(request: Request):
 
     conn = _connect()
     try:
-        # 先做惰性清理，再统计：否则 total 会把刚过期、马上要被删的照片算进去
+        # 先做惰性清理，再统计：否则 total 会把刚过期、马上要失效的照片算进去
         # （与 tasks/events 的 health 口径问题同源）。
         _expire_stale_photos(conn)
         conn.commit()
-        where, args = "", []
+        dev_where, dev_args = "", []
         if device_id:
-            where, args = " WHERE device_id=?", [device_id]
+            dev_where, dev_args = " WHERE device_id=?", [device_id]
+        # total 只数有效照片；失效墓碑单独计数，列表里仍返回供页面显示历史
         total = conn.execute(
-            "SELECT COUNT(*) FROM photos" + where, args
+            "SELECT COUNT(*) FROM photos WHERE purged_at IS NULL"
+            + (" AND device_id=?" if device_id else ""), dev_args
+        ).fetchone()[0]
+        purged_total = conn.execute(
+            "SELECT COUNT(*) FROM photos WHERE purged_at IS NOT NULL"
+            + (" AND device_id=?" if device_id else ""), dev_args
         ).fetchone()[0]
         rows = conn.execute(
-            "SELECT * FROM photos" + where + " ORDER BY id DESC LIMIT ?",
-            args + [limit],
+            "SELECT * FROM photos" + dev_where + " ORDER BY id DESC LIMIT ?",
+            dev_args + [limit],
         ).fetchall()
     finally:
         conn.close()
     return JSONResponse(
         status_code=200,
         content={"code": "OK", "ok": True, "count": len(rows), "total": total,
+                 "purged_total": purged_total,
                  "device_id": device_id or None,
                  "retention": photo_retention_policy(),
                  "photos": [_photo_view(r) for r in rows]},
@@ -1972,10 +2047,11 @@ def list_photos(request: Request):
 
 @app.post("/api/v1/photos/cleanup")
 async def cleanup_photos():
-    """手动触发一次保留期清理（隐私：超期照片连库行带 JPEG 一起删掉）。
+    """手动触发一次保留期清理（隐私：超期照片删 JPEG，库行转失效墓碑留历史）。
 
-    日常不需要调用：列表 / 取图 / health / 上传都会惰性清理一次。这个入口
-    用于演示、验收和「想立刻清干净」的场景。
+    日常不需要调用：列表 / 取图 / health / 上传都会惰性清理一次，另有常驻
+    定时线程。这个入口用于演示、验收和「想立刻清干净」的场景。
+    墓碑行要彻底抹掉走 DELETE /api/v1/photos/{id}。
     """
     deleted, files_deleted = await run_in_threadpool(cleanup_expired_photos)
     return JSONResponse(
@@ -1995,7 +2071,8 @@ async def cleanup_photos():
 def get_photo(photo_id: str):
     """取一张照片的 JPEG 字节（Web 画廊的 <img src> 直接指向本接口）。
 
-    photo_id 非法/不存在 → 404；库里有行但文件被手工删掉 → 410
+    photo_id 非法/不存在 → 404；已失效（purged）→ 404 PURGED，字节确实没了；
+    库里有有效行但文件被手工删掉 → 410
     （meta 仍在，便于发现磁盘异常，而不是伪装成 404 说照片不存在）。
     """
     if not PHOTO_ID_RE.match(photo_id or ""):
@@ -2020,6 +2097,14 @@ def get_photo(photo_id: str):
             content={"code": "NOT_FOUND", "ok": False,
                      "error": f"unknown photo id: {photo_id}"},
         )
+    if row["purged_at"]:
+        return JSONResponse(
+            status_code=404,
+            content={"code": "PURGED", "ok": False,
+                     "error": f"photo {photo_id} was purged by retention policy;"
+                              " metadata kept as history",
+                     "photo": _photo_view(row)},
+        )
     abs_path = os.path.join(PHOTO_DIR, row["path"])
     if not os.path.isfile(abs_path):
         return JSONResponse(
@@ -2036,7 +2121,7 @@ def get_photo(photo_id: str):
 
 @app.delete("/api/v1/photos/{photo_id}")
 def delete_photo(photo_id: str):
-    """删除一张照片：先删库行（提交事务）再删磁盘文件。
+    """彻底删除一张照片（含失效墓碑行）：先删库行（提交事务）再删磁盘文件。
 
     文件已丢失不算失败（file_deleted=False），因为「库里没有这张照片了」
     才是用户看到的结果。重复删除同一个 id 返回 404：该照片确实已不存在。
@@ -2213,8 +2298,8 @@ def analyze_photo(photo_id, jpeg=None):
         photo = conn.execute("SELECT * FROM photos WHERE id=?", (int(photo_id),)).fetchone()
     finally:
         conn.close()
-    if photo is None:
-        raise LookupError(f"unknown photo_id: {photo_id}")
+    if photo is None or photo["purged_at"]:
+        raise LookupError(f"unknown or purged photo_id: {photo_id}")
 
     payload, error = None, None
     if vision_engine is None:
@@ -2282,7 +2367,8 @@ async def vision_analyze(request: Request):
         if photo_id is None:
             # 不指定照片时取该设备最新一张：这正是"重新采集后立刻复核"的用法
             row = conn.execute(
-                "SELECT id FROM photos WHERE device_id=? ORDER BY id DESC LIMIT 1",
+                "SELECT id FROM photos WHERE device_id=? AND purged_at IS NULL"
+                " ORDER BY id DESC LIMIT 1",
                 (device_id,),
             ).fetchone()
             if row is None:
@@ -2347,11 +2433,11 @@ def vision_results(request: Request):
         conn.commit()
         rows = conn.execute(
             "SELECT r.*, p.ts_ms, p.received_at, p.width, p.height, p.bytes"
-            " FROM vision_results r JOIN photos p ON p.id = r.photo_id"
+            " FROM vision_results r JOIN photos p ON p.id = r.photo_id AND p.purged_at IS NULL"
             + sql_where + " ORDER BY r.photo_id DESC LIMIT ?", args + [limit],
         ).fetchall()
         total = conn.execute(
-            "SELECT COUNT(*) FROM vision_results r JOIN photos p ON p.id = r.photo_id"
+            "SELECT COUNT(*) FROM vision_results r JOIN photos p ON p.id = r.photo_id AND p.purged_at IS NULL"
             + sql_where, args).fetchone()[0]
         fbs = {}
         if rows:
@@ -2381,12 +2467,18 @@ def vision_result_detail(photo_id: str):
                            (int(photo_id),)).fetchone()
         fb = conn.execute("SELECT * FROM vision_feedback WHERE photo_id=?",
                           (int(photo_id),)).fetchone()
+        ph = conn.execute("SELECT purged_at FROM photos WHERE id=?",
+                          (int(photo_id),)).fetchone()
     finally:
         conn.close()
     if row is None:
         return JSONResponse(status_code=404,
                             content={"code": "NOT_FOUND", "ok": False,
                                      "error": f"photo {photo_id} 还没有推理结果"})
+    if ph is None or ph["purged_at"]:
+        return JSONResponse(status_code=404,
+                            content={"code": "PURGED", "ok": False,
+                                     "error": f"photo {photo_id} 已失效，推理结果不再对外"})
     return JSONResponse(status_code=200,
                         content={"code": "OK", "ok": True,
                                  "result": _vision_view(row, fb)})
@@ -2437,6 +2529,12 @@ async def vision_feedback(photo_id: str, request: Request):
     pid = int(photo_id)
     conn = _connect()
     try:
+        ph = conn.execute("SELECT purged_at FROM photos WHERE id=?",
+                          (pid,)).fetchone()
+        if ph is None or ph["purged_at"]:
+            return JSONResponse(status_code=404,
+                                content={"code": "PURGED", "ok": False,
+                                         "error": f"photo {pid} 已失效或不存在，无法反馈"})
         if conn.execute("SELECT 1 FROM vision_results WHERE photo_id=?",
                         (pid,)).fetchone() is None:
             return JSONResponse(status_code=404,
@@ -2489,6 +2587,11 @@ async def vision_recapture(request: Request):
         return JSONResponse(status_code=404,
                             content={"code": "NOT_FOUND", "ok": False,
                                      "error": f"unknown photo id: {photo_id}"})
+    if photo["purged_at"]:
+        return JSONResponse(status_code=404,
+                            content={"code": "PURGED", "ok": False,
+                                     "error": f"photo {photo_id} was purged;"
+                                              " recapture a new one instead"})
 
     ok, result = validate_task_request({"device_id": photo["device_id"],
                                         "kind": "camera"})
@@ -2533,20 +2636,20 @@ def vision_summary(request: Request):
         _expire_stale_photos(conn)
         conn.commit()
         total = conn.execute(
-            "SELECT COUNT(*) FROM vision_results r JOIN photos p ON p.id=r.photo_id"
+            "SELECT COUNT(*) FROM vision_results r JOIN photos p ON p.id=r.photo_id AND p.purged_at IS NULL"
             + where, args).fetchone()[0]
         by_decision = {row["decision"]: row["n"] for row in conn.execute(
             "SELECT r.decision, COUNT(*) AS n FROM vision_results r"
-            " JOIN photos p ON p.id=r.photo_id" + where + " GROUP BY r.decision", args)}
+            " JOIN photos p ON p.id=r.photo_id AND p.purged_at IS NULL" + where + " GROUP BY r.decision", args)}
         by_label = {row["label"] or "unknown": row["n"] for row in conn.execute(
             "SELECT r.label, COUNT(*) AS n FROM vision_results r"
-            " JOIN photos p ON p.id=r.photo_id" + where + " GROUP BY r.label", args)}
+            " JOIN photos p ON p.id=r.photo_id AND p.purged_at IS NULL" + where + " GROUP BY r.label", args)}
 
         # 人工反馈：verdict + 模型当时的 label/decision/score，一次查回来在内存里算
         rows = conn.execute(
             "SELECT r.photo_id, r.label, r.decision, r.score, f.verdict,"
             " f.corrected_label FROM vision_results r"
-            " JOIN photos p ON p.id=r.photo_id"
+            " JOIN photos p ON p.id=r.photo_id AND p.purged_at IS NULL"
             " JOIN vision_feedback f ON f.photo_id=r.photo_id" + where, args).fetchall()
     finally:
         conn.close()
@@ -3083,7 +3186,8 @@ def get_task(request_id: str):
         if row is not None:
             ph = conn.execute(
                 "SELECT id, ts_ms, received_at, bytes, width, height, note"
-                " FROM photos WHERE request_id=? ORDER BY id DESC LIMIT 1",
+                " FROM photos WHERE request_id=? AND purged_at IS NULL"
+                " ORDER BY id DESC LIMIT 1",
                 (request_id,),
             ).fetchone()
             if ph is not None:
@@ -3697,11 +3801,11 @@ def health():
                 "SELECT status, COUNT(*) AS n FROM tasks GROUP BY status"
             ).fetchall()
             n_photos = conn.execute(
-                "SELECT COUNT(*) FROM photos"
+                "SELECT COUNT(*) FROM photos WHERE purged_at IS NULL"
             ).fetchone()[0]
             last_photo = conn.execute(
                 "SELECT id, device_id, ts_ms, received_at, bytes, width, height"
-                " FROM photos ORDER BY id DESC LIMIT 1"
+                " FROM photos WHERE purged_at IS NULL ORDER BY id DESC LIMIT 1"
             ).fetchone()
             last = conn.execute(
                 "SELECT device_id, ts_ms, received_at, sample_count, source, unit"
@@ -3771,7 +3875,8 @@ def devices():
             " (SELECT COUNT(*) FROM uploads u WHERE u.device_id = d.device_id) AS uploads,"
             " (SELECT MAX(u.received_at) FROM uploads u WHERE u.device_id = d.device_id)"
             "  AS last_seen,"
-            " (SELECT COUNT(*) FROM photos p WHERE p.device_id = d.device_id) AS photos,"
+            " (SELECT COUNT(*) FROM photos p WHERE p.device_id = d.device_id"
+            "  AND p.purged_at IS NULL) AS photos,"
             " (SELECT COUNT(*) FROM tasks t WHERE t.device_id = d.device_id"
             "  AND t.status NOT IN ('completed','failed','timeout')) AS pending_tasks"
             " FROM (SELECT device_id FROM uploads UNION SELECT device_id FROM photos) d"
