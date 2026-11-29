@@ -32,7 +32,7 @@ jobs:
           python -m compileall -q server
           node --check server/static/app.js
 
-      # 六个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
+      # 七个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
       # 互不干扰；任何一个失败都直接让 job 红。
       - name: 接收 / 校验 / 存储 / 查询（test_receive.py）
         run: python server/test_receive.py
@@ -52,6 +52,11 @@ jobs:
       # （登记 / 去重 / 冷却 / 过期 / 确认重拍 / 忽略）。真模型那一半在 vision-tests。
       - name: 视觉事件 → 主动询问闭环（test_vision_inquiry.py）
         run: python server/test_vision_inquiry.py
+
+      # 多源状态：六源四态（未尝试/失败/成功/陈旧）+ 数据年龄 + 板端观测归因。
+      # 不装 torch（照片用最小 JPEG、语音行直接写库），只钉状态判据的契约。
+      - name: 多源状态区分（test_sources.py）
+        run: python server/test_sources.py
 
       - name: 真实网络端到端（e2e_server_check.py，自起 uvicorn 子进程）
         run: python server/e2e_server_check.py
