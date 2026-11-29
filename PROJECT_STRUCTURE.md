@@ -33,7 +33,7 @@ data_capture_sim/                  # 仓库根目录
 ├── .gitignore                     # 忽略 build/、sdkconfig、managed_components/、server/data/ 等
 │
 ├── main/                          # 板端固件（ESP-IDF 组件）
-│   ├── main.c                     # 主固件（约 5000 行）
+│   ├── main.c                     # 主固件（约 7500 行）
 │   ├── CMakeLists.txt             # 组件注册 + 依赖声明（含 esp_video / esp_cam_sensor）
 │   ├── Kconfig.projbuild          # 菜单配置（WiFi / 设备 ID / 上传 URL）
 │   └── idf_component.yml          # 组件依赖（esp32_s3_eye；QMA6100P 驱动已内置在主固件里）
@@ -53,11 +53,12 @@ data_capture_sim/                  # 仓库根目录
 │   ├── vision_week8.md                 # 视觉推理与反馈闭环（可用性/遮挡判别 · 拒识 · 人工纠正 · 高分误判）
 │   ├── vision_week9.md                 # 视觉事件 → 主动询问（登记 · 去重 · 冷却 · 确认重拍 · 忽略）
 │   ├── midterm_full_task_test.md       # 中期完整任务测试：53 条原始记录 + 12 阶段归因清单
+│   ├── multi_source_week10.md          # 多源状态区分（未尝试/失败/成功/陈旧 · 数据年龄 · 板端观测）
 │   ├── camera_bad_frame_fix_work_log.md # 相机坏帧/拍照失败治理：一轮基线 → 定位改写 → 修复 → 一轮验证
 │   └── camera_frame_truncation_fix_work_log.md # 直播/预览帧尾部截断（下半幅灰带/中段撕裂）：根因 → 修复 → 验证
 │
 └── server/                        # 服务端（PC 上运行，Python/FastAPI）
-    ├── main.py                    # FastAPI 服务（约 2600 行：接收 + 存储 + 查询 + 任务 + 照片 + 闭环事件）
+    ├── main.py                    # FastAPI 服务（约 5400 行：接收 + 存储 + 查询 + 任务 + 照片 + 闭环事件 + 语音 + 视觉 + 多源状态）
     ├── requirements.txt           # 依赖（fastapi、uvicorn、httpx）
     ├── requirements-agent.txt     # 可选真实 LLM 依赖（OpenAI 兼容协议）
     ├── requirements-voice.txt     # 可选离线识别依赖（vosk）
@@ -74,6 +75,7 @@ data_capture_sim/                  # 仓库根目录
     ├── test_voice.py              # 板端语音自测脚本（合成音频 + mock 识别，不依赖 vosk）
     ├── test_vision.py             # 视觉推理与反馈闭环自测（分档阈值 / 反馈幂等 / 重拍 / 降级，需 torch）
     ├── test_vision_inquiry.py     # 视觉主动询问闭环自测（打桩推理，不需要 torch，15 项断言）
+    ├── test_sources.py            # 多源状态区分自测（四态判据 + 板端观测 + 保留清理，不需要 torch，18 项断言）
     ├── requirements-vision.txt    # 视觉推理依赖（torch 运行时 + torchvision 训练）
     ├── vision/                    # 视觉推理包：engine（加载/预处理/推理）+ decision（分档口径）
     ├── train/                     # 离线训练：vision_dataset（含退化合成）+ train_vision（训练/导出/报告）
@@ -102,7 +104,7 @@ data_capture_sim/                  # 仓库根目录
 
 | 文件 | 说明 |
 |------|------|
-| `main.c` | 主固件，整合多项功能：QMA6100P 加速度计读取、WiFi STA 连接、SNTP 时间同步、SD 卡 CSV 落盘、LVGL 实时显示、六面标定，以及 **真实传感数据定时上传**（100 Hz 采样，每 1s 打包 100 个样本点 POST 上传）。另含 **任务链路**：`task_poll_task` 每 3s 轮询 `/api/v1/tasks/next`；`kind=capture` 由 `sampler_task` 按任务节拍采一批数据（期间暂停周期上报）并带 `request_id` 回传；`kind=pause/resume`（Web「暂停周期 / 恢复周期」）由 `task_apply_control()` 切换周期上报闸门（双时钟惰性到点恢复）并 `POST /applied` 确认生效。另含 **摄像头实时直播**：长按 Button A（2 s）开关 `live_stream_task`，每 ~250 ms 拍一帧 JPEG 并 `POST /api/v1/live`（服务端只在内存里留最新一帧），与按需单帧拍照共用相机并用 `s_camera_mutex` 串行化。另含 **闭环事件**（按键触发 → 本地反馈 → 远端显示 → 回应/取消）：`loop_module_init()` 把 GPIO3 配成**开漏**输出并起 `loop_led`（闪烁反馈，队列驱动、非阻塞）与 `loop_task`（1 s 一轮：发 trigger / 发 respond / 轮询远端状态）；按键 `BSP_BUTTON_3` = 触发、`BSP_BUTTON_4` = 单击回应（accept）/ 长按 2 s 取消（cancel），回调只置标志 + 闪灯 + 改屏，HTTP 全部交给 `loop_task`，与 `sampler_task`/`uploader_task`/`live_stream_task` 完全旁路。另含 **板端语音**：`voice_module_init()` 用板载数字 I2S 麦克风（GPIO41/42/2）在 `voice_task` 里录 5 s（16 kHz/16 bit 单声道，160 KB PSRAM），补 WAV 头后 `POST /api/v1/voice`；**BOOT 键（BSP_BUTTON_5 / GPIO0）** 触发，回调只投队列，初始化失败只告警、不影响采样/上传/任务/直播。 |
+| `main.c` | 主固件，整合多项功能：QMA6100P 加速度计读取、WiFi STA 连接、SNTP 时间同步、SD 卡 CSV 落盘、LVGL 实时显示、六面标定，以及 **真实传感数据定时上传**（100 Hz 采样，每 1s 打包 100 个样本点 POST 上传）。另含 **任务链路**：`task_poll_task` 每 3s 轮询 `/api/v1/tasks/next`；`kind=capture` 由 `sampler_task` 按任务节拍采一批数据（期间暂停周期上报）并带 `request_id` 回传；`kind=pause/resume`（Web「暂停周期 / 恢复周期」）由 `task_apply_control()` 切换周期上报闸门（双时钟惰性到点恢复）并 `POST /applied` 确认生效。另含 **摄像头实时直播**：长按 Button A（2 s）开关 `live_stream_task`，每 ~250 ms 拍一帧 JPEG 并 `POST /api/v1/live`（服务端只在内存里留最新一帧），与按需单帧拍照共用相机并用 `s_camera_mutex` 串行化。另含 **闭环事件**（按键触发 → 本地反馈 → 远端显示 → 回应/取消）：`loop_module_init()` 把 GPIO3 配成**开漏**输出并起 `loop_led`（闪烁反馈，队列驱动、非阻塞）与 `loop_task`（1 s 一轮：发 trigger / 发 respond / 轮询远端状态）；按键 `BSP_BUTTON_3` = 触发、`BSP_BUTTON_4` = 单击回应（accept）/ 长按 2 s 取消（cancel），回调只置标志 + 闪灯 + 改屏，HTTP 全部交给 `loop_task`，与 `sampler_task`/`uploader_task`/`live_stream_task` 完全旁路。另含 **板端语音**：`voice_module_init()` 用板载数字 I2S 麦克风（GPIO41/42/2）在 `voice_task` 里录 5 s（16 kHz/16 bit 单声道，160 KB PSRAM），补 WAV 头后 `POST /api/v1/voice`；**BOOT 键（BSP_BUTTON_5 / GPIO0）** 触发，回调只投队列，初始化失败只告警、不影响采样/上传/任务/直播。另含 **多源观测上报（第 10 周）**：`obs_report_task`（优先级 2、5 KB 栈、1 s 一拍）每 60 s 把 `network`（RSSI + IP + 链路）/ `clock`（是否对时 + epoch）/ `imu`（驱动是否在位 + 累计读失败次数）三条自检 `POST /api/v1/observations`；WiFi 断开时**不发也不重试**（服务端靠证据陈旧推断断网），重连后立刻补报一轮。HTTP 同样只在这个专用任务里做，不进采样/上传/直播的共享循环。**本周固件只做了编译验证（IDF v5.4.3，`BUILD_EXIT=0`），未上板实测。** |
 | `CMakeLists.txt` | 通过 `idf_component_register` 注册组件，声明 `SRCS "main.c"`，并 `REQUIRES` 大量依赖（`json`、`esp_http_client`、`esp_netif`、`esp_wifi`、`sdmmc`、`fatfs`、`esp_timer`、`esp_lcd` 等）。 |
 | `Kconfig.projbuild` | 定义 `menuconfig` 菜单：WiFi SSID/密码、设备 ID（`SENSOR_DEVICE_ID`）、上传 URL（`SENSOR_SERVER_URL`）、可选上传鉴权 Token（`SENSOR_TOKEN`）。真实值通过本地 `sdkconfig` 配置，**不入库**。 |
 | `idf_component.yml` | ESP 组件注册表依赖：`espressif/esp32_s3_eye`（BSP）、`espressif/esp_video`（相机/视频，BSP 传递依赖）、`idf >= 5.4`。 |
@@ -111,7 +113,7 @@ data_capture_sim/                  # 仓库根目录
 
 | 文件 | 说明 |
 |------|------|
-| `main.py` | FastAPI 应用：接收上传、校验字段、写入 SQLite、提供查询接口、任务接口（含控制任务 `/applied` 与 `/api/v1/control`）、**摄像头直播内存接口（`/api/v1/live`）**、**板端语音接口（`/api/v1/voice`，含 latest/status/audio）**、托管监控页面。 |
+| `main.py` | FastAPI 应用：接收上传、校验字段、写入 SQLite、提供查询接口、任务接口（含控制任务 `/applied` 与 `/api/v1/control`）、**摄像头直播内存接口（`/api/v1/live`）**、**板端语音接口（`/api/v1/voice`，含 latest/status/audio）**、**视觉推理/反馈/主动询问（`/api/v1/vision/*`）**、**多源状态区分（`POST /api/v1/observations` + `GET /api/v1/sources` + `GET /api/v1/observations`）**、托管监控页面。 |
 | `requirements.txt` | Python 依赖：`fastapi`、`uvicorn[standard]`、`httpx`（自测用）。 |
 | `requirements-agent.txt` | 在基础依赖上增加 `openai`；真实 LLM 仍通过环境变量配置，不把密钥写入仓库。 |
 | `requirements-voice.txt` | 板端语音的离线识别依赖（`vosk`）；不装只影响 `/api/v1/voice`，其它接口照常。 |
@@ -129,15 +131,16 @@ data_capture_sim/                  # 仓库根目录
 | `test_agent.py` | AI Agent 自测（临时库、不联网）：安全意图回退/强制 keyword 模式/设备白名单/防幻觉/澄清闭环/多轮上下文/慢 NLU 与在飞任务 `request_id` 取消/异常输入，24 项断言。 |
 | `test_vision.py` | 视觉推理与反馈闭环自测（临时库 + 临时照片目录，**需要 torch**）：空库 status/分档阈值闭区间/黑图即推理/纹理图结构合法/伪 JPEG 只降级/幂等不重跑/列表过滤与参数校验/删照片结果联动/反馈校验与幂等/汇总口径/高分误判率/重拍任务/模型缺失降级/开关关闭，15 项断言。 |
 | `test_vision_inquiry.py` | 视觉主动询问闭环自测（临时库，**打桩 `vision_engine.predict`，不需要 torch**）：正常照片不询问/遮挡自动登记/未终态去重/类型独立冷却线/忽略不建任务/确认下发 camera 重拍/终态不可回退且幂等/收口后可再问/冷却抑制/低分与拒识映射/推理失败不询问/TTL 过期后可再问/列表详情汇总口径一致/kind 过滤且 alert 不建任务/开关关闭与登记异常不影响上传，15 项断言。 |
+| `test_sources.py` | 多源状态区分自测（临时库 + 临时照片目录，**不需要 torch**）：空库六源全 `never` 且缺参 400/上传即 `ok` 且 **`/devices` 字段集一字未变**/回拨时间即 `stale`/主动暂停的陈旧标注「不是故障」/采集任务失败即 `failed` 带原因再上传转 `ok`/照片成功·camera 任务惰性超时·失效张数/语音 `no_speech` 与成功的先后口径/内存帧 `ok→stale`/8 种非法观测体一律 400（含 `ok="false"` 字符串）与 detail 截断/网络 `ok→failed→恢复` 带 metrics/时钟未同步的 1970 时刻/观测与数据证据谁晚谁说话（双向）/保留清理只清本源/历史过滤与分页/设备隔离/四态计数合计 6/Token 鉴权/阈值环境变量覆盖，18 项断言。 |
 | `e2e_server_check.py` | 以子进程真实启动 uvicorn，用标准库 urllib 走真实 HTTP 完成端到端自检（含任务创建-领取-ack-回传-幂等，pause/resume 的 `/applied` 收尾与 `/devices` 暂停标注，以及闭环事件「触发 → 幂等重试 → 轮询 → 回应 → 确认完成 → 终态不可回退」9 项），23 项断言。 |
-| `e2e_ui_check.py` | 可选：用无头 Edge/Chrome 打开页面并 dump DOM（20 次），断言页面 JS 真正执行（设备下拉、trigger/request_id、波形点数、三维视图、任务与历史、控制与事件闭环，以及**语音分区的文字→Agent→结果/耗时链路、解析模式、麦克风权限、录音/停止/播报入口和 request_id 时序**、照片失效墓碑卡片、**视觉 tab 的汇总/四类按钮/结果行与主动询问卡片：徽标、冷却与有效期策略行、确认并重拍/忽略两个动作、历史行、结果表「询问」列、确认后真的下发重拍任务且终态保留记录**），130 项断言；未装浏览器时打印 SKIP。 |
+| `e2e_ui_check.py` | 可选：用无头 Edge/Chrome 打开页面并 dump DOM（20 次），断言页面 JS 真正执行（设备下拉、trigger/request_id、波形点数、三维视图、任务与历史、控制与事件闭环，以及**语音分区的文字→Agent→结果/耗时链路、解析模式、麦克风权限、录音/停止/播报入口和 request_id 时序**、照片失效墓碑卡片、**视觉 tab 的汇总/四类按钮/结果行与主动询问卡片：徽标、冷却与有效期策略行、确认并重拍/忽略两个动作、历史行、结果表「询问」列、确认后真的下发重拍任务且终态保留记录**、**多源状态 tab：徽标「1 个源失败」、四态计数、六张源卡片的 `data-source`/`data-state`、失败原因与未对时标注、「陈旧不等于失败」提示、板端观测历史行**），143 项断言；未装浏览器时打印 SKIP。 |
 | `e2e_full_task.py` | 中期完整任务测试（真实 uvicorn + 真实 HTTP + **真模型**，需要 torch）：A 冷启动 → B 周期上报 → C 按需采集 → D 暂停/恢复 → E 按需拍照 → F 视觉推理 → G 主动询问（确认重拍/问题仍在再问/忽略）→ H 人工纠正 → I 板端按键 → J Agent 采集 → K 删除联动 → L 收尾汇总，35 项断言、53 次 HTTP 往返；跑完打印**逐条原始记录表**与**阶段归因清单**（即 `docs/midterm_full_task_test.md` 第四/五节）。 |
 | `e2e_live_check.py` | 摄像头直播自检（临时库 + 真实 uvicorn，`SENSOR_LIVE_TIMEOUT_S=1`）：推帧 201/单调 `seq`、状态 `active/尺寸/帧龄`、`/live/frame` 原样取回、只保留最新一帧、错误路径（400/413/404）、**不落盘不入库**（`photos` 总数 0 + 照片目录为空）、超时后 `active=false` 但仍可取最后一帧；有 Edge/Chrome 时再 dump 两次 DOM，断言实时卡片 `<img>`、「推流中 · 640×480」徽章与超时后的「已停止（保留最后一帧）」，28 项断言。 |
 | `e2e_device_check.py` | 真机（上板）脚本化验收：起真实服务（默认 `0.0.0.0:8000`），等板端周期上报出现后跑「建任务 → 领取 → ack → 采集窗口内周期上报为 0 → completed + upload_id → 周期恢复 → 历史可见」+「暂停周期（板端 applied → device_control 停止中 → 观察窗内 0 新周期批次 → 暂停中手动采集仍可用）→ 恢复周期」28 项断言；板端不在场时打印 `[SKIP]` 并以 0 退出。 |
-| `static/index.html` | 监控页面结构（顶部常驻设备下拉 + 仅刷新、**8 个功能分区按钮（实时数据 / 历史记录 / 语音助手 / 采集任务 / 周期控制 / 摄像头 / 事件闭环 / 视觉）**、采集参数表单、暂停时长 + 暂停周期/恢复周期按钮、数据卡片、样本表、波形画布、历史记录批次表 + 单批详情、**语音输入/录音/停止/播报控件 + 澄清选项 + request_id 时序**、任务卡片、周期控制卡片、手动/周期对照表、任务历史表、摄像头实时画面、拍照画廊、三维视图画布、**视觉 tab：汇总条 + 四类样例按钮 + 结果表（含「询问」列）+ 主动询问卡片（策略行 / 询问队列 / 历史表）**）。 |
-| `static/app.js` | 轮询逻辑（设备列表 / 最新数据 / 波形 / 三维视图 / 暂停状态 / 直播 / 闭环事件）、任务历史与数据历史、照片画廊与 Canvas、分区切换，以及**语音助手：Web Speech 识别/合成、文字与语音共用 Agent、澄清/重输、Abort + request_id 取消及服务端确认、迟到结果 generation 隔离、本地反馈/Agent 完成分段耗时与时序日志**、**视觉：结果表渲染与纠正弹层、主动询问队列（确认并重拍 / 忽略 / 受理，确认后跟踪重拍任务）、询问策略行与历史表；询问接口自带 try/catch，挂了不会把结果表一起清空**。 |
+| `static/index.html` | 监控页面结构（顶部常驻设备下拉 + 仅刷新、**9 个功能分区按钮（实时数据 / 历史记录 / 语音助手 / 采集任务 / 周期控制 / 摄像头 / 事件闭环 / 视觉 / 多源状态）**、采集参数表单、暂停时长 + 暂停周期/恢复周期按钮、数据卡片、样本表、波形画布、历史记录批次表 + 单批详情、**语音输入/录音/停止/播报控件 + 澄清选项 + request_id 时序**、任务卡片、周期控制卡片、手动/周期对照表、任务历史表、摄像头实时画面、拍照画廊、三维视图画布、**视觉 tab：汇总条 + 四类样例按钮 + 结果表（含「询问」列）+ 主动询问卡片（策略行 / 询问队列 / 历史表）**、**多源状态 tab：四态计数条 + 六张源卡片（状态徽标 / 数据年龄 / 判据说明）+「陈旧不等于失败」提示 + 板端观测历史表**）。 |
+| `static/app.js` | 轮询逻辑（设备列表 / 最新数据 / 波形 / 三维视图 / 暂停状态 / 直播 / 闭环事件）、任务历史与数据历史、照片画廊与 Canvas、分区切换，以及**语音助手：Web Speech 识别/合成、文字与语音共用 Agent、澄清/重输、Abort + request_id 取消及服务端确认、迟到结果 generation 隔离、本地反馈/Agent 完成分段耗时与时序日志**、**视觉：结果表渲染与纠正弹层、主动询问队列（确认并重拍 / 忽略 / 受理，确认后跟踪重拍任务）、询问策略行与历史表；询问接口自带 try/catch，挂了不会把结果表一起清空**、**多源状态：六张源卡片与四态计数、板端观测历史；`/sources` 与 `/observations` 各自 try/catch，且只在切到该 tab 时按节流刷新，不进 800 ms 主轮询**。 |
 
-#### 服务端数据库（SQLite，九张表）
+#### 服务端数据库（SQLite，十张表）
 
 | 表 | 说明 |
 |----|------|
@@ -150,6 +153,7 @@ data_capture_sim/                  # 仓库根目录
 | `voice_notes` | 板端语音记录：`request_id`（唯一，板端生成，重试幂等）、`device_id`、`source`（`device`/`upload`）、采样率/时长/字节数、识别文字 `text`、`status`（`ok`/`no_speech`/`asr_unavailable`/…）、`engine`、`error`、`audio_path`（相对 `server/data/voice/`）、`ip`、`created_at`。音频字节不入库，文件按 `<request_id>.wav` 落盘。 |
 | `vision_results` | 视觉结论（`photo_id` 主键 = `photos.id` ⇒ **一张照片永远只有一条结论**，重跑是 UPSERT）：`device_id`、`label`（`clear`/`blocked`/`degraded`，**拒识时 NULL**）、`score`、`decision`（`ok`/`low`/`rejected`）、`scene_label`/`scene_score`、`probabilities`（JSON）、`model_name`/`model_version`/`backend`、`latency_ms`、`error`（推理失败原因，照片本身照常入库）、`created_at`。列表与汇总都 `JOIN photos`：照片删了结论跟着消失。 |
 | `vision_feedback` | 人工纠正（`photo_id` 主键 ⇒ 一张照片只留最新一条）：`verdict`（`correct`/`wrong`/`unknown`）、`corrected_label`（`verdict=wrong` 时必填）、`note`、`created_by`、`updated_at`。「高分误判率」= `decision=ok` 的样本里被人工判 `wrong` 的比例。 |
+| `observations` | 板端多源观测（第 10 周）：`id`、`device_id`、`source`（`imu`/`camera`/`live`/`voice`/`network`/`clock`）、`ok`（**只收 bool 或 0/1**，`"false"` 字符串一律 400）、`detail`（截断 200 字）、`metrics`（JSON，重新序列化后 ≤1024 字节）、`ts_ms`（板端时刻，未对时就是 1970 基准的运行时长）、`received_at`（服务端接收时刻，**判据只用它**）、`ip`。它是**周期日志而不是命令**，所以刻意不做 `request_id` 幂等；按 `SENSOR_OBS_RETENTION_S`（默认 86400 s）在写入路径惰性清理，索引 `idx_obs_device_source (device_id, source, received_at)` 支撑「本源最近一条成功/失败」查询。 |
 
 - **老库迁移**：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列。`init_db()` 在 `executescript`
   之后用 `PRAGMA table_info(...)` 判断并 `ALTER TABLE` 补 `uploads.request_id` / `uploads.trigger`、
@@ -157,11 +161,14 @@ data_capture_sim/                  # 仓库根目录
   **部分唯一索引** `idx_uploads_request`（`WHERE request_id IS NOT NULL`）、
   `idx_tasks_device_kind`（支撑 `device+source+kind` 去重）与
   **`idx_events_device_kind`**（支撑视觉询问的「同设备同类型上一条」去重/冷却查询）。
+  第 10 周的 `observations` 是**新表**，`CREATE TABLE IF NOT EXISTS` 就够了，老库不需要补列。
 - **幂等**：带 `request_id` 的上传先查 `uploads.request_id`，命中即返回 `200 + idempotent=true`
   且不写任何新行；`tasks` 的收尾与 `uploads/samples` 写入在同一事务内提交。
 - **惰性超时 / 惰性归零 / 惰性清理**：`_expire_stale_tasks()` 在创建/查询/领取路径调用，把 `expires_at`
   已过的非终态任务置 `timeout`；`_lazy_reset_control()` 在读控制状态的路径调用，把
-  `paused_until` 已过的行置回未暂停。两者都不需要后台线程，服务重启后状态自洽。
+  `paused_until` 已过的行置回未暂停；`_prune_observations()` 在观测写入路径按
+  `(device_id, source)` 清掉超过保留期的行。三者都不需要后台线程，服务重启后状态自洽。
+  **读路径刻意不清理**：`GET /sources` 只读不删，避免一次查询把别的源的证据抹掉。
 
 #### 服务端 HTTP 接口
 
@@ -200,13 +207,16 @@ data_capture_sim/                  # 仓库根目录
 | `POST` | `/api/v1/events/trigger` | 闭环事件：板端按键**触发**。`request_id` 由板端生成并作主键 → 同号重传返回 200 + `idempotent=true`（同一次按键只算一条）。 |
 | `POST` | `/api/v1/events/respond` | 闭环事件：**回应 / 取消 / 确认完成**（板端与 Web 共用）。`action` ∈ `accept`/`cancel`/`confirm`；重复同动作幂等 200，终态不可回退 409，未知 id 404。 |
 | `GET` | `/api/v1/events/status?device_id=…&request_id=…` | 板端**轮询事件状态**：返回 `found` / 顶层 `status` / 完整 `event`；未知 `request_id` 返回 200 + `found=false`（轮询过渡态，不算错误）。 |
-| `GET` | `/api/v1/events?device_id=…&limit=8&active=1` | 事件列表（新的在前），附 `pending` 计数供页面红色徽章；`active=1` 只看未终态。 |
+| `GET` | `/api/v1/events?device_id=…&limit=8&active=1` | 事件列表（新的在前），附 `pending` 计数供页面红色徽章；`active=1` 只看未终态；`?kind=` 精确过滤（`alert` / `vision_blocked` …）。 |
+| `POST` | `/api/v1/observations` | **板端多源观测上报**（第 10 周）：`{device_id, source, ok, detail, metrics, ts_ms}`，写入前先按本源惰性清理过期行；回执 201 带 `observation` 与该源**当前算出的四态** `source_state`，板端串口日志能直接看到判定结果。`ok` 只收 bool 或 0/1，`"false"` 字符串 400。 |
+| `GET` | `/api/v1/sources?device_id=…` | **多源状态区分**（第 10 周）：六个源（`imu`/`camera`/`live`/`voice`/`network`/`clock`）各自的 `state`（`never`/`failed`/`ok`/`stale`）、`age_s`/`age_text`、`stale_after_s`、最近成功/失败时刻、`fail_count` 与一句话归因 `note`，外加四态计数 `states`。`device_id` **必填**（缺参 400）；先跑一次 `_expire_stale_tasks()` 再判，保证与任务视图口径一致。**`/devices` 刻意不扩展**——它每 0.8 s 被轮询，明细走这个独立接口。 |
+| `GET` | `/api/v1/observations?device_id=…&source=…&limit=20` | 观测历史（下钻排障）：新的在前，`limit` 1–200，返回 `count`/`total`/`retention_s`；未知 `source` 400。 |
 | `GET` | `/` | 极简 HTML 首页（内联渲染，数值不写死）。 |
 | `GET` | `/ui/` | 实时监控面板（托管 `server/static/` 下的静态文件）。 |
 
 > 鉴权范围：设备侧接口（`/api/v1/upload`、`/api/v1/tasks/next`、`/tasks/{id}/ack`、
-> `/tasks/{id}/fail`、`/tasks/{id}/applied`、`/api/v1/live`、`/api/v1/voice`）在配置了 `SENSOR_TOKEN` 时要求
-> `Authorization: Bearer <token>`；Web 侧查询/建任务接口与既有查询接口一样不做 Token 校验。
+> `/tasks/{id}/fail`、`/tasks/{id}/applied`、`/api/v1/live`、`/api/v1/voice`、`/api/v1/observations`）在配置了 `SENSOR_TOKEN` 时要求
+> `Authorization: Bearer <token>`；Web 侧查询/建任务接口（含 `/api/v1/sources` 与 `GET /api/v1/observations`）与既有查询接口一样不做 Token 校验。
 
 ---
 

@@ -63,6 +63,7 @@ data_capture_sim/
 │   ├── test_events.py
 │   ├── test_vision.py          # 视觉推理 / 反馈 / 重拍（需要 torch）
 │   ├── test_vision_inquiry.py  # 视觉主动询问闭环（打桩推理，不需要 torch）
+│   ├── test_sources.py         # 多源四态判据 + 板端观测（不需要 torch）
 │   ├── e2e_server_check.py     # 端到端自检
 │   ├── e2e_ui_check.py
 │   ├── e2e_full_task.py        # 中期完整任务链路（原始记录 + 归因清单）
@@ -218,6 +219,32 @@ python server\main.py
 详见 [`docs/vision_week9.md`](docs/vision_week9.md)；中期完整任务测试的原始记录与
 归因清单见 [`docs/midterm_full_task_test.md`](docs/midterm_full_task_test.md)。
 
+### 多源状态区分（第 10 周）
+
+`uploads=0` 到底是没开始采、采失败了、还是采过但很久没更新？第 9 个分区
+**「多源状态」**把六个源（惯性数据 / 环境照片 / 实时画面 / 语音留言 / 网络连接 /
+时钟同步）各自算成一个状态：
+
+| 态 | 含义 |
+|---|---|
+| 未尝试（灰） | 没有任何成功或失败证据 |
+| 失败（红） | 最近一次证据是失败，并带原因 |
+| 成功（绿） | 最近一次证据是成功，且还在该源的陈旧阈值内 |
+| 陈旧（黄） | 上次成功已超过阈值（IMU 90 s / 照片语音 1 天 / 直播 5 s / 网络时钟 180 s） |
+
+**陈旧不等于失败**：主动暂停周期上报、断电、掉线都会让数据变陈旧，但最后一次采集
+本身是成功的 —— 暂停中的惯性数据会明确写「不是故障」。
+
+板端固件新增 `obs_report_task`，每 60 s（以及 WiFi 重连后立刻）上报三条**观测**：
+network（RSSI / IP / 关联状态）、clock（SNTP 是否同步）、imu（是否初始化 + 读失败
+计数），走 `POST /api/v1/observations`。观测与数据证据谁更晚谁说了算，因此
+「照片刚入库但板端报摄像头初始化失败」不会被数据盖掉。
+
+`/api/v1/devices` **一字未改** —— 它每 0.8 s 被轮询，必须轻；明细走独立的
+`GET /api/v1/sources?device_id=…`。详见
+[`docs/multi_source_week10.md`](docs/multi_source_week10.md)。
+**固件只做了编译验证（IDF v5.4.3，BUILD_EXIT=0），未上板实测。**
+
 ---
 
 ## 四、板端操作
@@ -276,6 +303,7 @@ stand,1767123456789,0.02,-0.15,9.81
 | 摄像头实时直播 | 长按板端按钮 A 开启 → 页面显示实时画面（2–4 fps） |
 | 三维姿态视图 | 纯 Canvas 手写，拖拽旋转 / 滚轮缩放 / 双击复位 |
 | 闭环事件 | 板端按钮 C 触发 → 页面显示「待处理」→ 可回应 / 取消 / 确认完成 |
+| 多源状态 | 点顶部分区「多源状态」→ 六张源卡片各自的四态徽标 + 数据年龄 + 一句话归因，下面是板端观测历史（网络 RSSI / 对时 / 惯性自检） |
 
 ---
 
@@ -299,6 +327,9 @@ stand,1767123456789,0.02,-0.15,9.81
 | `POST` | `/api/v1/agent/clarify` | 回答 AI 的反问（选完候选意图继续执行） |
 | `POST` | `/api/v1/agent/cancel` | 按 Agent `request_id` 取消仍在等待设备回执的请求 |
 | `GET` | `/api/v1/agent/status` | 当前解析引擎：真实 LLM 或关键词回退、模型名与回退原因，不返回密钥 |
+| `POST` | `/api/v1/observations` | 板端上报一条多源观测（网络 / 时钟 / 惯性自检），回执带该源当前四态 |
+| `GET` | `/api/v1/sources?device_id=…` | 六个源的四态（未尝试 / 失败 / 成功 / 陈旧）+ 数据年龄 + 归因；`device_id` 必填 |
+| `GET` | `/api/v1/observations?device_id=…&source=…` | 板端观测历史（下钻排障） |
 | `GET` | `/ui/` | 监控面板 |
 
 > 完整接口文档（含闭环事件、直播推流、控制状态等）见 `PROJECT_STRUCTURE.md`。
@@ -403,7 +434,7 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 | `SENSOR_VOICE_DIR` | `server/data/voice` | 板端语音音频目录（`<request_id>.wav`） |
 | `VOICE_MODEL_DIR` | `server/models/vosk-model-small-cn-0.22` | 离线识别模型目录，换模型时指这里 |
 
-数据库共 9 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）。
+数据库共 10 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（板端多源观测：网络/时钟/惯性自检）。
 
 ---
 
@@ -417,8 +448,9 @@ python server/test_agent.py        # AI Agent 自测（24 项；不需要 openai
 python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克风，合成音频 + mock 识别）
 python server/test_vision_inquiry.py  # 视觉主动询问闭环（15 项；打桩推理，不需要 torch）
 python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
+python server/test_sources.py      # 多源状态区分（18 项；四态判据 + 板端观测，不需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（130 项；可选，无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（143 项；可选，无浏览器则 SKIP）
 python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
@@ -441,4 +473,5 @@ python server/e2e_live_check.py    # 直播自检
 - **视觉推理与反馈闭环（第 8 周：遮挡/可用性判别 · 拒识 · 人工纠正 · 高分误判）** → `docs/vision_week8.md`
 - **视觉事件 → 主动询问（第 9 周：登记 · 去重 · 冷却 · 确认重拍 · 忽略）** → `docs/vision_week9.md`
 - **中期完整任务测试（原始记录 53 条 + 归因清单）** → `docs/midterm_full_task_test.md`
+- **多源状态区分（第 10 周：未尝试 · 失败 · 成功 · 陈旧 · 数据年龄 · 板端观测）** → `docs/multi_source_week10.md`
 - **崩溃修复、上传修复等工作记录** → `docs/`
