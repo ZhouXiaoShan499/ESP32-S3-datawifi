@@ -162,7 +162,7 @@ def main_run():
 
     # ---- 1 空库：六源未尝试 → 六条追问，无冲突 ---------------------------
     body, by = ctx()
-    assert body["rule_version"] == main.CONTEXT_RULE_VERSION == "ctx-1", body
+    assert body["rule_version"] == main.CONTEXT_RULE_VERSION == "ctx-2", body
     assert [d["source"] for d in body["derived"]] == list(main.SOURCE_ORDER), body
     assert all(d["state"] == "never" for d in body["derived"]), body
     assert all(d["rule_id"] == "R4" for d in body["derived"]), body
@@ -321,11 +321,11 @@ def main_run():
     for item in body["raw"] + body["derived"] + body["decisions"] \
             + body["known_facts"] + body["pending"] + body["conflicts"] \
             + body["explained"]:
-        assert item["rule_version"] == "ctx-1", item
+        assert item["rule_version"] == "ctx-2", item
         assert item["rule_id"] in main.CONTEXT_RULES or item["rule_id"] in main.CONTEXT_CONFLICT_CN, item
     assert set(body["rules"]) == set(main.CONTEXT_RULES), body["rules"]
     assert body["layer_cn"]["raw"] == "原始观测", body["layer_cn"]
-    print("[PASS] 规则版本 ctx-1 落在每条 raw/derived/decision/事实/追问/冲突/豁免上")
+    print("[PASS] 规则版本 ctx-2 落在每条 raw/derived/decision/事实/追问/冲突/豁免上")
     checks += 1
 
     # ---- 12 冲突留档去重：连查两次不翻倍 ---------------------------------
@@ -341,7 +341,7 @@ def main_run():
     # ---- 13 冲突历史：过滤 / 分页 / 反查 / 参数校验 -----------------------
     all_c = conflicts()
     assert all_c["total"] >= 4, all_c
-    assert all_c["rule_version"] == "ctx-1", all_c
+    assert all_c["rule_version"] == "ctx-2", all_c
     one = conflicts(rule_id="C2", limit=1)
     assert one["count"] == 1 and one["total"] >= 1, one
     rec = one["conflicts"][0]

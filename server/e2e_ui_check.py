@@ -44,6 +44,12 @@ Web 界面端到端自检（可选，需要本机已安装 Edge 或 Chrome 的�
     待确认追问、冲突与豁免四块列表，以及冲突样例留档表；顺带断言重复读取不会把
     同一条冲突重复留档，且 /api/v1/devices 字段集合依旧没变。
 
+  * 主动提醒与用户纠错（第 12 周，最后两次 dump）：显式改偏好写出第 1 版 →
+    四条待回应提醒各走一种反馈（纠正 / 稍后 / 忽略 / 确认）→ 断言各自的后续影响
+    （类型静默 / 全局稍后且不收口 / 冷却翻倍 / 下发重拍且偏好不变）→ 恢复默认 →
+    回退到第 1 版（写新版本、历史一行不删）→ 前后等长窗口对照与多源增量表；
+    页面侧断言偏好条、四个动作按钮、版本 diff 表、反馈流水表与两张对照表。
+
 运行：python server/e2e_ui_check.py
   未找到浏览器时打印 [SKIP] 并以 0 退出；可用 EDGE_PATH 指定浏览器可执行文件。
 """
@@ -120,16 +126,24 @@ def check(name, cond, detail=""):
 
 
 def post_json(path, body):
+    """POST JSON 并解析响应；4xx/5xx 也解析 body，便于断言错误码（同 delete_json）。"""
     req = urllib.request.Request(
         BASE + path, data=json.dumps(body).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def get_json(path):
-    with urllib.request.urlopen(BASE + path, timeout=5) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+    """GET 并解析 JSON；4xx/5xx 也解析 body，便于断言错误码。"""
+    try:
+        with urllib.request.urlopen(BASE + path, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def post_jpeg(path, data):
@@ -670,10 +684,7 @@ def main_run():
     check("retention purges the aged photo",
           st == 200 and body["deleted"] == 1 and body["files_deleted"] == 1,
           str(body)[:140])
-    try:
-        st, body = get_json("/api/v1/photos/%d" % photo_id)
-    except urllib.error.HTTPError as e:      # 失效行取图就是 404，body 里有 PURGED
-        st, body = e.code, json.loads(e.read().decode("utf-8"))
+    st, body = get_json("/api/v1/photos/%d" % photo_id)   # 失效行取图就是 404 PURGED
     check("purged photo bytes return 404 PURGED",
           st == 404 and body["code"] == "PURGED", str(body)[:140])
     domp = dump_dom(browser, BASE + "/ui/")
@@ -917,7 +928,7 @@ def main_run():
 
     st, ctx = get_json("/api/v1/context?device_id=" + DEV)
     check("context api returns three layers",
-          st == 200 and ctx["rule_version"] == "ctx-1"
+          st == 200 and ctx["rule_version"] == "ctx-2"
           and len(ctx["derived"]) == 6 and len(ctx["raw"]) > 0
           and isinstance(ctx["decisions"], list), str(ctx)[:200])
     check("raw layer points back at concrete rows",
@@ -927,7 +938,7 @@ def main_run():
     check("derived layer carries refs window and rule",
           all(d["layer"] == "derived" and d["window_s"] > 0
               and d["rule_id"] in ("R1", "R2", "R4")
-              and d["rule_version"] == "ctx-1" for d in ctx["derived"]),
+              and d["rule_version"] == "ctx-2" for d in ctx["derived"]),
           str(ctx["derived"][0])[:200])
     check("imu derived state links its raw evidence",
           any(d["source"] == "imu" and d["state"] == "ok"
@@ -955,7 +966,7 @@ def main_run():
     st, hist = get_json("/api/v1/context/conflicts?device_id=" + DEV + "&limit=5")
     check("conflict samples are archived with rule version",
           st == 200 and hist["total"] >= 2
-          and all(x["rule_version"] == "ctx-1" and x["detected_at_str"]
+          and all(x["rule_version"] == "ctx-2" and x["detected_at_str"]
                   and isinstance(x["evidence_refs"], list)
                   for x in hist["conflicts"]), str(hist)[:220])
     total_before = hist["total"]
@@ -984,10 +995,10 @@ def main_run():
     check("context badge flags the conflicts",
           "条证据冲突" in field(domc, "contextBadge"), field(domc, "contextBadge"))
     check("context panel shows the rule version",
-          any_text(domc, "ctxRuleVer") == "ctx-1", any_text(domc, "ctxRuleVer"))
+          any_text(domc, "ctxRuleVer") == "ctx-2", any_text(domc, "ctxRuleVer"))
     rules = any_text(domc, "ctxRules")
-    check("context panel lists all six rules",
-          all(("R%d" % i) in rules for i in range(1, 7)), rules[:200])
+    check("context panel lists all seven rules",
+          all(("R%d" % i) in rules for i in range(1, 8)), rules[:200])
     reply = any_text(domc, "ctxReply")
     check("context reply renders known facts and questions",
           "已知事实：" in reply and "待确认：" in reply, reply[:200])
@@ -1015,10 +1026,221 @@ def main_run():
           "observations#" in raw_tb and "未对时，不可用" in raw_tb, raw_tb[:240])
     hist_tb = tbody_html(domc, "ctxConflictHistoryBody")
     check("conflict history table shows archived samples",
-          "C1" in hist_tb and "ctx-1" in hist_tb
+          "C1" in hist_tb and "ctx-2" in hist_tb
           and "摄像头初始化失败" in hist_tb, hist_tb[:260])
     check("context hint states per-source windows not aligned sampling",
           "不要求设备端同时采样" in domc and "有效时间窗" in domc, "hint")
+
+    # 22) 主动提醒与用户纠错（第 12 周）：显式偏好 → 五种有限反馈 → 配置逐版留档
+    #     → 回退 → 前后等长窗口对照。同第 17''' 节的理由，本机 e2e 没有 torch，
+    #     推理失败不询问，所以四条待回应的提醒直接写库造出来（四个不同类型，
+    #     正好一种动作配一条）；闸门本身由 test_reminders.py 用打桩推理覆盖。
+    st, body = post_jpeg(
+        "/api/v1/photos?device_id=%s&w=640&h=480&ts_ms=%d"
+        % (DEV, int(time.time() * 1000)), jpeg_bytes(400, 0x77))
+    check("reminder seed photo accepted", st == 201, str(body)[:140])
+    rm_photo = body["photo_id"]
+
+    st, prefs0 = get_json("/api/v1/reminders/prefs?device_id=" + DEV)
+    check("reminder prefs start at the implicit default version",
+          st == 200 and prefs0["version"] == 0 and prefs0["is_default"] is True
+          and len(prefs0["actions"]) == 5 and len(prefs0["suppress_reasons"]) == 5,
+          str(prefs0)[:220])
+    st, body = post_json("/api/v1/reminders/prefs", {
+        "device_id": DEV, "patch": {"cooldown_s": 240, "ttl_s": 600},
+        "reason": "e2e 显式改偏好"})
+    check("explicit prefs patch writes version one",
+          st == 200 and body["version_before"] == 0 and body["version_after"] == 1
+          and len(body["diff"]) == 2, str(body)[:220])
+    st, body = post_json("/api/v1/reminders/prefs", {
+        "device_id": DEV, "patch": {"cooldown_s": 1}})
+    check("out-of-range prefs patch rejected", st == 400, str(body)[:160])
+
+    rm_kinds = ("vision_blocked", "vision_degraded", "vision_unknown", "vision_low")
+    rm_rids = [uuid.uuid4().hex for _ in rm_kinds]
+    conn = sqlite3.connect(_DB)
+    try:
+        for rid, kind in zip(rm_rids, rm_kinds):
+            conn.execute(
+                "INSERT INTO events (request_id, device_id, source, kind, status,"
+                " created_at, expires_at, note, photo_id)"
+                " VALUES (?,?,'camera',?,'pending',?,?,?,?)",
+                (rid, DEV, kind, time.time(), time.time() + 600,
+                 "模型判不准这张画面，请确认实际情况。", rm_photo))
+        conn.commit()
+    finally:
+        conn.close()
+
+    domr = dump_dom(browser, BASE + "/ui/#tab=reminders")
+    check("reminders tab is the active panel",
+          "tab-panel active" in elem_class(domr, "panel-reminders"),
+          elem_class(domr, "panel-reminders"))
+    check("reminders badge counts the open reminders",
+          "4 条待回应" in field(domr, "remindersBadge"), field(domr, "remindersBadge"))
+    # 表单值断言不了：input.value / checked 是 DOM 属性，--dump-dom 只带 HTML 属性，
+    # 所以改看渲染成文本的偏好条（它和表单读的是同一份 config）。
+    suppress = any_text(domr, "rmSuppress")
+    check("prefs chips show the effective cooldown and ttl",
+          "<b>冷却</b> 240 s" in suppress and "<b>有效期</b> 600 s" in suppress
+          and "<b>开关</b> 开" in suppress, suppress[:220])
+    queue = any_text(domr, "rmQueue")
+    check("reminder queue lists the four open reminders",
+          any_text(domr, "rmQueueCount").strip() == "· 4 条"
+          and "镜头被遮挡" in queue and "把握不足" in queue, queue[:240])
+    check("each reminder offers the four finite feedback actions",
+          all(('data-action="%s"' % a) in queue
+              for a in ("confirm", "correct", "ignore", "later"))
+          and 'data-role="corrected"' in queue and "画面可用" in queue, queue[:260])
+    check("reminders page documents all five rules and the gate order",
+          all(w in domr for w in ("确认", "纠正", "忽略", "稍后", "恢复默认",
+                                  "冷却翻倍", "闸门顺序", "同类型未收口")), "hint")
+
+    st, body = post_json("/api/v1/reminders/feedback", {
+        "device_id": DEV, "action": "correct", "request_id": rm_rids[0],
+        "corrected_label": "clear", "by": "web"})
+    check("correct feedback silences that reminder kind",
+          st == 200 and body["version_after"] == 2
+          and body["event"]["status"] == "completed"
+          and "vision_blocked" in body["config"]["quiet_active"], str(body)[:240])
+    conn = sqlite3.connect(_DB)
+    try:
+        vf = conn.execute("SELECT verdict, corrected_label FROM vision_feedback"
+                          " WHERE photo_id=?", (rm_photo,)).fetchone()
+    finally:
+        conn.close()
+    check("correct feedback also records the human verdict on the photo",
+          vf == ("wrong", "clear"), str(vf))
+
+    st, body = post_json("/api/v1/reminders/feedback", {
+        "device_id": DEV, "action": "later", "request_id": rm_rids[1],
+        "snooze_s": 120})
+    check("later feedback snoozes without closing the reminder",
+          st == 200 and body["version_after"] == 3
+          and body["event"]["status"] == "ack"
+          and body["event"]["terminal"] is False
+          and body["config"]["snoozed"] is True
+          and body["event"]["ttl_left_s"] > 120, str(body)[:240])
+    st, body = post_json("/api/v1/reminders/feedback", {
+        "device_id": DEV, "action": "ignore", "request_id": rm_rids[2]})
+    check("ignore feedback backs off the cooldown",
+          st == 200 and body["version_after"] == 4
+          and body["event"]["status"] == "cancelled"
+          and body["config"]["cooldown_s"] == 480, str(body)[:240])
+    st, body = post_json("/api/v1/reminders/feedback", {
+        "device_id": DEV, "action": "confirm", "request_id": rm_rids[3]})
+    check("confirm feedback dispatches a recapture task without touching prefs",
+          st == 200 and body["recapture_task"]["kind"] == "camera"
+          and body["version_after"] == body["version_before"]
+          and body["config_changed"] is False, str(body)[:240])
+    st, body = post_json("/api/v1/reminders/feedback", {
+        "device_id": DEV, "action": "ignore", "request_id": rm_rids[0]})
+    check("terminal reminder refuses a second feedback", st == 409, str(body)[:160])
+
+    st, fbs = get_json("/api/v1/reminders/feedback?device_id=" + DEV)
+    check("feedback log records all four actions with version deltas",
+          st == 200 and fbs["total"] == 4
+          and {f["action"] for f in fbs["feedback"]}
+          == {"confirm", "correct", "ignore", "later"}
+          and all(f["detail"] and f["created_at_str"] for f in fbs["feedback"]),
+          str(fbs)[:240])
+    st, one = get_json("/api/v1/reminders/feedback?device_id=" + DEV + "&action=ignore")
+    check("feedback log filters by action",
+          st == 200 and one["count"] == 1
+          and one["feedback"][0]["action"] == "ignore", str(one)[:200])
+    st, vers = get_json("/api/v1/reminders/versions?device_id=" + DEV)
+    check("version history keeps every change with a diff",
+          st == 200 and vers["total"] == 4 and vers["versions"][0]["version"] == 4
+          and all(v["changed_at_str"] and isinstance(v["diff"], list)
+                  for v in vers["versions"]), str(vers)[:240])
+
+    st, body = post_json("/api/v1/reminders/feedback",
+                         {"device_id": DEV, "action": "reset_default"})
+    check("reset default clears silence and snooze",
+          st == 200 and body["version_after"] == 5
+          and body["config"]["quiet"] == [] and body["config"]["snoozed"] is False
+          and body["config"]["cooldown_s"] == prefs0["defaults"]["cooldown_s"],
+          str(body)[:240])
+    st, body = post_json("/api/v1/reminders/rollback",
+                         {"device_id": DEV, "version": 1})
+    check("rollback writes a new version instead of deleting history",
+          st == 200 and body["rolled_back_to"] == 1 and body["version_after"] == 6
+          and body["config"]["cooldown_s"] == 240, str(body)[:240])
+    st, vers2 = get_json("/api/v1/reminders/versions?device_id=" + DEV)
+    check("rollback keeps the whole history intact",
+          st == 200 and vers2["total"] == 6
+          and vers2["versions"][0]["action"] == "rollback", str(vers2)[:200])
+    st, body = post_json("/api/v1/reminders/rollback",
+                         {"device_id": DEV, "version": 6})
+    check("rollback to the current version is idempotent",
+          st == 200 and body["code"] == "DUPLICATE", str(body)[:160])
+    st, body = post_json("/api/v1/reminders/rollback",
+                         {"device_id": DEV, "version": 99})
+    check("rollback to an unknown version is 404", st == 404, str(body)[:160])
+
+    st, cmp = get_json("/api/v1/reminders/compare?device_id=" + DEV + "&window_s=600")
+    check("compare uses equal windows on both sides",
+          st == 200 and cmp["window_s"] == 600
+          and cmp["before"]["window_s"] == cmp["after"]["window_s"]
+          and cmp["split_version"] == 6 and len(cmp["by_source"]) == 6,
+          str(cmp)[:240])
+    check("compare counts reminders and recapture tasks",
+          cmp["before"]["reminders"] >= 4 and cmp["after"]["reminders"] == 0
+          and cmp["delta"]["reminders"] == -cmp["before"]["reminders"]
+          and cmp["before"]["recapture_tasks"]["total"] >= 1
+          and "重复提醒" in cmp["reply"], cmp["reply"][:220])
+    live = next(s for s in cmp["by_source"] if s["source"] == "live")
+    check("compare marks live evidence unknown instead of zero",
+          live["before_evidence"] is None and live["delta"] is None
+          and live["note"], str(live)[:200])
+    st, body = get_json("/api/v1/reminders/compare?device_id=esp32s3-eye-none")
+    check("compare without any version explains why", st == 400, str(body)[:160])
+    st, body = get_json("/api/v1/devices")
+    row = next(d for d in body["devices"] if d["device_id"] == DEV)
+    check("devices endpoint unchanged after reminder writes",
+          set(row) == {"device_id", "uploads", "photos", "last_seen",
+                       "pending_tasks", "periodic_paused"}, str(row)[:200])
+
+    domr2 = dump_dom(browser, BASE + "/ui/#tab=reminders")
+    check("prefs chips follow the rolled-back version",
+          "<b>冷却</b> 240 s" in any_text(domr2, "rmSuppress"),
+          any_text(domr2, "rmSuppress")[:200])
+    meta = any_text(domr2, "rmPrefsMeta")
+    check("prefs meta names the version source and reason",
+          "第 6 版" in meta and "回退到第 1 版" in meta and "共 6 个版本" in meta,
+          meta[:220])
+    q2 = any_text(domr2, "rmQueue")
+    check("only the snoozed reminder stays open after feedback",
+          any_text(domr2, "rmQueueCount").strip() == "· 1 条"
+          and "已回应" in q2 and "画面不可用" in q2,
+          any_text(domr2, "rmQueueCount") + " | " + q2[:200])
+    # 按 request_id 判在不在队列里，不能按类型名：纠正下拉的选项本身就叫「镜头被遮挡」。
+    check("closed reminders leave the queue",
+          rm_rids[1] in q2
+          and all(rid not in q2 for rid in (rm_rids[0], rm_rids[2], rm_rids[3])),
+          "len=%d" % len(q2))
+    check("rollback cleared the snooze so the badge counts reminders again",
+          "1 条待回应" in field(domr2, "remindersBadge"),
+          field(domr2, "remindersBadge"))
+    vtb = tbody_html(domr2, "rmVersionsBody")
+    check("version table lists every version with a rollback button",
+          tbody_rows(domr2, "rmVersionsBody") == 6
+          and 'data-version="6"' in vtb and "回退到此版" in vtb, vtb[:260])
+    check("version table shows what each version changed",
+          "cooldown_s：120 → 240" in vtb and "quiet_until.vision_blocked" in vtb
+          and "snooze_until" in vtb, vtb[:300])
+    ftb = tbody_html(domr2, "rmFeedbackBody")
+    check("feedback table records the actions and their effects",
+          tbody_rows(domr2, "rmFeedbackBody") == 5
+          and "确认并重拍" in ftb and "冷却 240 s → 480 s" in ftb
+          and "重拍任务" in ftb and "v1 → v2" in ftb, ftb[:300])
+    check("compare reply and metric table render",
+          "重复提醒" in any_text(domr2, "rmCompareReply")
+          and tbody_rows(domr2, "rmCompareBody") == 7,
+          any_text(domr2, "rmCompareReply")[:220])
+    stb = tbody_html(domr2, "rmSourceBody")
+    check("multi-source increment table covers six sources",
+          tbody_rows(domr2, "rmSourceBody") == 6 and "查不到" in stb
+          and "直播只在内存留最新一帧" in stb, stb[:260])
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 
