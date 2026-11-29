@@ -362,6 +362,90 @@ def _vision_inquiry_kind(label, decision):
     return None
 
 
+# ---------------------------------------------------------------------------
+# 第 10 周：多源状态区分 —— 未尝试 / 失败 / 成功 / 陈旧
+#
+# 为什么 /devices 的聚合数不够用：uploads=0 既可能是「板子还没开始采」，也可能是
+# 「IMU 初始化失败」，还可能是「采过、但已经三小时没上报」。三种情况在页面上长得
+# 一模一样，排障只能靠猜。这里给每个源单独算一个状态 + 数据年龄 + 归因明细。
+#
+# 四态判据（互斥，由「最近一次证据」决定，见 _source_state）：
+#   never  未尝试 —— 没有任何成功或失败证据
+#   failed 失败   —— 最近一次证据是失败（失败任务 / 识别失败 / 板端观测 ok=0）
+#   ok     成功   —— 最近一次证据是成功，且年龄 <= 该源的陈旧阈值
+#   stale  陈旧   —— 最近一次证据是成功，但年龄 > 阈值
+#
+# 「陈旧」刻意不等于「失败」：主动暂停周期上报、板子断电、WiFi 掉线都会让数据变
+# 陈旧，但最后一次采集本身是成功的。混成一个红灯就会把正常暂停误报成故障。
+# 首页 "/" 的三态（FRESH/STALE/NO_DATA）是同一思路的早期版本，这里把它扩成四态
+# 并推广到全部源；两处判据保持独立，不改动老页面。
+# ---------------------------------------------------------------------------
+SOURCE_STATE_NEVER = "never"
+SOURCE_STATE_FAILED = "failed"
+SOURCE_STATE_OK = "ok"
+SOURCE_STATE_STALE = "stale"
+SOURCE_STATES = (SOURCE_STATE_NEVER, SOURCE_STATE_FAILED,
+                 SOURCE_STATE_OK, SOURCE_STATE_STALE)
+SOURCE_STATE_CN = {
+    SOURCE_STATE_NEVER: "未尝试",
+    SOURCE_STATE_FAILED: "失败",
+    SOURCE_STATE_OK: "成功",
+    SOURCE_STATE_STALE: "陈旧",
+}
+
+# 源注册表：中文名 / 成功证据来自哪 / 陈旧阈值（秒）。
+#   evidence=uploads|photos|voice_notes → 数据源，成功=数据入库，失败=任务失败或识别失败
+#   evidence=memory                     → 直播，证据只在内存（见下方已知限制）
+#   evidence=observations               → 观测源，本身不产数据批次，只由板端上报健康
+# 阈值按源的天然节拍定：IMU 每秒一批（90s 没动静就不正常）；照片/语音是按需的
+# （一天没拍很正常，不该报陈旧）；直播 5s 无帧即停；网络/时钟每 60s 观测一次。
+SOURCE_SPECS = {
+    "imu":     {"cn": "惯性数据", "evidence": "uploads",      "stale_after_s": 90.0},
+    "camera":  {"cn": "环境照片", "evidence": "photos",       "stale_after_s": 86400.0},
+    "live":    {"cn": "实时画面", "evidence": "memory",       "stale_after_s": LIVE_TIMEOUT_S},
+    "voice":   {"cn": "语音留言", "evidence": "voice_notes",  "stale_after_s": 86400.0},
+    "network": {"cn": "网络连接", "evidence": "observations", "stale_after_s": 180.0},
+    "clock":   {"cn": "时钟同步", "evidence": "observations", "stale_after_s": 180.0},
+}
+SOURCE_ORDER = ("imu", "camera", "live", "voice", "network", "clock")
+
+# 阈值可用 SENSOR_SOURCE_STALE_S="imu=30,clock=600" 覆盖（逗号分隔 k=v）。
+# 只接受注册表里已有的源和正数：写错的键静默忽略，不让一个笔误把整张表打回默认。
+for _part in os.environ.get("SENSOR_SOURCE_STALE_S", "").split(","):
+    _k, _sep, _v = _part.partition("=")
+    if not _sep:
+        continue
+    _k = _k.strip().lower()
+    try:
+        _val = float(_v)
+    except ValueError:
+        continue
+    if _k in SOURCE_SPECS and _val > 0:
+        SOURCE_SPECS[_k]["stale_after_s"] = _val
+
+# 板端观测（POST /api/v1/observations）：网络 / 时钟 / IMU 自检这类「不产生数据
+# 批次」的健康事实。没有它，「为什么没有数据」永远只能靠推断。
+OBS_RETENTION_S = float(os.environ.get("SENSOR_OBS_RETENTION_S", "86400"))
+OBS_MAX_DETAIL_LEN = 200
+OBS_MAX_METRICS_LEN = 1024
+OBS_SOURCES = SOURCE_ORDER          # 数据源也允许上报健康（如摄像头初始化失败）
+
+
+def _source_state(last_ok_at, last_fail_at, stale_after_s, now):
+    """四态判据的唯一实现（/sources 与观测回执共用，避免两处各写一套）。
+
+    失败与成功同一时刻时判失败（>=）：宁可多报一次故障，也不要把刚发生的失败
+    被一条同秒的成功证据盖掉。
+    """
+    if last_ok_at is None and last_fail_at is None:
+        return SOURCE_STATE_NEVER
+    if last_fail_at is not None and (last_ok_at is None or last_fail_at >= last_ok_at):
+        return SOURCE_STATE_FAILED
+    if (now - last_ok_at) > stale_after_s:
+        return SOURCE_STATE_STALE
+    return SOURCE_STATE_OK
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     """ASGI 启动钩子：建表。
@@ -832,6 +916,26 @@ def init_db():
                     created_by      TEXT DEFAULT 'web',
                     updated_at      REAL NOT NULL
                 );
+                -- 板端观测（第 10 周）：一行 = 一次「某源现在好不好」的上报。
+                -- 与 uploads/photos 的区别：那些是**数据**，这是**关于数据源的事实**
+                -- （WiFi 连上了吗 / SNTP 对时了吗 / IMU 自检过了吗）。没有它，
+                -- 「为什么没有数据」只能靠推断；有了它，失败能直接归因到板端。
+                -- 不做 request_id 幂等：观测是周期日志，重试多一行不影响判据
+                -- （状态只看最近一条），加唯一键反而要板端维护序号。
+                CREATE TABLE IF NOT EXISTS observations (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id   TEXT NOT NULL,
+                    source      TEXT NOT NULL,      -- imu/camera/live/voice/network/clock
+                    ok          INTEGER NOT NULL,   -- 1=成功 0=失败
+                    detail      TEXT,               -- 一句话原因或度量
+                    metrics     TEXT,               -- JSON：rssi_dbm/ip/epoch_ms/whoami…
+                    ts_ms       INTEGER,            -- 板端观测时刻（未对时时不可信）
+                    received_at REAL NOT NULL,      -- 服务端入库时刻（新鲜度只认这个）
+                    ip          TEXT
+                );
+                -- 判据要按「同设备同源最近一条」查，保留策略也按这个索引删。
+                CREATE INDEX IF NOT EXISTS idx_obs_device_source
+                    ON observations (device_id, source, received_at);
                 """
             )
             _migrate_uploads_columns(conn)
@@ -1676,6 +1780,78 @@ def validate_event_trigger(payload):
         "kind": kind,
         "device_ts_ms": device_ts_ms,
         "note": note,
+    }
+
+
+def validate_observation(payload):
+    """校验板端观测上报（第 10 周），返回 (ok, data|error)。
+
+    ok 只接受布尔或 0/1：板端 cJSON 里写的是 true/false，脚本里常写 1/0，
+    两种都收；但 "false" 这种字符串必须拒掉 —— 它在 Python 里是真值，
+    会把一次失败观测静默记成成功，正好是四态模型最怕的假阳性。
+    """
+    if not isinstance(payload, dict):
+        return False, "payload must be a JSON object"
+
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return False, "missing or empty 'device_id'"
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN:
+        return False, f"'device_id' too long (max {MAX_DEVICE_ID_LEN})"
+    if not _device_id_ok(device_id):
+        return False, ("invalid 'device_id' (only letters, digits, '.', '-' and '_'"
+                       " are accepted)")
+
+    source = payload.get("source")
+    if not isinstance(source, str) or not source.strip():
+        return False, "missing or empty 'source'"
+    source = source.strip().lower()
+    if source not in OBS_SOURCES:
+        return False, (f"unknown 'source' {source!r} "
+                       f"(expect one of {', '.join(OBS_SOURCES)})")
+
+    raw_ok = payload.get("ok")
+    if isinstance(raw_ok, bool):
+        ok = raw_ok
+    elif isinstance(raw_ok, int) and raw_ok in (0, 1):
+        ok = bool(raw_ok)
+    else:
+        return False, "'ok' must be a boolean or 0/1"
+
+    detail = payload.get("detail")
+    if detail is not None and not isinstance(detail, str):
+        return False, "'detail' must be a string"
+    if isinstance(detail, str):
+        detail = detail.strip()[:OBS_MAX_DETAIL_LEN] or None
+
+    # metrics 是可选的结构化度量（rssi_dbm / ip / epoch_ms / whoami）。
+    # 只接受 JSON 对象并重新序列化：既卡住长度，也保证库里存的一定是合法 JSON，
+    # 读路径 json.loads 不必再防一手板端塞进来的字符串。
+    metrics = payload.get("metrics")
+    metrics_json = None
+    if metrics is not None:
+        if not isinstance(metrics, dict):
+            return False, "'metrics' must be a JSON object"
+        metrics_json = json.dumps(metrics, ensure_ascii=False, sort_keys=True)
+        if len(metrics_json) > OBS_MAX_METRICS_LEN:
+            return False, f"'metrics' too long (max {OBS_MAX_METRICS_LEN} chars)"
+
+    ts_ms = payload.get("ts_ms")
+    if ts_ms is not None:
+        if not isinstance(ts_ms, int) and not (
+            isinstance(ts_ms, float) and ts_ms.is_integer()
+        ):
+            return False, "'ts_ms' must be an integer epoch millisecond"
+        ts_ms = int(ts_ms)
+
+    return True, {
+        "device_id": device_id,
+        "source": source,
+        "ok": ok,
+        "detail": detail,
+        "metrics": metrics_json,
+        "ts_ms": ts_ms,
     }
 
 
@@ -4171,6 +4347,387 @@ def health():
             "latest": latest,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# 多源状态区分（第 10 周）
+#
+#   POST /api/v1/observations   板端上报「某源现在好不好」（网络/时钟/IMU 自检…）
+#   GET  /api/v1/sources        某台设备六个源的四态 + 数据年龄 + 归因明细
+#   GET  /api/v1/observations   观测历史（下钻排障用）
+#
+# 刻意不动 /api/v1/devices：那个接口被页面每 800ms 轮询，必须保持轻量。
+# 四态明细是「点开才看」的下钻接口，单独一条路由、单独一个页签。
+# ---------------------------------------------------------------------------
+def _observation_view(row):
+    """observations 行 → 对外结构（附中文源名、对时可信标记、解析好的 metrics）。"""
+    d = dict(row)
+    ts = d.get("ts_ms")
+    metrics = None
+    if d.get("metrics"):
+        try:
+            metrics = json.loads(d["metrics"])
+        except (ValueError, TypeError):
+            metrics = None
+    return {
+        "id": d["id"],
+        "device_id": d["device_id"],
+        "source": d["source"],
+        "source_cn": SOURCE_SPECS.get(d["source"], {}).get("cn", d["source"]),
+        "ok": bool(d["ok"]),
+        "detail": d.get("detail"),
+        "metrics": metrics,
+        "ts_ms": ts,
+        "ts_ms_str": _fmt_epoch_ms(ts) if ts is not None else None,
+        # 与 photos 同口径：板端未对时时 ts_ms 是 1970 起的开机秒数，不能当时刻用。
+        "clock_synced": bool(ts is not None and ts >= EPOCH_SANE_MS),
+        "received_at": d["received_at"],
+        "received_at_str": _fmt_time(d["received_at"]),
+        "ip": d.get("ip"),
+    }
+
+
+def _obs_latest(conn, device_id, source, ok=None):
+    """某设备某源最近一条观测（ok=None 不限成败）。走 idx_obs_device_source。"""
+    sql = "SELECT * FROM observations WHERE device_id=? AND source=?"
+    args = [device_id, source]
+    if ok is not None:
+        sql += " AND ok=?"
+        args.append(1 if ok else 0)
+    sql += " ORDER BY received_at DESC, id DESC LIMIT 1"
+    return conn.execute(sql, args).fetchone()
+
+
+def _prune_observations(conn, device_id, source, now):
+    """观测保留策略：写入时顺手删掉超龄行（惰性，不引入后台线程）。
+
+    与 tasks/events 的惰性过期同一套路。观测是周期日志（板端每 60s 一条），
+    不清理就会单调增长；按 (device_id, source) 删，不会误删别的设备/源。
+    """
+    if OBS_RETENTION_S <= 0:
+        return
+    conn.execute(
+        "DELETE FROM observations WHERE device_id=? AND source=? AND received_at<?",
+        (device_id, source, now - OBS_RETENTION_S))
+
+
+def _task_fail_summary(conn, device_id, kind):
+    """某类任务的失败次数 / 最近失败时刻 / 最近失败原因。
+
+    completed_at 可能为空（板端没回执就超时了），退回 created_at：
+    「什么时候失败的」宁可给个近似值，也不要因为缺一个字段就判成从未失败。
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) AS n, MAX(COALESCE(completed_at, created_at)) AS t"
+        " FROM tasks WHERE device_id=? AND kind=?"
+        " AND status IN ('failed','timeout')", (device_id, kind)).fetchone()
+    n, t = row["n"], row["t"]
+    reason = None
+    if t is not None:
+        last = conn.execute(
+            "SELECT status, error FROM tasks WHERE device_id=? AND kind=?"
+            " AND status IN ('failed','timeout')"
+            " ORDER BY COALESCE(completed_at, created_at) DESC LIMIT 1",
+            (device_id, kind)).fetchone()
+        if last is not None:
+            reason = last["error"] or last["status"]
+    return n, t, reason
+
+
+def _max_ts(a, b):
+    """两个可空时间戳取较晚者（都空则 None）。"""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
+
+
+def _fmt_age(seconds):
+    """秒 → 人话年龄（页面直接显示，不必再算一遍）。"""
+    if seconds is None:
+        return "未知"
+    s = max(0.0, float(seconds))
+    if s < 1:
+        return "不到 1 秒"
+    if s < 60:
+        return f"{s:.0f} 秒"
+    if s < 3600:
+        return f"{int(s // 60)} 分 {int(s % 60)} 秒"
+    if s < 86400:
+        return f"{int(s // 3600)} 小时 {int(s % 3600 // 60)} 分"
+    return f"{int(s // 86400)} 天 {int(s % 86400 // 3600)} 小时"
+
+
+def _source_note(src, state, age_s, stale_after_s, reason, paused):
+    """一句话归因 —— 四态本身只是标签，这里解释「为什么是这个态」。"""
+    if state == SOURCE_STATE_NEVER:
+        if src == "live":
+            return ("还没有帧。直播证据只在内存保留最新一帧，"
+                    f"停推 {LIVE_STALE_EVICT_S // 60} 分钟后会被释放。")
+        if SOURCE_SPECS[src]["evidence"] == "observations":
+            return "板端还没上报过该源的观测，无法判断好坏（未尝试不等于失败）。"
+        return "还没有任何成功或失败证据：板端没上报过，也没报过失败。"
+    if state == SOURCE_STATE_FAILED:
+        return f"最近一次证据是失败：{reason or '板端未给出原因'}。"
+    if state == SOURCE_STATE_STALE:
+        head = f"上次成功在 {_fmt_age(age_s)}前，超过 {stale_after_s:g}s 阈值。"
+        if src == "imu" and paused:
+            return head + "周期上报正被主动暂停，陈旧是预期行为，不是故障。"
+        return head + "可能是暂停/断电/掉线；最后一次采集本身是成功的。"
+    return f"{_fmt_age(age_s)}前刚更新。"
+
+
+def _device_sources(conn, device_id, now=None):
+    """一台设备 × 六个源的四态明细（列表，顺序 = SOURCE_ORDER）。
+
+    每个源的成功/失败证据来自两处，取**较晚**的那条定状态：
+      ① 数据证据：uploads / photos / voice_notes 入库，或 capture/camera 任务失败
+      ② 板端观测：observations 里该源的 ok=1 / ok=0
+    这样「照片刚入库、但板端同时报摄像头初始化失败」不会被数据盖掉，
+    反过来「板端说网络好了、但三小时没数据」也不会被观测盖掉。
+    """
+    now = time.time() if now is None else now
+    paused = device_id in _paused_devices(conn)
+
+    up = conn.execute(
+        "SELECT COUNT(*) AS n, MAX(received_at) AS t"
+        " FROM uploads WHERE device_id=?", (device_id,)).fetchone()
+    ph = conn.execute(
+        "SELECT COUNT(*) AS n, MAX(received_at) AS t,"
+        " SUM(CASE WHEN purged_at IS NOT NULL THEN 1 ELSE 0 END) AS purged"
+        " FROM photos WHERE device_id=?", (device_id,)).fetchone()
+    vo = conn.execute(
+        "SELECT SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_n,"
+        " MAX(CASE WHEN status='ok' THEN created_at END) AS ok_t,"
+        " SUM(CASE WHEN status<>'ok' THEN 1 ELSE 0 END) AS fail_n,"
+        " MAX(CASE WHEN status<>'ok' THEN created_at END) AS fail_t"
+        " FROM voice_notes WHERE device_id=?", (device_id,)).fetchone()
+    imu_n, imu_at, imu_reason = _task_fail_summary(conn, device_id, "capture")
+    cam_n, cam_at, cam_reason = _task_fail_summary(conn, device_id, "camera")
+
+    voice_reason = None
+    if vo["fail_t"] is not None:
+        r = conn.execute(
+            "SELECT status, error FROM voice_notes"
+            " WHERE device_id=? AND status<>'ok'"
+            " ORDER BY created_at DESC LIMIT 1", (device_id,)).fetchone()
+        if r is not None:
+            # status 是失败的**类别**（no_speech / asr_unavailable），error 是细节。
+            # 两个都留：只给 error 会丢掉「到底是没说话还是识别器不可用」这个归因。
+            voice_reason = r["status"] + (f"：{r['error']}" if r["error"] else "")
+
+    # 直播读路径刻意不淘汰（与 GET /api/v1/live 一致）：停推后仍显示最后一帧。
+    with _live_lock:
+        entry = _live_frames.get(device_id)
+        live_at = float(entry["received_at"]) if entry else None
+        live_seq = entry["seq"] if entry else None
+
+    obs_agg = {r["source"]: r for r in conn.execute(
+        "SELECT source, COUNT(*) AS n,"
+        " SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END) AS ok_n,"
+        " SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS fail_n,"
+        " MAX(CASE WHEN ok=1 THEN received_at END) AS ok_t,"
+        " MAX(CASE WHEN ok=0 THEN received_at END) AS fail_t"
+        " FROM observations WHERE device_id=? GROUP BY source",
+        (device_id,)).fetchall()}
+
+    data = {
+        "imu": {"ok_at": up["t"], "ok_n": up["n"],
+                "fail_at": imu_at, "fail_n": imu_n, "reason": imu_reason,
+                "extra": {"periodic_paused": paused}},
+        "camera": {"ok_at": ph["t"], "ok_n": ph["n"],
+                   "fail_at": cam_at, "fail_n": cam_n, "reason": cam_reason,
+                   "extra": {"purged": ph["purged"] or 0}},
+        "live": {"ok_at": live_at, "ok_n": 1 if entry else 0,
+                 "fail_at": None, "fail_n": 0, "reason": None,
+                 "extra": {"seq": live_seq,
+                           "active": bool(live_at is not None
+                                          and now - live_at <= LIVE_TIMEOUT_S)}},
+        "voice": {"ok_at": vo["ok_t"], "ok_n": vo["ok_n"] or 0,
+                  "fail_at": vo["fail_t"], "fail_n": vo["fail_n"] or 0,
+                  "reason": voice_reason, "extra": {}},
+        "network": {"ok_at": None, "ok_n": 0, "fail_at": None, "fail_n": 0,
+                    "reason": None, "extra": {}},
+        "clock": {"ok_at": None, "ok_n": 0, "fail_at": None, "fail_n": 0,
+                  "reason": None, "extra": {}},
+    }
+
+    out = []
+    for src in SOURCE_ORDER:
+        spec = SOURCE_SPECS[src]
+        d = data[src]
+        ok_at, fail_at = d["ok_at"], d["fail_at"]
+        ok_n, fail_n, reason = d["ok_n"], d["fail_n"], d["reason"]
+        oa = obs_agg.get(src)
+        if oa is not None:
+            ok_at = _max_ts(ok_at, oa["ok_t"])
+            ok_n += oa["ok_n"] or 0
+            fail_n += oa["fail_n"] or 0
+            if oa["fail_t"] is not None and (fail_at is None or oa["fail_t"] >= fail_at):
+                fail_at = oa["fail_t"]
+                fo = _obs_latest(conn, device_id, src, ok=False)
+                reason = (fo["detail"] if fo is not None else None) or "板端上报失败"
+        stale_after = spec["stale_after_s"]
+        state = _source_state(ok_at, fail_at, stale_after, now)
+        age_s = round(now - ok_at, 3) if ok_at is not None else None
+        obs = _obs_latest(conn, device_id, src)
+        out.append({
+            "source": src,
+            "name_cn": spec["cn"],
+            "evidence": spec["evidence"],
+            "state": state,
+            "state_cn": SOURCE_STATE_CN[state],
+            "age_s": age_s,
+            "age_text": _fmt_age(age_s),
+            "stale_after_s": stale_after,
+            "last_ok_at": ok_at,
+            "last_ok_at_str": _fmt_time(ok_at),
+            "last_fail_at": fail_at,
+            "last_fail_at_str": _fmt_time(fail_at),
+            "fail_reason": reason if state == SOURCE_STATE_FAILED else None,
+            "ok_count": ok_n,
+            "fail_count": fail_n,
+            "note": _source_note(src, state, age_s, stale_after, reason, paused),
+            "observation": _observation_view(obs) if obs is not None else None,
+            "extra": d["extra"],
+        })
+    return out
+
+
+@app.post("/api/v1/observations")
+async def post_observation(request: Request):
+    """板端观测上报 —— 「网络连上了 / 对时成功了 / IMU 自检过了」这类健康事实。
+
+    body: {"device_id":"…","source":"network|clock|imu|camera|live|voice",
+           "ok":true,"detail":"RSSI=-62dBm","metrics":{"rssi_dbm":-62},"ts_ms":…}
+
+    回执里带上该源**当前算出来的四态**：板端串口日志因此能直接看到
+    「上报 network ok → 服务端判为成功」，联调时不必再开页面猜。
+    """
+    if not _device_auth_ok(request):
+        return _unauthorized()
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    ok, result = validate_observation(payload)
+    if not ok:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False, "error": result})
+
+    ip = request.client.host if request.client else None
+    now = time.time()
+    conn = _connect()
+    try:
+        _prune_observations(conn, result["device_id"], result["source"], now)
+        cur = conn.execute(
+            "INSERT INTO observations (device_id, source, ok, detail, metrics,"
+            " ts_ms, received_at, ip) VALUES (?,?,?,?,?,?,?,?)",
+            (result["device_id"], result["source"], 1 if result["ok"] else 0,
+             result["detail"], result["metrics"], result["ts_ms"], now, ip))
+        conn.commit()
+        row = conn.execute("SELECT * FROM observations WHERE id=?",
+                           (cur.lastrowid,)).fetchone()
+        sources = _device_sources(conn, result["device_id"], now)
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500,
+                            content={"code": "DB_ERROR", "ok": False,
+                                     "error": f"create observation failed: {e}"})
+    finally:
+        conn.close()
+
+    state = next((s for s in sources if s["source"] == result["source"]), None)
+    return JSONResponse(status_code=201,
+                        content={"code": "OK", "ok": True,
+                                 "observation": _observation_view(row),
+                                 "source_state": state})
+
+
+@app.get("/api/v1/sources")
+def get_sources(request: Request):
+    """多源状态明细（第 10 周）—— ?device_id=… 必填。
+
+    返回六个源各自的四态、数据年龄、陈旧阈值、最近成功/失败时刻与一句话归因，
+    外加四态计数（页面顶部徽标直接用）。device_id 必填而不是「不传就返回全部」：
+    全设备 × 六源的下钻查询代价不小，而这个接口只服务「当前选中设备」的页签。
+    """
+    device_id = (request.query_params.get("device_id") or "").strip()
+    if not device_id:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "missing 'device_id'"})
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "invalid 'device_id'"})
+    now = time.time()
+    conn = _connect()
+    try:
+        # 先惰性判超时：否则早已 timeout 的采集任务仍算「待执行」，
+        # 而这里要把它算成 imu 源的一次失败证据，两处口径必须一致。
+        _expire_stale_tasks(conn, device_id)
+        conn.commit()
+        sources = _device_sources(conn, device_id, now)
+    finally:
+        conn.close()
+
+    counts = {s: 0 for s in SOURCE_STATES}
+    for s in sources:
+        counts[s["state"]] += 1
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "device_id": device_id,
+        "generated_at": now,
+        "generated_at_str": _fmt_time(now),
+        "states": counts,
+        "state_cn": dict(SOURCE_STATE_CN),
+        "sources": sources,
+    })
+
+
+@app.get("/api/v1/observations")
+def list_observations(request: Request):
+    """观测历史（下钻排障）—— ?device_id=…&source=…&limit=n（1-200，默认 20）。"""
+    device_id = (request.query_params.get("device_id") or "").strip()
+    source = (request.query_params.get("source") or "").strip().lower()
+    try:
+        limit = int(request.query_params.get("limit", 20))
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(200, limit))
+    if source and source not in OBS_SOURCES:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": f"unknown 'source' {source!r}"})
+
+    sql = "SELECT * FROM observations"
+    args, where = [], []
+    if device_id:
+        where.append("device_id=?")
+        args.append(device_id)
+    if source:
+        where.append("source=?")
+        args.append(source)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY received_at DESC, id DESC LIMIT ?"
+    args.append(limit)
+
+    conn = _connect()
+    try:
+        rows = conn.execute(sql, args).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) AS n FROM observations"
+            + (" WHERE " + " AND ".join(where) if where else ""),
+            args[:-1]).fetchone()["n"]
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "count": len(rows), "total": total,
+        "retention_s": OBS_RETENTION_S,
+        "observations": [_observation_view(r) for r in rows],
+    })
 
 
 @app.get("/api/v1/devices")

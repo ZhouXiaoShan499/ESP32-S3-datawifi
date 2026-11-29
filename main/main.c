@@ -5892,6 +5892,196 @@ static void housekeeping_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(HK_TICK_MS));
     }
 }
+
+/* ================================================================
+ *  多源观测上报（第 10 周）—— 板端 → 服务端的「健康事实」
+ *
+ *  在此之前板端只报**数据**（upload / photos / live / voice）与**回执**
+ *  （tasks ack/fail/applied、events trigger）。服务端因此只能看到「有没有
+ *  数据」，看不到「为什么没有」：uploads=0 既可能是还没开始采，也可能是
+ *  IMU 探测失败、WiFi 掉线、SNTP 没对上时 —— 三种情况在页面上长得一样。
+ *
+ *  这里每 60 s（以及 WiFi 重连后立刻）上报三条观测：
+ *    network ：是否拿到 IP + RSSI + IP 地址 + 关联状态
+ *    clock   ：SNTP 是否已同步 + 当前 epoch
+ *    imu     ：加速度计是否初始化成功 + 读失败累计次数
+ *  服务端把它们与数据证据一起算成四态（未尝试/失败/成功/陈旧），
+ *  见 server/main.py 的 _device_sources 与 GET /api/v1/sources。
+ *
+ *  为什么独立成任务而不是塞进 housekeeping：每条观测是一次阻塞 HTTP
+ *  （最长 TASK_HTTP_TIMEOUT_MS=5 s），三条最坏 15 s。housekeeping 还要每
+ *  100 ms 刷 UI、每 5 s 做 WiFi 自愈，被拖住就会连累 LCD 与自愈节拍 ——
+ *  与 loop_task 独立于 task_poll_task 的理由完全一致。优先级 2（最低），
+ *  网络差时只拖慢自己，不影响采样与上报。
+ *
+ *  掉线本身**报不出去**（没网），所以刻意不在断网时重试：服务端会看到
+ *  network 观测停止更新 → 判「陈旧」，这正是想要的语义（陈旧≠失败）。
+ * ================================================================ */
+#define OBS_API_PATH            "/api/v1/observations"
+#define OBS_REPORT_PERIOD_MS    60000     /* 常规上报周期 */
+#define OBS_TICK_MS             1000      /* 心跳：及时发现 WiFi 重连 */
+#define OBS_TASK_STACK          5120      /* cJSON + 1 次 HTTP（同 loop_task） */
+#define OBS_DETAIL_LEN          96
+
+/* IMU 读失败累计次数：sampler 每次 app_accel_read 失败 +1。只增不减 ——
+ * 服务端判状态只看最近一次观测的 ok，计数只作为归因细节随 metrics 带上。 */
+static volatile uint32_t s_imu_read_errors = 0;
+
+/* metrics 的所有权交给本函数：成功则挂到 root 上随 root 一起释放，
+ * 任何 early return 都自行释放，调用方不必再管。 */
+static bool obs_post(const char *source, bool ok, const char *detail,
+                     cJSON *metrics)
+{
+    char url[192];
+    if (!server_api_url(url, sizeof(url), OBS_API_PATH)) {
+        cJSON_Delete(metrics);
+        return false;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        cJSON_Delete(metrics);
+        return false;
+    }
+    cJSON_AddStringToObject(root, "device_id", CONFIG_SENSOR_DEVICE_ID);
+    cJSON_AddStringToObject(root, "source", source);
+    cJSON_AddBoolToObject(root, "ok", ok);
+    if (detail) {
+        cJSON_AddStringToObject(root, "detail", detail);
+    }
+    if (metrics) {
+        cJSON_AddItemToObject(root, "metrics", metrics);
+    }
+    /* 未对时时 time(NULL) 是 1970 起的开机秒数：照发不做特殊处理，服务端按
+     * EPOCH_SANE_MS 判 clock_synced=false，不会把它当真实时刻（与 photos/live
+     * 同口径）。在这里伪造一个「看起来合理」的时间戳反而会污染归因。 */
+    cJSON_AddNumberToObject(root, "ts_ms", (double)(time(NULL) * 1000LL));
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) {
+        log_heap("obs: print failed");
+        return false;
+    }
+    bool sent = http_post_text(url, body);
+    free(body);
+    ESP_LOGI(TAG, "[obs] %s ok=%d -> %s", source, ok ? 1 : 0,
+             sent ? "OK" : "FAIL");
+    return sent;
+}
+
+static void obs_report_network(void)
+{
+    bool connected = s_wifi_connected;
+    char detail[OBS_DETAIL_LEN];
+    char ip[16] = "0.0.0.0";
+    int rssi = 0;
+
+    cJSON *m = cJSON_CreateObject();
+    if (!m) {
+        return;
+    }
+    /* RSSI 以前只在开机扫描诊断里打印过（wifi_scan_probe_dump），运行期从不
+     * 上报。这里用 esp_wifi_sta_get_ap_info 取当前关联 AP 的信号强度：
+     * 「有 IP 但 RSSI=-88」和「有 IP 且 RSSI=-45」是两种完全不同的现场。 */
+    wifi_ap_record_t ap = {0};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        rssi = ap.rssi;
+        cJSON_AddNumberToObject(m, "rssi_dbm", rssi);
+    }
+    esp_netif_ip_info_t ip_info = {0};
+    if (s_sta_netif != NULL &&
+        esp_netif_get_ip_info(s_sta_netif, &ip_info) == ESP_OK &&
+        ip_info.ip.addr != 0) {
+        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&ip_info.ip));
+    }
+    cJSON_AddStringToObject(m, "ip", ip);
+    cJSON_AddBoolToObject(m, "link_up", s_wifi_link_up);
+
+    if (connected) {
+        snprintf(detail, sizeof(detail), "WiFi 已连接 RSSI=%ddBm IP=%s", rssi, ip);
+    } else if (s_wifi_link_up) {
+        snprintf(detail, sizeof(detail), "已关联但无 IP（DHCP 未发租约）");
+    } else {
+        snprintf(detail, sizeof(detail), "WiFi 未关联");
+    }
+    obs_post("network", connected, detail, m);
+}
+
+static void obs_report_clock(void)
+{
+    bool synced = s_time_synced;
+    long long now_s = (long long)time(NULL);
+    char detail[OBS_DETAIL_LEN];
+    cJSON *m = cJSON_CreateObject();
+    if (!m) {
+        return;
+    }
+    cJSON_AddNumberToObject(m, "epoch_s", (double)now_s);
+    cJSON_AddBoolToObject(m, "synced", synced);
+    if (synced) {
+        snprintf(detail, sizeof(detail), "SNTP 已同步 epoch=%lld", now_s);
+    } else {
+        snprintf(detail, sizeof(detail), "SNTP 未同步（epoch=%lld 不可信）", now_s);
+    }
+    obs_post("clock", synced, detail, m);
+}
+
+static void obs_report_imu(void)
+{
+    /* 板端没有专门的 IMU 健康标志，健康就体现在 s_accel 是否非空：
+     * app_accel_init 里 I2C 探测 / WHO_AM_I / 唤醒 / 量程配置任一步失败都会
+     * 把它置回 NULL。读失败次数另计，用来区分「初始化好了但总线偶发出错」。 */
+    bool ok = (s_accel != NULL);
+    unsigned errs = (unsigned)s_imu_read_errors;
+    char detail[OBS_DETAIL_LEN];
+    cJSON *m = cJSON_CreateObject();
+    if (!m) {
+        return;
+    }
+    cJSON_AddBoolToObject(m, "initialized", ok);
+    cJSON_AddNumberToObject(m, "read_errors", (double)errs);
+    if (ok) {
+        snprintf(detail, sizeof(detail), "IMU 已初始化，读失败累计 %u 次", errs);
+    } else {
+        snprintf(detail, sizeof(detail), "IMU 未找到（I2C 探测/WHO_AM_I 失败）");
+    }
+    obs_post("imu", ok, detail, m);
+}
+
+static void obs_report_task(void *arg)
+{
+    (void)arg;
+    char url[192];
+    if (!server_api_url(url, sizeof(url), OBS_API_PATH)) {
+        ESP_LOGW(TAG, "[obs] cannot derive API base from '%s' - reporting disabled",
+                 CONFIG_SENSOR_SERVER_URL);
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "[obs] reporting network/clock/imu every %d ms",
+             OBS_REPORT_PERIOD_MS);
+
+    int64_t last_us = 0;
+    bool was_connected = false;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(OBS_TICK_MS));
+        if (!s_wifi_connected) {
+            was_connected = false;      /* 重连后立刻补报一次，不等下一个周期 */
+            continue;
+        }
+        int64_t now_us = esp_timer_get_time();
+        bool due = (now_us - last_us >= (int64_t)OBS_REPORT_PERIOD_MS * 1000);
+        if (was_connected && !due) {
+            continue;
+        }
+        was_connected = true;
+        last_us = now_us;
+        obs_report_network();
+        obs_report_clock();
+        obs_report_imu();
+    }
+}
+
 static void sampler_task(void *arg)
 {
     (void)arg;
@@ -5983,6 +6173,7 @@ static void sampler_task(void *arg)
                 float ax, ay, az;
                 esp_err_t ret = app_accel_read(&ax, &ay, &az);
                 if (ret != ESP_OK) {
+                    s_imu_read_errors++;    /* 供 obs_report_imu 归因（第 10 周） */
                     stop_collection_locked("IMU read failed");
                     xSemaphoreGive(s_state_mutex);
                     /* Resync timing after error */
@@ -7305,6 +7496,11 @@ void app_main(void)
     s_task_mutex = xSemaphoreCreateMutex();
     assert(s_task_mutex != NULL);
     xTaskCreate(task_poll_task, "task_poll", 10240, NULL, 3, NULL);
+
+    /* 10b. 多源观测上报（第 10 周）：network/clock/imu 健康事实，每 60 s 一次。
+     *      优先级 2（与 housekeeping 同级，最低）：三条阻塞 HTTP 最坏 15 s，
+     *      绝不能让它抢采样(8)/上报(4)/领任务(3)的 CPU。 */
+    xTaskCreate(obs_report_task, "obs_report", OBS_TASK_STACK, NULL, 2, NULL);
 
     /* (sizeof(upload_batch_t) + 100 samples) x UPLOAD_QUEUE_LEN is the worst-case
      * heap held by in-flight periodic batches; one on-demand capture adds

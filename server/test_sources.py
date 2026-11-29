@@ -1,0 +1,463 @@
+# -*- coding: utf-8 -*-
+"""
+多源状态区分自测（第 10 周）。
+
+第 9 周解决了「视觉判出问题后主动问人」，但页面仍然只有一个聚合数：uploads=0
+到底是没开始采、采失败了、还是采过但很久没更新？本脚本钉住四态模型的契约：
+
+  1. **四态**：未尝试 / 失败 / 成功 / 陈旧 互斥，由「最近一次证据」决定；
+  2. **数据年龄**：每个源各自的陈旧阈值（IMU 90s、照片/语音 1 天、直播 5s）；
+  3. **归因**：失败必须带原因（任务 error / 语音 status / 板端观测 detail），
+     陈旧必须能和「主动暂停」区分开 —— 暂停导致的陈旧不是故障；
+  4. **观测**：板端上报 network/clock/imu 健康，校验严格（ok="false" 必须拒），
+     观测失败晚于数据成功时不被数据盖掉，反之亦然；
+  5. **边界**：/devices 保持原样（800ms 轮询不能变重）、设备之间互不串味、
+     观测保留策略惰性生效、鉴权与既有板端接口一致。
+
+**不依赖 torch**：照片用最小 JPEG（入库只校验魔数），语音行直接写库
+（语音管线本身由 test_voice.py 覆盖），因此本脚本只测状态判据。
+
+用独立临时库与临时照片目录，不污染正式库。运行：python server/test_sources.py
+"""
+
+import os
+import shutil
+import sys
+import time
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_TEST_DB = os.path.join(_HERE, "data", "test_sources.db")
+_TEST_PHOTO_DIR = os.path.join(_HERE, "data", "test_sources_photos")
+
+
+def _remove_db_files(path):
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.remove(path + suffix)
+        except OSError:
+            pass
+
+
+_remove_db_files(_TEST_DB)
+if os.path.isdir(_TEST_PHOTO_DIR):
+    shutil.rmtree(_TEST_PHOTO_DIR)
+
+os.environ["SENSOR_DB"] = _TEST_DB
+os.environ["SENSOR_PHOTO_DIR"] = _TEST_PHOTO_DIR
+os.environ["SENSOR_HOST"] = "127.0.0.1"
+os.environ.pop("SENSOR_TOKEN", None)      # 鉴权在第 17 项里临时打开
+os.environ.pop("SENSOR_SOURCE_STALE_S", None)
+
+sys.path.insert(0, _HERE)
+from fastapi.testclient import TestClient  # noqa: E402
+import main  # noqa: E402
+
+main.init_db()
+client = TestClient(main.app)
+DEV = "esp32s3-eye-sources"
+OTHER = "esp32s3-eye-sources-2"
+
+# 只有 SOI/EOI 的最小 JPEG：照片入库只校验魔数，推理失败不影响状态判据。
+JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+
+def sources(dev=DEV):
+    r = client.get("/api/v1/sources", params={"device_id": dev})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    return body, {s["source"]: s for s in body["sources"]}
+
+
+def obs(source, ok, detail=None, metrics=None, ts_ms=None, dev=DEV, expect=201):
+    payload = {"device_id": dev, "source": source, "ok": ok}
+    if detail is not None:
+        payload["detail"] = detail
+    if metrics is not None:
+        payload["metrics"] = metrics
+    if ts_ms is not None:
+        payload["ts_ms"] = ts_ms
+    r = client.post("/api/v1/observations", json=payload)
+    assert r.status_code == expect, r.text
+    return r.json()
+
+
+def upload(dev=DEV, n=3, request_id=None):
+    payload = {"device_id": dev, "source": "qma6100p", "unit": "m/s^2",
+               "ts_ms": int(time.time() * 1000),
+               "samples": [{"seq": i, "t_ms": i * 10,
+                            "ax": 0.1, "ay": 0.2, "az": 9.8} for i in range(n)]}
+    if request_id:
+        payload["request_id"] = request_id
+        payload["trigger"] = "manual"
+    r = client.post("/api/v1/upload", json=payload)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def new_task(kind="capture", dev=DEV, **kw):
+    payload = {"device_id": dev, "kind": kind}
+    payload.update(kw)
+    r = client.post("/api/v1/tasks", json=payload)
+    assert r.status_code == 201, r.text
+    return r.json()["task"]["request_id"]
+
+
+def backdate(sql, args):
+    """把已有证据的时间回拨，用来在不 sleep 的前提下触发「陈旧」。"""
+    conn = main._connect()
+    try:
+        conn.execute(sql, args)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def main_run():
+    checks = 0
+
+    # ---- 1 空库：六源全部「未尝试」 -------------------------------------
+    body, by = sources()
+    assert [s["source"] for s in body["sources"]] == list(main.SOURCE_ORDER), body
+    assert all(s["state"] == "never" for s in body["sources"]), body
+    assert body["states"] == {"never": 6, "failed": 0, "ok": 0, "stale": 0}, body
+    assert by["imu"]["age_s"] is None and by["imu"]["last_ok_at"] is None, by["imu"]
+    assert "未尝试" in by["network"]["note"], by["network"]
+    r = client.get("/api/v1/sources")
+    assert r.status_code == 400, r.text
+    r = client.get("/api/v1/sources", params={"device_id": "../etc"})
+    assert r.status_code == 400, r.text
+    print("[PASS] 空库六源全「未尝试」，计数 never=6；缺/非法 device_id 均 400")
+    checks += 1
+
+    # ---- 2 imu 成功 + /devices 不受影响 ---------------------------------
+    up = upload()
+    body, by = sources()
+    imu = by["imu"]
+    assert imu["state"] == "ok" and imu["age_s"] < 5, imu
+    assert imu["ok_count"] == 1 and imu["fail_count"] == 0, imu
+    assert imu["evidence"] == "uploads" and imu["stale_after_s"] == 90.0, imu
+    assert "刚更新" in imu["note"], imu
+    dev_row = next(d for d in client.get("/api/v1/devices").json()["devices"]
+                   if d["device_id"] == DEV)
+    assert set(dev_row) == {"device_id", "uploads", "photos", "last_seen",
+                            "pending_tasks", "periodic_paused"}, dev_row
+    print("[PASS] 上传一批 → imu「成功」age<5s；/devices 字段集合保持原样（仍轻量）")
+    checks += 1
+
+    # ---- 3 imu 陈旧 -----------------------------------------------------
+    backdate("UPDATE uploads SET received_at=? WHERE device_id=?",
+             (time.time() - 400, DEV))
+    body, by = sources()
+    imu = by["imu"]
+    assert imu["state"] == "stale", imu
+    assert 395 < imu["age_s"] < 405, imu
+    assert "90s 阈值" in imu["note"], imu
+    assert "分" in imu["age_text"], imu
+    assert body["states"]["stale"] == 1, body
+    print("[PASS] 回拨 400s → imu「陈旧」，age≈400s，文案点明 90s 阈值与人话年龄")
+    checks += 1
+
+    # ---- 4 主动暂停导致的陈旧 ≠ 故障 ------------------------------------
+    rid_p = new_task("pause", duration_s=600)
+    client.post("/api/v1/tasks/%s/applied" % rid_p, json={})
+    body, by = sources()
+    imu = by["imu"]
+    assert imu["state"] == "stale", imu
+    assert imu["extra"]["periodic_paused"] is True, imu
+    assert "主动暂停" in imu["note"] and "不是故障" in imu["note"], imu
+    rid_r = new_task("resume")
+    client.post("/api/v1/tasks/%s/applied" % rid_r, json={})
+    _, by = sources()
+    assert by["imu"]["extra"]["periodic_paused"] is False, by["imu"]
+    print("[PASS] 暂停中陈旧 → 文案明确「主动暂停…不是故障」；恢复后标记归零")
+    checks += 1
+
+    # ---- 5 imu 失败 → 再成功 --------------------------------------------
+    rid_f = new_task("capture", sample_count=5)
+    r = client.post("/api/v1/tasks/%s/fail" % rid_f,
+                    json={"error": "IMU read failed: I2C timeout"})
+    assert r.status_code == 200, r.text
+    body, by = sources()
+    imu = by["imu"]
+    assert imu["state"] == "failed", imu
+    assert imu["fail_count"] == 1, imu
+    assert "I2C timeout" in imu["fail_reason"], imu
+    assert "失败" in imu["note"], imu
+    upload()
+    _, by = sources()
+    assert by["imu"]["state"] == "ok", by["imu"]
+    assert by["imu"]["fail_reason"] is None, by["imu"]
+    print("[PASS] 采集任务 failed → imu「失败」并带板端原因；新批次入库后回到「成功」")
+    checks += 1
+
+    # ---- 6 camera：照片成功 / 任务超时失败 / 失效计数 --------------------
+    r = client.post("/api/v1/photos",
+                    params={"device_id": DEV, "ts_ms": int(time.time() * 1000),
+                            "w": 640, "h": 480},
+                    content=JPEG, headers={"Content-Type": "image/jpeg"})
+    assert r.status_code == 201, r.text
+    pid = r.json()["photo_id"]
+    _, by = sources()
+    assert by["camera"]["state"] == "ok" and by["camera"]["ok_count"] == 1, by["camera"]
+    rid_cam = new_task("camera")
+    backdate("UPDATE tasks SET expires_at=? WHERE request_id=?",
+             (time.time() - 1, rid_cam))
+    _, by = sources()
+    cam = by["camera"]
+    assert cam["state"] == "failed", cam
+    assert cam["fail_count"] == 1 and cam["fail_reason"], cam
+    backdate("UPDATE photos SET purged_at=? WHERE id=?", (time.time(), pid))
+    _, by = sources()
+    assert by["camera"]["extra"]["purged"] == 1, by["camera"]
+    print("[PASS] camera：照片入库→成功；任务惰性判 timeout→失败；purged 计数单列")
+    checks += 1
+
+    # ---- 7 voice：ok / no_speech ----------------------------------------
+    conn = main._connect()
+    try:
+        now = time.time()
+        conn.execute(
+            "INSERT INTO voice_notes (request_id, device_id, source, status,"
+            " text, created_at) VALUES (?,?,?,?,?,?)",
+            ("voice-ok-1", DEV, "device", "ok", "开始采集", now - 60))
+        conn.execute(
+            "INSERT INTO voice_notes (request_id, device_id, source, status,"
+            " error, created_at) VALUES (?,?,?,?,?,?)",
+            ("voice-bad-1", DEV, "device", "no_speech", "未检测到语音", now))
+        conn.commit()
+    finally:
+        conn.close()
+    _, by = sources()
+    v = by["voice"]
+    assert v["state"] == "failed", v
+    assert v["ok_count"] == 1 and v["fail_count"] == 1, v
+    assert "no_speech" in v["fail_reason"], v
+    backdate("UPDATE voice_notes SET created_at=? WHERE request_id=?",
+             (time.time(), "voice-ok-1"))
+    _, by = sources()
+    assert by["voice"]["state"] == "ok", by["voice"]
+    print("[PASS] voice：no_speech 晚于 ok → 失败并带 status；成功更晚 → 回到成功")
+    checks += 1
+
+    # ---- 8 live：内存帧 → 成功 / 陈旧 ------------------------------------
+    r = client.post("/api/v1/live",
+                    params={"device_id": DEV, "ts_ms": int(time.time() * 1000),
+                            "w": 320, "h": 240},
+                    content=JPEG, headers={"Content-Type": "image/jpeg"})
+    assert r.status_code == 201, r.text
+    seq = r.json()["seq"]
+    _, by = sources()
+    live = by["live"]
+    assert live["state"] == "ok", live
+    assert live["extra"]["seq"] == seq and live["extra"]["active"] is True, live
+    assert live["evidence"] == "memory", live
+    with main._live_lock:
+        main._live_frames[DEV]["received_at"] = time.time() - 30
+    _, by = sources()
+    live = by["live"]
+    assert live["state"] == "stale", live
+    assert live["extra"]["active"] is False, live
+    assert "内存" in live["note"] or "阈值" in live["note"], live
+    print("[PASS] live：推帧→成功(active/seq)；30s 无帧→陈旧(active=false)，阈值 5s")
+    checks += 1
+
+    # ---- 9 观测校验 ------------------------------------------------------
+    for bad, why in (
+        ({"source": "network", "ok": True}, "缺 device_id"),
+        ({"device_id": DEV, "ok": True}, "缺 source"),
+        ({"device_id": DEV, "source": "gps", "ok": True}, "未知 source"),
+        ({"device_id": DEV, "source": "network", "ok": "false"}, "ok 是字符串"),
+        ({"device_id": DEV, "source": "network", "ok": 2}, "ok 非 0/1"),
+        ({"device_id": DEV, "source": "network", "ok": True, "metrics": [1]}, "metrics 非对象"),
+        ({"device_id": DEV, "source": "network", "ok": True, "ts_ms": "now"}, "ts_ms 非整数"),
+        ({"device_id": DEV, "source": "network", "ok": True, "detail": 5}, "detail 非字符串"),
+    ):
+        r = client.post("/api/v1/observations", json=bad)
+        assert r.status_code == 400, (why, r.status_code, r.text)
+    long_detail = "x" * 500
+    body = obs("network", True, detail=long_detail)
+    assert len(body["observation"]["detail"]) == main.OBS_MAX_DETAIL_LEN, body
+    print("[PASS] 观测校验：8 种非法 body 全 400（ok=\"false\" 也拒）；detail 截断到 200")
+    checks += 1
+
+    # ---- 10 network 观测：成功 → 失败 → 恢复 -----------------------------
+    body = obs("network", True, detail="WiFi 已连接",
+               metrics={"rssi_dbm": -62, "ip": "192.0.2.31"},
+               ts_ms=int(time.time() * 1000))
+    st = body["source_state"]
+    assert st["state"] == "ok" and st["source"] == "network", st
+    o = body["observation"]
+    assert o["metrics"]["rssi_dbm"] == -62 and o["clock_synced"] is True, o
+    assert o["source_cn"] == "网络连接", o
+    obs("network", False, detail="WiFi 掉线：DHCP 无响应")
+    _, by = sources()
+    net = by["network"]
+    assert net["state"] == "failed", net
+    assert "DHCP" in net["fail_reason"], net
+    assert net["ok_count"] == 2 and net["fail_count"] == 1, net
+    assert net["observation"]["ts_ms_str"] is None, net["observation"]
+    obs("network", True, detail="WiFi 重连成功")
+    _, by = sources()
+    assert by["network"]["state"] == "ok", by["network"]
+    print("[PASS] network：ok→成功(回执带四态/RSSI/对时)；掉线→失败带原因；重连→恢复")
+    checks += 1
+
+    # ---- 11 clock：未对时的 ts_ms 不可信 ----------------------------------
+    body = obs("clock", False, detail="SNTP 未同步", ts_ms=12345678)
+    assert body["observation"]["clock_synced"] is False, body
+    assert body["source_state"]["state"] == "failed", body
+    body = obs("clock", True, detail="SNTP 已同步",
+               ts_ms=int(time.time() * 1000))
+    assert body["observation"]["clock_synced"] is True, body
+    assert body["source_state"]["state"] == "ok", body
+    _, by = sources()
+    assert by["clock"]["stale_after_s"] == 180.0, by["clock"]
+    print("[PASS] clock：ts_ms=12345678 判未对时；同步后→成功，阈值 180s")
+    checks += 1
+
+    # ---- 12 观测与数据证据互相不盖 ----------------------------------------
+    # 照片刚入库（camera 成功），但板端紧接着报摄像头失败 → 必须判失败。
+    r = client.post("/api/v1/photos",
+                    params={"device_id": DEV, "ts_ms": int(time.time() * 1000)},
+                    content=JPEG, headers={"Content-Type": "image/jpeg"})
+    assert r.status_code == 201, r.text
+    _, by = sources()
+    assert by["camera"]["state"] == "ok", by["camera"]
+    obs("camera", False, detail="摄像头初始化失败：SCCB 无应答")
+    _, by = sources()
+    assert by["camera"]["state"] == "failed", by["camera"]
+    assert "SCCB" in by["camera"]["fail_reason"], by["camera"]
+    # 反过来：板端说 IMU 自检失败，但随后真的上传了数据 → 数据说了算。
+    obs("imu", False, detail="IMU 自检失败：WHO_AM_I=0x00")
+    _, by = sources()
+    assert by["imu"]["state"] == "failed", by["imu"]
+    upload()
+    _, by = sources()
+    assert by["imu"]["state"] == "ok", by["imu"]
+    print("[PASS] 归因不被盖掉：观测失败晚于照片成功→失败；数据成功晚于观测失败→成功")
+    checks += 1
+
+    # ---- 13 观测保留策略（惰性） ------------------------------------------
+    body = obs("network", True, detail="现在")
+    keep_id = body["observation"]["id"]
+    backdate("UPDATE observations SET received_at=? WHERE device_id=? AND id<>?",
+             (time.time() - main.OBS_RETENTION_S - 10, DEV, keep_id))
+    conn = main._connect()
+    try:
+        n_before = conn.execute("SELECT COUNT(*) AS n FROM observations"
+                                " WHERE device_id=?", (DEV,)).fetchone()["n"]
+    finally:
+        conn.close()
+    assert n_before > 1, n_before
+    obs("network", True, detail="又一次")
+    conn = main._connect()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM observations WHERE device_id=? AND source='network'",
+            (DEV,)).fetchall()
+        others = conn.execute(
+            "SELECT COUNT(*) AS n FROM observations"
+            " WHERE device_id=? AND source<>'network'", (DEV,)).fetchone()["n"]
+    finally:
+        conn.close()
+    ids = {r["id"] for r in rows}
+    assert keep_id in ids, ids
+    assert len(ids) == 2, (n_before, ids)
+    assert others == 4, others      # 别的源不该被这次写入顺手删掉
+    print("[PASS] 保留策略：超龄观测在下次写入时被清掉，只清本源，新行保留（惰性）")
+    checks += 1
+
+    # ---- 14 观测历史接口 --------------------------------------------------
+    r = client.get("/api/v1/observations", params={"device_id": DEV, "source": "clock"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["count"] == 2 and body["total"] == 2, body
+    assert all(o["source"] == "clock" for o in body["observations"]), body
+    assert body["observations"][0]["received_at"] >= body["observations"][1]["received_at"]
+    assert body["retention_s"] == main.OBS_RETENTION_S, body
+    r = client.get("/api/v1/observations", params={"device_id": DEV, "limit": 1})
+    assert r.json()["count"] == 1 and r.json()["total"] > 1, r.text
+    r = client.get("/api/v1/observations", params={"source": "gps"})
+    assert r.status_code == 400, r.text
+    print("[PASS] 观测历史：source 过滤 / limit / total / 倒序 / 未知 source 400")
+    checks += 1
+
+    # ---- 15 设备隔离 ------------------------------------------------------
+    obs("network", False, detail="另一台掉线", dev=OTHER)
+    upload(dev=OTHER)
+    _, by = sources()
+    assert by["network"]["state"] == "ok", by["network"]
+    _, by_other = sources(OTHER)
+    assert by_other["network"]["state"] == "failed", by_other["network"]
+    assert by_other["imu"]["state"] == "ok", by_other["imu"]
+    assert by_other["camera"]["state"] == "never", by_other["camera"]
+    print("[PASS] 设备隔离：另一台的失败观测/上传不串到本设备，各自六源独立")
+    checks += 1
+
+    # ---- 16 四态计数恒等 --------------------------------------------------
+    body, _ = sources()
+    assert sum(body["states"].values()) == len(main.SOURCE_ORDER), body
+    assert body["state_cn"] == main.SOURCE_STATE_CN, body
+    assert body["generated_at_str"], body
+    for s in body["sources"]:
+        assert s["state"] in main.SOURCE_STATES, s
+        assert s["state_cn"] == main.SOURCE_STATE_CN[s["state"]], s
+        assert s["note"], s
+    print("[PASS] 四态计数合计=6，每源都有中文态与归因文案，无第五种状态")
+    checks += 1
+
+    # ---- 17 鉴权与既有板端接口一致 ----------------------------------------
+    real_token = main.SENSOR_TOKEN
+    main.SENSOR_TOKEN = "test-token"
+    try:
+        r = client.post("/api/v1/observations",
+                        json={"device_id": DEV, "source": "network", "ok": True})
+        assert r.status_code == 401, r.text
+        r = client.post("/api/v1/observations",
+                        json={"device_id": DEV, "source": "network", "ok": True},
+                        headers={"Authorization": "Bearer test-token"})
+        assert r.status_code == 201, r.text
+        r = client.get("/api/v1/sources", params={"device_id": DEV})
+        assert r.status_code == 200, "Web 读接口不该要 Token"
+    finally:
+        main.SENSOR_TOKEN = real_token
+    print("[PASS] 鉴权：SENSOR_TOKEN 开启后板端观测要 Bearer，/sources 读接口不要")
+    checks += 1
+
+    # ---- 18 阈值可配置 ----------------------------------------------------
+    real = main.SOURCE_SPECS["imu"]["stale_after_s"]
+    main.SOURCE_SPECS["imu"]["stale_after_s"] = 0.001
+    try:
+        time.sleep(0.01)
+        _, by = sources()
+        assert by["imu"]["state"] == "stale", by["imu"]
+        assert by["imu"]["stale_after_s"] == 0.001, by["imu"]
+    finally:
+        main.SOURCE_SPECS["imu"]["stale_after_s"] = real
+    _, by = sources()
+    assert by["imu"]["state"] == "ok", by["imu"]
+    print("[PASS] 陈旧阈值可按源调整（SENSOR_SOURCE_STALE_S / 注册表），改回即恢复")
+    checks += 1
+
+    print("\n全部通过：%d 项断言" % checks)
+
+
+if __name__ == "__main__":
+    try:
+        main_run()
+    finally:
+        with main._live_lock:
+            main._live_frames.pop(DEV, None)
+            main._live_frames.pop(OTHER, None)
+        _remove_db_files(_TEST_DB)
+        try:
+            shutil.rmtree(_TEST_PHOTO_DIR)
+        except OSError:
+            pass
+        print("[PASS] 临时库/临时照片目录/内存帧已清理")
