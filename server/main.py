@@ -464,7 +464,8 @@ def _source_state(last_ok_at, last_fail_at, stale_after_s, now):
 # 60 s），关联靠**各源自己的有效时间窗**而不是时间戳对齐。窗口内的证据算「当前」，
 # 窗口外的只作历史参考并标 within_window=false —— 这样「照片是 3 分钟前拍的、
 # 网络观测是 10 秒前报的」也能放进同一份上下文，不必等它们凑到同一秒。
-CONTEXT_RULE_VERSION = "ctx-1"      # 规则口径变更时递增；旧冲突记录靠它保持可解释
+CONTEXT_RULE_VERSION = "ctx-2"      # 规则口径变更时递增；旧冲突记录靠它保持可解释
+                                    # ctx-1 → ctx-2：第 12 周加入 R7（用户纠错优先）
 CONTEXT_LAYER_RAW = "raw"
 CONTEXT_LAYER_DERIVED = "derived"
 CONTEXT_LAYER_DECISION = "decision"
@@ -489,6 +490,7 @@ CONTEXT_RULES = {
     "R4": "缺失不等于失败：没有任何证据判未尝试，只进待确认，不算故障",
     "R5": "冲突显式化：两条证据互相矛盾时列进 conflicts，不静默取一条",
     "R6": "可解释优先：主动暂停导致的陈旧进 explained，不算冲突",
+    "R7": "用户纠错优先：人纠正或选稍后之后，抑制窗内不再重复提醒，配置变更逐版留档",
 }
 CONTEXT_CONFLICT_CN = {
     "C1": "板端报摄像头失败，但窗口内有新照片",
@@ -1007,6 +1009,46 @@ def init_db():
                 -- 去重按「同设备同规则同类型最近一条」查，与视觉询问冷却同一形状。
                 CREATE INDEX IF NOT EXISTS idx_ctx_conflict_device
                     ON context_conflicts (device_id, rule_id, kind, detected_at);
+
+                -- 第 12 周：主动提醒的显式偏好。当前生效配置一台设备一行；
+                -- 每次变更都往 reminder_pref_versions 追加一版，回退也是写新版本，
+                -- 历史永不删除（与 git revert 同一思路，审计链不断）。
+                CREATE TABLE IF NOT EXISTS reminder_prefs (
+                    device_id  TEXT PRIMARY KEY,
+                    version    INTEGER NOT NULL,
+                    config     TEXT NOT NULL,      -- JSON：enabled/cooldown_s/ttl_s/quiet_until/snooze_until
+                    updated_at REAL NOT NULL,
+                    updated_by TEXT,
+                    reason     TEXT
+                );
+                CREATE TABLE IF NOT EXISTS reminder_pref_versions (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id  TEXT NOT NULL,
+                    version    INTEGER NOT NULL,   -- 0 是隐含默认版，不落库
+                    config     TEXT NOT NULL,
+                    action     TEXT NOT NULL,      -- set/feedback/rollback
+                    reason     TEXT,
+                    changed_by TEXT,
+                    changed_at REAL NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_reminder_version
+                    ON reminder_pref_versions (device_id, version);
+                -- 用户反馈记录：五种有限动作各留一行，并记下它把配置从哪版推到哪版。
+                CREATE TABLE IF NOT EXISTS reminder_feedback (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id      TEXT NOT NULL,
+                    request_id     TEXT,            -- 指向的提醒（reset_default 可为空）
+                    kind           TEXT,
+                    action         TEXT NOT NULL,   -- confirm/correct/ignore/later/reset_default
+                    detail         TEXT,            -- 这次反馈对后续提醒做了什么
+                    correction     TEXT,            -- JSON：corrected_label/snooze_s/note/recapture_request_id
+                    by             TEXT,
+                    version_before INTEGER NOT NULL,
+                    version_after  INTEGER NOT NULL,
+                    created_at     REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reminder_feedback_device
+                    ON reminder_feedback (device_id, created_at);
                 """
             )
             _migrate_uploads_columns(conn)
@@ -2551,9 +2593,12 @@ def vision_policy():
     }
 
 
+VISION_LABEL_CN = {"clear": "画面可用", "blocked": "镜头被遮挡",
+                   "degraded": "画面不可用"}
+
+
 def _vision_label_text(label):
-    return {"clear": "画面可用", "blocked": "镜头被遮挡",
-            "degraded": "画面不可用"}.get(label or "", label or "未知")
+    return VISION_LABEL_CN.get(label or "", label or "未知")
 
 
 def _vision_view(row, feedback=None):
@@ -2651,15 +2696,14 @@ def _vision_inquiry_text(result, kind):
 def _ask_vision_inquiry(photo_id, device_id, result, device_ts_ms=None):
     """判出不可用/未知/把握不足时主动登记一条询问；返回事件视图，被抑制则 None。
 
-    两道抑制闸门（见文件头「第 9 周」注释）：同类型已有未终态询问 → 不催；
-    距上一条同类型不足冷却秒数 → 不重问。先做惰性过期再判，否则一条早已
-    expired 的旧询问会被当成「还开着」，问题持续时就永远不再问第二次。
+    五道抑制闸门（_reminder_gate，顺序固定）：设备关了提醒 / 用户选了稍后 /
+    用户纠正过这个类型 / 同类型已有未终态询问 / 距上一条不足冷却秒数。
+    先做惰性过期再判，否则一条早已 expired 的旧询问会被当成「还开着」，
+    问题持续时就永远不再问第二次。
 
     调用方负责吞异常：询问是推理之后的附加动作，绝不能让它把一次成功的
     推理（乃至一次成功的照片上传）变成 500。
     """
-    if not VISION_INQUIRY_ENABLED:
-        return None
     # 推理本身失败（缺 torch / 模型缺失 / JPEG 解不开）不询问：那是服务端能力问题，
     # 让人「确认重拍」也修不好，而且它会让**每一张**照片都变成 rejected，
     # 一旦放行就会把询问队列刷爆。失败原因由 vision_results.error 承担。
@@ -2678,13 +2722,17 @@ def _ask_vision_inquiry(photo_id, device_id, result, device_ts_ms=None):
             " WHERE device_id=? AND kind=? ORDER BY created_at DESC LIMIT 1",
             (device_id, kind),
         ).fetchone()
-        if prev is not None:
-            if prev["status"] not in EVENT_TERMINAL_STATES:
-                conn.commit()
-                return None
-            if now - prev["created_at"] < VISION_INQUIRY_COOLDOWN_S:
-                conn.commit()
-                return None
+        # 第 12 周：闸门读该设备的显式偏好，不再直接用模块常量。
+        prefs = _reminder_prefs(conn, device_id)
+        blocked = _reminder_gate(prefs, kind,
+                                 prev["status"] if prev is not None else None,
+                                 prev["created_at"] if prev is not None else None,
+                                 now)
+        if blocked is not None:
+            conn.commit()
+            print(f"[sensor-server] vision: 询问被抑制（{blocked}）"
+                  f" device={device_id} kind={kind} v{prefs['version']}")
+            return None
         request_id = uuid.uuid4().hex
         conn.execute(
             "INSERT INTO events (request_id, device_id, source, kind, status,"
@@ -2693,7 +2741,7 @@ def _ask_vision_inquiry(photo_id, device_id, result, device_ts_ms=None):
             (request_id, device_id, VISION_INQUIRY_SOURCE, kind,
              EVENT_STATUS_PENDING, now,
              device_ts_ms if device_ts_ms and device_ts_ms >= EPOCH_SANE_MS else None,
-             now + EVENT_DEFAULT_TTL_S, None,
+             now + float(prefs["config"]["ttl_s"]), None,
              _vision_inquiry_text(result, kind), int(photo_id)),
         )
         conn.commit()
@@ -5077,7 +5125,72 @@ def _ctx_explained(derived):
     return out
 
 
-def _ctx_facts(derived, raw):
+def _ctx_reminders(prefs, now):
+    """L2 的一部分：用户显式偏好与短期抑制窗（第 12 周，R7）。"""
+    view = _reminder_config_view(prefs["config"], now)
+    view.update({"version": prefs["version"], "is_default": prefs["is_default"],
+                 "updated_at": prefs["updated_at"],
+                 "updated_at_str": prefs["updated_at_str"],
+                 "reason": prefs["reason"], "rule_id": "R7",
+                 "rule_version": CONTEXT_RULE_VERSION})
+    return view
+
+
+def _ctx_feedback_facts(reminders, now):
+    """用户表过的态也是已知事实 —— 否则页面会接着催一件人已经回答过的事。"""
+    out = []
+    for q in reminders["quiet"]:
+        if not q["active"]:
+            continue
+        out.append({
+            "fact_id": f"feedback#quiet#{q['kind']}",
+            "text": (f"用户纠正过「{q['kind_cn']}」，{_fmt_age(q['until'] - now)}内"
+                     "不再重复提醒。"),
+            "layer": CONTEXT_LAYER_DERIVED,
+            "source": VISION_INQUIRY_SOURCE,
+            "evidence_refs": [f"reminder_prefs#v{reminders['version']}"],
+            "updated_at": reminders["updated_at"],
+            "updated_at_str": reminders["updated_at_str"],
+            "age_s": None, "age_text": "未知",
+            "window_s": REMINDER_QUIET_S,
+            "within_window": True,
+            "rule_id": "R7",
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    if reminders["snoozed"]:
+        out.append({
+            "fact_id": "feedback#snooze",
+            "text": (f"用户选了「稍后」，{reminders['snooze_left_text']}内"
+                     "不主动提醒；未收口的询问仍然保留。"),
+            "layer": CONTEXT_LAYER_DECISION,
+            "source": VISION_INQUIRY_SOURCE,
+            "evidence_refs": [f"reminder_prefs#v{reminders['version']}"],
+            "updated_at": reminders["updated_at"],
+            "updated_at_str": reminders["updated_at_str"],
+            "age_s": None, "age_text": "未知",
+            "window_s": REMINDER_SNOOZE_S,
+            "within_window": True,
+            "rule_id": "R7",
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    if not reminders["enabled"]:
+        out.append({
+            "fact_id": "feedback#disabled",
+            "text": "该设备已关闭主动提醒：判出问题也不会主动催，只在本页列出。",
+            "layer": CONTEXT_LAYER_DECISION,
+            "source": VISION_INQUIRY_SOURCE,
+            "evidence_refs": [f"reminder_prefs#v{reminders['version']}"],
+            "updated_at": reminders["updated_at"],
+            "updated_at_str": reminders["updated_at_str"],
+            "age_s": None, "age_text": "未知",
+            "window_s": None, "within_window": True,
+            "rule_id": "R7",
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    return out
+
+
+def _ctx_facts(derived, raw, reminders, now):
     """已知事实：每条都带来源、更新时间、时间窗与规则号，页面可直接照着解释。"""
     out = []
     for d in derived:
@@ -5116,10 +5229,11 @@ def _ctx_facts(derived, raw):
             "rule_id": "R3",
             "rule_version": CONTEXT_RULE_VERSION,
         })
+    out += _ctx_feedback_facts(reminders, now)
     return out
 
 
-def _ctx_pending(derived, decisions, conflicts):
+def _ctx_pending(derived, decisions, conflicts, reminders):
     """待确认信息：缺失/失败/矛盾都变成一句可以直接问人的话 + 可选回答。"""
     out = []
     for d in derived:
@@ -5157,6 +5271,9 @@ def _ctx_pending(derived, decisions, conflicts):
             "rule_version": CONTEXT_RULE_VERSION,
         })
     for d in decisions:
+        # R7：用户说了「稍后」，就别在静默窗内把同一条询问再问一遍。
+        if reminders["snoozed"] and str(d["kind"]).startswith(VISION_INQUIRY_PREFIX):
+            continue
         if d["actions"]:
             out.append({
                 "pending_id": d["decision_id"],
@@ -5232,8 +5349,9 @@ def _device_context(conn, device_id, now=None):
     decisions = _ctx_decisions(conn, device_id, now)
     conflicts = _ctx_conflicts(derived, raw, decisions)
     explained = _ctx_explained(derived)
-    facts = _ctx_facts(derived, raw)
-    pending = _ctx_pending(derived, decisions, conflicts)
+    reminders = _ctx_reminders(_reminder_prefs(conn, device_id), now)
+    facts = _ctx_facts(derived, raw, reminders, now)
+    pending = _ctx_pending(derived, decisions, conflicts, reminders)
     _record_context_conflicts(conn, device_id, conflicts, now)
     conn.commit()
     return {
@@ -5250,6 +5368,7 @@ def _device_context(conn, device_id, now=None):
         "pending": pending,
         "conflicts": conflicts,
         "explained": explained,
+        "reminders": reminders,
         "reply": _ctx_reply(facts, pending, conflicts, explained),
     }
 
@@ -5332,6 +5451,815 @@ def list_context_conflicts(request: Request):
         "retention_s": CONTEXT_CONFLICT_RETENTION_S,
         "conflicts": out,
     })
+
+
+# ---------------------------------------------------------------------------
+# 第 12 周：让用户纠错影响后续提醒
+#
+# 主动提醒（= 第 9 周的 vision_* 询问）此前只有环境变量级的全局开关与冷却，
+# 用户能做的只有「确认 / 忽略」，而且忽略一次不影响下一次 —— 同一个误判会一直催。
+# 这一周补三件事：
+#   1) 显式偏好：每台设备一份可改、可查、可回退的配置（reminder_prefs）
+#   2) 五种有限反馈：确认 / 纠正 / 忽略 / 稍后 / 恢复默认（reminder_feedback）
+#   3) 前后对照：以某次配置生效时刻切分，比较重复提醒次数、任务结果与各源证据增量
+#
+# 两个刻意的选择：
+#   * 回退 = 用旧配置写一个**新版本**，不删历史。删掉版本号会让「上周为什么没提醒」
+#     永远查不清，而这正是本周交付物要回答的问题。
+#   * quiet_until / snooze_until 到期后**不改库**，只在判定时与 now 比较。它们是
+#     「用户在 T 时刻把这类静默到 T+600」这条事实，本身有审计价值；读路径改库反而
+#     会把版本号刷成一堆无意义的自增。
+# ---------------------------------------------------------------------------
+REMINDER_ACTIONS = ("confirm", "correct", "ignore", "later", "reset_default")
+REMINDER_ACTION_CN = {
+    "confirm": "确认并重拍",
+    "correct": "纠正（模型判错了）",
+    "ignore": "忽略（这次不用管）",
+    "later": "稍后（先别催我）",
+    "reset_default": "恢复默认",
+}
+REMINDER_COOLDOWN_MIN_S = 5.0
+REMINDER_COOLDOWN_MAX_S = 3600.0
+REMINDER_TTL_MIN_S = 30.0
+REMINDER_TTL_MAX_S = 86400.0
+REMINDER_IGNORE_BACKOFF = 2.0     # 每忽略一次冷却翻倍，上限 REMINDER_COOLDOWN_MAX_S
+REMINDER_QUIET_S = float(os.environ.get("SENSOR_REMINDER_QUIET_S", "600"))
+REMINDER_SNOOZE_S = float(os.environ.get("SENSOR_REMINDER_SNOOZE_S", "300"))
+REMINDER_SNOOZE_MAX_S = 86400.0
+REMINDER_COMPARE_MAX_WINDOW_S = 30 * 86400.0
+REMINDER_SUPPRESS_CN = {
+    "disabled": "该设备已关闭主动提醒",
+    "snoozed": "用户选了「稍后」，还在静默窗内",
+    "quiet": "用户纠正过这个类型，还在抑制窗内",
+    "duplicate": "同类型已有未收口的提醒，不重复催",
+    "cooldown": "距上一条同类型提醒不足冷却秒数",
+}
+REMINDER_PREF_ACTIONS = ("set", "feedback", "rollback")
+
+
+def _reminder_defaults():
+    """默认偏好 = 环境变量口径。version 0 是这一份，刻意不落库。"""
+    return {
+        "enabled": bool(VISION_INQUIRY_ENABLED),
+        "cooldown_s": float(VISION_INQUIRY_COOLDOWN_S),
+        "ttl_s": float(EVENT_DEFAULT_TTL_S),
+        "quiet_until": {},
+        "snooze_until": 0.0,
+    }
+
+
+def _reminder_config_view(cfg, now):
+    """配置 → 对外视图：把「静默到某时刻」翻译成「现在还静不静」。"""
+    quiet = []
+    for kind, until in sorted((cfg.get("quiet_until") or {}).items()):
+        until = float(until)
+        quiet.append({
+            "kind": kind,
+            "kind_cn": EVENT_KIND_CN.get(kind, kind),
+            "until": until,
+            "until_str": _fmt_time(until),
+            "active": until > now,
+            "left_text": _fmt_age(until - now) if until > now else "已到期",
+        })
+    snooze = float(cfg.get("snooze_until") or 0.0)
+    return {
+        "enabled": bool(cfg.get("enabled")),
+        "cooldown_s": float(cfg.get("cooldown_s")),
+        "ttl_s": float(cfg.get("ttl_s")),
+        "quiet": quiet,
+        "quiet_active": [q["kind"] for q in quiet if q["active"]],
+        "snooze_until": snooze,
+        "snooze_until_str": _fmt_time(snooze) if snooze else None,
+        "snoozed": snooze > now,
+        "snooze_left_text": _fmt_age(snooze - now) if snooze > now else None,
+    }
+
+
+def _reminder_prefs(conn, device_id):
+    """当前生效偏好 + 版本号。没有行就是默认版（version 0）。"""
+    row = conn.execute("SELECT * FROM reminder_prefs WHERE device_id=?",
+                       (device_id,)).fetchone()
+    if row is None:
+        return {"device_id": device_id, "version": 0,
+                "config": _reminder_defaults(), "is_default": True,
+                "updated_at": None, "updated_at_str": None,
+                "updated_by": None, "reason": "默认口径（还没改过）"}
+    return {"device_id": device_id, "version": int(row["version"]),
+            "config": json.loads(row["config"]), "is_default": False,
+            "updated_at": row["updated_at"],
+            "updated_at_str": _fmt_time(row["updated_at"]),
+            "updated_by": row["updated_by"], "reason": row["reason"]}
+
+
+def _reminder_save(conn, device_id, config, action, reason, by, now):
+    """写一个新版本：prefs 覆盖 + versions 追加。返回 (before, after)。"""
+    prev = conn.execute("SELECT version FROM reminder_prefs WHERE device_id=?",
+                        (device_id,)).fetchone()
+    before = int(prev["version"]) if prev is not None else 0
+    after = before + 1
+    blob = json.dumps(config, ensure_ascii=False, sort_keys=True)
+    conn.execute(
+        "INSERT INTO reminder_prefs (device_id, version, config, updated_at,"
+        " updated_by, reason) VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT(device_id) DO UPDATE SET version=excluded.version,"
+        " config=excluded.config, updated_at=excluded.updated_at,"
+        " updated_by=excluded.updated_by, reason=excluded.reason",
+        (device_id, after, blob, now, by, reason))
+    conn.execute(
+        "INSERT INTO reminder_pref_versions (device_id, version, config, action,"
+        " reason, changed_by, changed_at) VALUES (?,?,?,?,?,?,?)",
+        (device_id, after, blob, action, reason, by, now))
+    return before, after
+
+
+def _reminder_gate(prefs, kind, prev_status, prev_created_at, now):
+    """返回抑制原因（None = 放行）。顺序固定，便于解释「这次为什么没提醒」。"""
+    cfg = prefs["config"]
+    if not cfg.get("enabled"):
+        return "disabled"
+    if float(cfg.get("snooze_until") or 0.0) > now:
+        return "snoozed"
+    if float((cfg.get("quiet_until") or {}).get(kind, 0.0)) > now:
+        return "quiet"
+    if prev_status is not None and prev_status not in EVENT_TERMINAL_STATES:
+        return "duplicate"
+    if (prev_created_at is not None
+            and now - prev_created_at < float(cfg["cooldown_s"])):
+        return "cooldown"
+    return None
+
+
+def _reminder_patch_validate(patch):
+    """显式改偏好：只认三个字段，越界一律 400。返回 (clean, error)。"""
+    if not isinstance(patch, dict) or not patch:
+        return None, "'patch' must be a non-empty object"
+    allowed = {"enabled", "cooldown_s", "ttl_s"}
+    unknown = set(patch) - allowed
+    if unknown:
+        return None, f"unknown patch keys: {sorted(unknown)}"
+    clean = {}
+    if "enabled" in patch:
+        if not isinstance(patch["enabled"], bool):
+            return None, "'enabled' must be a boolean"
+        clean["enabled"] = patch["enabled"]
+    for key, lo, hi in (("cooldown_s", REMINDER_COOLDOWN_MIN_S, REMINDER_COOLDOWN_MAX_S),
+                        ("ttl_s", REMINDER_TTL_MIN_S, REMINDER_TTL_MAX_S)):
+        if key not in patch:
+            continue
+        v = patch[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None, f"'{key}' must be a number"
+        if not lo <= float(v) <= hi:
+            return None, f"'{key}' must be within [{lo}, {hi}]"
+        clean[key] = float(v)
+    return clean, None
+
+
+def _reminder_version_view(row):
+    d = dict(row)
+    d["config"] = json.loads(d["config"])
+    d["changed_at_str"] = _fmt_time(d["changed_at"])
+    d["action_cn"] = {"set": "显式改偏好", "feedback": "用户反馈",
+                      "rollback": "回退到旧版本"}.get(d["action"], d["action"])
+    return d
+
+
+def _reminder_feedback_view(row):
+    d = dict(row)
+    try:
+        d["correction"] = json.loads(d.pop("correction") or "{}")
+    except (ValueError, TypeError):
+        d["correction"] = {}
+    d["action_cn"] = REMINDER_ACTION_CN.get(d["action"], d["action"])
+    d["kind_cn"] = EVENT_KIND_CN.get(d["kind"], d["kind"])
+    d["created_at_str"] = _fmt_time(d["created_at"])
+    return d
+
+
+def _reminder_diff(before, after):
+    """两版配置的差异，逐字段列出来 —— 「配置变化记录」要能一眼看懂改了什么。"""
+    out = []
+    for key in ("enabled", "cooldown_s", "ttl_s", "snooze_until"):
+        a, b = before.get(key), after.get(key)
+        if a != b:
+            out.append({"field": key, "before": a, "after": b})
+    qa, qb = before.get("quiet_until") or {}, after.get("quiet_until") or {}
+    for kind in sorted(set(qa) | set(qb)):
+        if qa.get(kind) != qb.get(kind):
+            out.append({"field": f"quiet_until.{kind}",
+                        "before": qa.get(kind), "after": qb.get(kind)})
+    return out
+
+
+def _reminder_window_metrics(conn, device_id, start, end, window_s):
+    """一个时间窗内的交互指标。窗口是 [start, end)，两端都不含 end。"""
+    kinds = list(VISION_INQUIRY_KINDS)
+    marks = ",".join("?" * len(kinds))
+    rows = conn.execute(
+        f"SELECT request_id, kind, source, status, created_at FROM events"
+        f" WHERE device_id=? AND kind IN ({marks})"
+        f" AND created_at>=? AND created_at<? ORDER BY created_at",
+        [device_id] + kinds + [start, end]).fetchall()
+    by_kind, by_src, seen, repeats = {}, {}, set(), 0
+    for r in rows:
+        by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
+        by_src[r["source"]] = by_src.get(r["source"], 0) + 1
+        if r["kind"] in seen:
+            repeats += 1
+        seen.add(r["kind"])
+    fb = conn.execute(
+        "SELECT action, correction FROM reminder_feedback"
+        " WHERE device_id=? AND created_at>=? AND created_at<?",
+        (device_id, start, end)).fetchall()
+    by_action = {a: 0 for a in REMINDER_ACTIONS}
+    recapture_ids = []
+    for f in fb:
+        by_action[f["action"]] = by_action.get(f["action"], 0) + 1
+        try:
+            rid = (json.loads(f["correction"] or "{}") or {}).get("recapture_request_id")
+        except (ValueError, TypeError):
+            rid = None
+        if rid:
+            recapture_ids.append(rid)
+    tasks = {s: 0 for s in TASK_STATUS_CN}
+    if recapture_ids:
+        qs = ",".join("?" * len(recapture_ids))
+        for t in conn.execute(
+                f"SELECT status FROM tasks WHERE request_id IN ({qs})",
+                recapture_ids):
+            tasks[t["status"]] = tasks.get(t["status"], 0) + 1
+    conflicts = conn.execute(
+        "SELECT COUNT(*) AS n FROM context_conflicts"
+        " WHERE device_id=? AND detected_at>=? AND detected_at<?",
+        (device_id, start, end)).fetchone()["n"]
+    return {
+        "start": start, "start_str": _fmt_time(start),
+        "end": end, "end_str": _fmt_time(end),
+        "window_s": round(window_s, 3),
+        "reminders": len(rows),
+        "repeat_reminders": repeats,
+        "by_kind": by_kind,
+        "by_source": by_src,
+        "unanswered": sum(1 for r in rows if r["status"] == EVENT_STATUS_EXPIRED),
+        "feedback": by_action,
+        "feedback_total": len(fb),
+        "recapture_tasks": {"total": len(recapture_ids), "by_status": tasks},
+        "conflicts": conflicts,
+    }
+
+
+def _reminder_source_evidence(conn, device_id, start, end):
+    """各源在窗口内新增了多少条证据 —— 「多源交互增量」看的是这个。
+
+    live 没有历史（只在内存留最新一帧），所以给 None 而不是 0：
+    0 会被读成「这段时间没推流」，而事实是「查不到」。
+    """
+    out = {}
+    queries = {
+        "imu": ("SELECT COUNT(*) AS n FROM uploads"
+                " WHERE device_id=? AND received_at>=? AND received_at<?"),
+        "camera": ("SELECT COUNT(*) AS n FROM photos"
+                   " WHERE device_id=? AND received_at>=? AND received_at<?"),
+        "voice": ("SELECT COUNT(*) AS n FROM voice_notes"
+                  " WHERE device_id=? AND created_at>=? AND created_at<?"),
+    }
+    for src, sql in queries.items():
+        out[src] = conn.execute(sql, (device_id, start, end)).fetchone()["n"]
+    for src in ("network", "clock"):
+        out[src] = conn.execute(
+            "SELECT COUNT(*) AS n FROM observations"
+            " WHERE device_id=? AND source=? AND received_at>=? AND received_at<?",
+            (device_id, src, start, end)).fetchone()["n"]
+    out["live"] = None
+    return out
+
+
+def _reminder_compare(conn, device_id, version, window_s, now):
+    """以第 version 版生效时刻切分，前后各取等长窗口做对照。"""
+    ver = conn.execute(
+        "SELECT * FROM reminder_pref_versions WHERE device_id=? AND version=?",
+        (device_id, version)).fetchone()
+    if ver is None:
+        return None
+    split = float(ver["changed_at"])
+    if window_s is None:
+        window_s = max(now - split, 1.0)
+    window_s = min(window_s, REMINDER_COMPARE_MAX_WINDOW_S)
+    before = _reminder_window_metrics(conn, device_id, split - window_s, split, window_s)
+    after = _reminder_window_metrics(conn, device_id, split, split + window_s, window_s)
+    ev_before = _reminder_source_evidence(conn, device_id, split - window_s, split)
+    ev_after = _reminder_source_evidence(conn, device_id, split, split + window_s)
+    by_source = []
+    for src in SOURCE_ORDER:
+        b, a = ev_before[src], ev_after[src]
+        by_source.append({
+            "source": src,
+            "name_cn": SOURCE_SPECS[src]["cn"],
+            "before_evidence": b,
+            "after_evidence": a,
+            "delta": (a - b) if (a is not None and b is not None) else None,
+            "before_reminders": before["by_source"].get(src, 0),
+            "after_reminders": after["by_source"].get(src, 0),
+            "note": "直播只在内存留最新一帧，没有历史可对照" if a is None else None,
+        })
+    delta = {
+        "reminders": after["reminders"] - before["reminders"],
+        "repeat_reminders": after["repeat_reminders"] - before["repeat_reminders"],
+        "unanswered": after["unanswered"] - before["unanswered"],
+        "feedback_total": after["feedback_total"] - before["feedback_total"],
+        "recapture_total": (after["recapture_tasks"]["total"]
+                            - before["recapture_tasks"]["total"]),
+        "recapture_completed": (after["recapture_tasks"]["by_status"].get("completed", 0)
+                                - before["recapture_tasks"]["by_status"].get("completed", 0)),
+        "conflicts": after["conflicts"] - before["conflicts"],
+    }
+    reply = (
+        f"以第 {version} 版偏好生效时刻（{_fmt_time(split)}）为界，前后各取 "
+        f"{_fmt_age(window_s)}：提醒 {before['reminders']} → {after['reminders']} 条，"
+        f"其中重复提醒 {before['repeat_reminders']} → {after['repeat_reminders']} 条；"
+        f"无人处理 {before['unanswered']} → {after['unanswered']} 条；"
+        f"确认后的重拍任务 {before['recapture_tasks']['total']} → "
+        f"{after['recapture_tasks']['total']} 条。"
+    )
+    if before["reminders"] == 0:
+        reply += "注意：变更前窗口内本来就没有提醒，这次对照说明不了抑制效果。"
+    return {
+        "device_id": device_id,
+        "split_version": version,
+        "split_at": split,
+        "split_at_str": _fmt_time(split),
+        "split_action": ver["action"],
+        "split_reason": ver["reason"],
+        "window_s": round(window_s, 3),
+        "before": before, "after": after, "delta": delta,
+        "by_source": by_source, "reply": reply,
+    }
+
+
+def _reminder_device_arg(request):
+    device_id = (request.query_params.get("device_id") or "").strip()
+    if not device_id:
+        return None, JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing 'device_id'"})
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return None, JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    return device_id, None
+
+
+@app.get("/api/v1/reminders/prefs")
+def get_reminder_prefs(request: Request):
+    """当前生效的提醒偏好 + 默认值 + 版本号。?device_id=… 必填。"""
+    device_id, bad = _reminder_device_arg(request)
+    if bad is not None:
+        return bad
+    now = time.time()
+    conn = _connect()
+    try:
+        prefs = _reminder_prefs(conn, device_id)
+        versions = conn.execute(
+            "SELECT COUNT(*) AS n FROM reminder_pref_versions WHERE device_id=?",
+            (device_id,)).fetchone()["n"]
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "device_id": device_id,
+        "version": prefs["version"],
+        "is_default": prefs["is_default"],
+        "config": _reminder_config_view(prefs["config"], now),
+        "defaults": _reminder_config_view(_reminder_defaults(), now),
+        "updated_at_str": prefs["updated_at_str"],
+        "updated_by": prefs["updated_by"],
+        "reason": prefs["reason"],
+        "versions": versions,
+        "actions": dict(REMINDER_ACTION_CN),
+        "suppress_reasons": dict(REMINDER_SUPPRESS_CN),
+        "limits": {"cooldown_s": [REMINDER_COOLDOWN_MIN_S, REMINDER_COOLDOWN_MAX_S],
+                   "ttl_s": [REMINDER_TTL_MIN_S, REMINDER_TTL_MAX_S],
+                   "snooze_s": [1.0, REMINDER_SNOOZE_MAX_S]},
+    })
+
+
+@app.post("/api/v1/reminders/prefs")
+async def set_reminder_prefs(request: Request):
+    """显式改偏好：{device_id, patch:{enabled,cooldown_s,ttl_s}, reason}。
+
+    只收这三个字段。quiet_until / snooze_until 由反馈动作推导，不接受直接写入 ——
+    「用户说了什么」和「系统据此改成什么」要能对上，直接写抑制窗就断了这条链。
+    """
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    device_id = str(payload.get("device_id") or "").strip()
+    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing or invalid 'device_id'"})
+    clean, err = _reminder_patch_validate(payload.get("patch"))
+    if err is not None:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": err})
+    reason = payload.get("reason")
+    reason = reason.strip()[:EVENT_MAX_NOTE_LEN] if isinstance(reason, str) else "显式改偏好"
+    now = time.time()
+    conn = _connect()
+    try:
+        prefs = _reminder_prefs(conn, device_id)
+        before_cfg = dict(prefs["config"])
+        cfg = dict(before_cfg)
+        cfg.update(clean)
+        before, after = _reminder_save(conn, device_id, cfg, "set", reason, "web", now)
+        conn.commit()
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id,
+        "version_before": before, "version_after": after,
+        "diff": _reminder_diff(before_cfg, cfg),
+        "config": _reminder_config_view(cfg, now),
+    })
+
+
+@app.get("/api/v1/reminders/versions")
+def list_reminder_versions(request: Request):
+    """配置变化与回退记录：?device_id=…&limit=n（1-200，默认 20），新的在前。"""
+    device_id, bad = _reminder_device_arg(request)
+    if bad is not None:
+        return bad
+    try:
+        limit = int(request.query_params.get("limit", 20))
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(200, limit))
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM reminder_pref_versions WHERE device_id=?"
+            " ORDER BY version DESC LIMIT ?", (device_id, limit)).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) AS n FROM reminder_pref_versions WHERE device_id=?",
+            (device_id,)).fetchone()["n"]
+    finally:
+        conn.close()
+    out = [_reminder_version_view(r) for r in rows]
+    defaults = _reminder_defaults()
+    for i, d in enumerate(out):
+        prev = out[i + 1]["config"] if i + 1 < len(out) else defaults
+        d["diff"] = _reminder_diff(prev, d["config"])
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id,
+        "count": len(out), "total": total,
+        "default_version": 0, "defaults": defaults, "versions": out,
+    })
+
+
+@app.post("/api/v1/reminders/rollback")
+async def rollback_reminder_prefs(request: Request):
+    """回退到某一版：{device_id, version, reason}。version=0 表示回到默认。
+
+    回退写的是**新版本**（配置内容等于旧版），历史一行不删。
+    """
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    device_id = str(payload.get("device_id") or "").strip()
+    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing or invalid 'device_id'"})
+    target = payload.get("version")
+    if isinstance(target, bool) or not isinstance(target, int) or target < 0:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "'version' must be an integer >= 0"})
+    reason = payload.get("reason")
+    reason = reason.strip()[:EVENT_MAX_NOTE_LEN] if isinstance(reason, str) else None
+    now = time.time()
+    conn = _connect()
+    try:
+        prefs = _reminder_prefs(conn, device_id)
+        if target == 0:
+            cfg = _reminder_defaults()
+        else:
+            row = conn.execute(
+                "SELECT config FROM reminder_pref_versions"
+                " WHERE device_id=? AND version=?", (device_id, target)).fetchone()
+            if row is None:
+                return JSONResponse(status_code=404, content={
+                    "code": "NOT_FOUND", "ok": False,
+                    "error": f"unknown version {target} for device '{device_id}'"})
+            cfg = json.loads(row["config"])
+        if target == prefs["version"]:
+            return JSONResponse(status_code=200, content={
+                "code": "DUPLICATE", "ok": True, "idempotent": True,
+                "device_id": device_id, "version": prefs["version"],
+                "config": _reminder_config_view(cfg, now)})
+        before, after = _reminder_save(
+            conn, device_id, cfg, "rollback",
+            reason or f"回退到第 {target} 版", "web", now)
+        conn.commit()
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id,
+        "rolled_back_to": target,
+        "version_before": before, "version_after": after,
+        "config": _reminder_config_view(cfg, now),
+    })
+
+
+@app.get("/api/v1/reminders/feedback")
+def list_reminder_feedback(request: Request):
+    """用户反馈记录：?device_id=…&action=ignore&limit=n（1-200，默认 20）。"""
+    device_id, bad = _reminder_device_arg(request)
+    if bad is not None:
+        return bad
+    action = (request.query_params.get("action") or "").strip().lower()
+    if action and action not in REMINDER_ACTIONS:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": f"unknown action '{action}'"})
+    try:
+        limit = int(request.query_params.get("limit", 20))
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(200, limit))
+    where, args = ["device_id=?"], [device_id]
+    if action:
+        where.append("action=?")
+        args.append(action)
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM reminder_feedback WHERE " + " AND ".join(where)
+            + " ORDER BY created_at DESC, id DESC LIMIT ?", args + [limit]).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) AS n FROM reminder_feedback WHERE "
+            + " AND ".join(where), args).fetchone()["n"]
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id,
+        "count": len(rows), "total": total,
+        "feedback": [_reminder_feedback_view(r) for r in rows],
+    })
+
+
+@app.post("/api/v1/reminders/feedback")
+async def reminder_feedback(request: Request):
+    """五种有限反馈：确认 / 纠正 / 忽略 / 稍后 / 恢复默认。
+
+    body: {device_id, action, request_id?, corrected_label?, snooze_s?, note?, by?}
+
+    每种动作对「后续提醒」的影响是写死的，不是模型现场发挥：
+
+      confirm       提醒收口 completed + 建重拍任务；不改偏好
+      correct       提醒收口 completed + 写人工纠正 + 该类型静默 REMINDER_QUIET_S
+      ignore        提醒收口 cancelled + 该设备冷却翻倍（上限 3600 s）
+      later         提醒转 ack（不终态）+ 全局静默 snooze_s，有效期顺延
+      reset_default 偏好整体回默认（写新版本），不动任何提醒
+
+    只有 vision_* 询问能收这五种动作：板端按键事件的语义仍由 /events/respond 承担，
+    两套闭环刻意不混。
+    """
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    device_id = str(payload.get("device_id") or "").strip()
+    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing or invalid 'device_id'"})
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in REMINDER_ACTIONS:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": f"'action' must be one of {list(REMINDER_ACTIONS)}"})
+    by = str(payload.get("by") or "web").strip().lower()
+    if by not in ("device", "web"):
+        by = "web"
+    note = payload.get("note")
+    note = note.strip()[:EVENT_MAX_NOTE_LEN] if isinstance(note, str) else None
+
+    corrected = None
+    if action == "correct":
+        corrected = str(payload.get("corrected_label") or "").strip()
+        if corrected not in VISION_LABEL_CN:
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False,
+                "error": f"corrected_label 必须是 {list(VISION_LABEL_CN)}"})
+    snooze_s = REMINDER_SNOOZE_S
+    if action == "later" and payload.get("snooze_s") is not None:
+        v = payload["snooze_s"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not 1.0 <= float(v) <= REMINDER_SNOOZE_MAX_S:
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False,
+                "error": f"'snooze_s' must be within [1, {REMINDER_SNOOZE_MAX_S}]"})
+        snooze_s = float(v)
+
+    request_id = str(payload.get("request_id") or "").strip()
+    if action != "reset_default" and not request_id:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": f"action '{action}' requires 'request_id'"})
+
+    now = time.time()
+    conn = _connect()
+    try:
+        _expire_stale_events(conn, device_id)
+        prefs = _reminder_prefs(conn, device_id)
+        cfg = dict(prefs["config"])
+        cfg["quiet_until"] = dict(cfg.get("quiet_until") or {})
+        row, kind, target = None, None, None
+        detail, reason = "", ""
+        vision_note = None
+
+        if action == "reset_default":
+            cfg = _reminder_defaults()
+            detail = "偏好整体回默认：清掉静默与稍后，冷却与有效期回环境变量口径。"
+            reason = "用户选择恢复默认"
+        else:
+            row = conn.execute("SELECT * FROM events WHERE request_id=?",
+                               (request_id,)).fetchone()
+            if row is None or row["device_id"] != device_id:
+                conn.commit()
+                return JSONResponse(status_code=404, content={
+                    "code": "NOT_FOUND", "ok": False,
+                    "error": f"unknown request_id '{request_id}'"})
+            kind = str(row["kind"] or "")
+            if not kind.startswith(VISION_INQUIRY_PREFIX):
+                conn.commit()
+                return JSONResponse(status_code=400, content={
+                    "code": "INVALID", "ok": False,
+                    "error": "只对主动提醒（vision_*）生效；按键事件请用 /events/respond"})
+            if row["status"] in EVENT_TERMINAL_STATES:
+                conn.commit()
+                return JSONResponse(status_code=409, content={
+                    "code": "CONFLICT", "ok": False,
+                    "error": f"提醒已经是 '{row['status']}'，不能再收反馈",
+                    "event": _event_view(row)})
+            kind_cn = EVENT_KIND_CN.get(kind, kind)
+            if action == "confirm":
+                target = EVENT_STATUS_COMPLETED
+                detail = "确认属实：提醒收口并下发一次重拍，偏好不变。"
+                reason = f"用户确认「{kind_cn}」"
+            elif action == "correct":
+                target = EVENT_STATUS_COMPLETED
+                cfg["quiet_until"][kind] = now + REMINDER_QUIET_S
+                detail = (f"人工纠正为「{VISION_LABEL_CN[corrected]}」：提醒收口，"
+                          f"「{kind_cn}」静默 {_fmt_age(REMINDER_QUIET_S)}。")
+                reason = f"用户纠正「{kind_cn}」→ {corrected}"
+                pid = row["photo_id"]
+                if pid is not None and conn.execute(
+                        "SELECT 1 FROM vision_results WHERE photo_id=?",
+                        (pid,)).fetchone() is not None and conn.execute(
+                        "SELECT 1 FROM photos WHERE id=? AND purged_at IS NULL",
+                        (pid,)).fetchone() is not None:
+                    conn.execute(
+                        "INSERT INTO vision_feedback (photo_id, verdict,"
+                        " corrected_label, note, created_by, updated_at)"
+                        " VALUES (?,?,?,?,?,?)"
+                        " ON CONFLICT(photo_id) DO UPDATE SET"
+                        "  verdict=excluded.verdict,"
+                        "  corrected_label=excluded.corrected_label,"
+                        "  note=excluded.note, updated_at=excluded.updated_at",
+                        (int(pid), "wrong", corrected, note, by, now))
+                else:
+                    vision_note = "照片已失效或没有推理结果，只更新提醒偏好，不写人工纠正"
+            elif action == "ignore":
+                target = EVENT_STATUS_CANCELLED
+                old = float(cfg["cooldown_s"])
+                cfg["cooldown_s"] = min(old * REMINDER_IGNORE_BACKOFF,
+                                        REMINDER_COOLDOWN_MAX_S)
+                detail = (f"忽略一次：提醒收口，冷却 {old:g} s → "
+                          f"{cfg['cooldown_s']:g} s，同类提醒会更少。")
+                reason = f"用户忽略「{kind_cn}」，冷却翻倍"
+            else:                                   # later
+                target = EVENT_STATUS_ACK
+                cfg["snooze_until"] = now + snooze_s
+                detail = (f"稍后处理：{_fmt_age(snooze_s)}内不再提醒，"
+                          "这条提醒保持未收口，有效期顺延。")
+                reason = f"用户选择稍后 {_fmt_age(snooze_s)}"
+
+        changed = cfg != prefs["config"]
+        if changed:
+            v_before, v_after = _reminder_save(conn, device_id, cfg, "feedback",
+                                               reason, by, now)
+        else:
+            v_before = v_after = prefs["version"]
+
+        if row is not None:
+            terminal = target in EVENT_TERMINAL_STATES
+            expires = row["expires_at"]
+            if action == "later":
+                expires = now + snooze_s + float(cfg["ttl_s"])
+            conn.execute(
+                "UPDATE events SET status=?, responded_at=?, response=?,"
+                " responded_by=?, closed_at=?, expires_at=?,"
+                " note=COALESCE(?, note) WHERE request_id=?",
+                (target, now, action, by, now if terminal else None,
+                 expires, note, request_id))
+        correction = {"note": note}
+        if corrected:
+            correction["corrected_label"] = corrected
+        if action == "later":
+            correction["snooze_s"] = snooze_s
+        if vision_note:
+            correction["vision_note"] = vision_note
+        conn.execute(
+            "INSERT INTO reminder_feedback (device_id, request_id, kind, action,"
+            " detail, correction, by, version_before, version_after, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (device_id, request_id or None, kind, action, detail,
+             json.dumps(correction, ensure_ascii=False), by,
+             v_before, v_after, now))
+        conn.commit()
+        fb_id = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+        event = _event_view(conn.execute(
+            "SELECT * FROM events WHERE request_id=?", (request_id,)).fetchone()) \
+            if row is not None else None
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"record reminder feedback failed: {e}"})
+    finally:
+        conn.close()
+
+    # 重拍任务自己开连接写库，刻意放在本次事务之外（与 /events/respond 同一处理）。
+    recapture, recapture_error = None, None
+    if action == "confirm":
+        try:
+            trow = _create_recapture_task(device_id)
+            recapture = _task_view(trow)
+            conn = _connect()
+            try:
+                correction["recapture_request_id"] = trow["request_id"]
+                conn.execute("UPDATE reminder_feedback SET correction=? WHERE id=?",
+                             (json.dumps(correction, ensure_ascii=False), fb_id))
+                conn.commit()
+            finally:
+                conn.close()
+        except (ValueError, sqlite3.Error) as e:
+            recapture_error = str(e)
+            print(f"[sensor-server] reminder: 确认后建重拍任务失败: {e}")
+
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "device_id": device_id, "feedback_id": fb_id,
+        "action": action, "action_cn": REMINDER_ACTION_CN[action],
+        "detail": detail,
+        "version_before": v_before, "version_after": v_after,
+        "config_changed": changed,
+        "config": _reminder_config_view(cfg, now),
+        "event": event,
+        "recapture_task": recapture,
+        "recapture_error": recapture_error,
+    })
+
+
+@app.get("/api/v1/reminders/compare")
+def compare_reminders(request: Request):
+    """前后对照：?device_id=…&version=N&window_s=…。
+
+    以第 N 版生效时刻切分，前后取**等长**窗口。window_s 省略时取「变更至今」的
+    长度，两边一样长 —— 不等长的对照会把「时间更久」说成「效果更好」。
+    """
+    device_id, bad = _reminder_device_arg(request)
+    if bad is not None:
+        return bad
+    conn = _connect()
+    try:
+        version = request.query_params.get("version")
+        if version is None:
+            row = conn.execute(
+                "SELECT MAX(version) AS v FROM reminder_pref_versions"
+                " WHERE device_id=?", (device_id,)).fetchone()
+            version = row["v"] if row else None
+            if version is None:
+                return JSONResponse(status_code=400, content={
+                    "code": "INVALID", "ok": False,
+                    "error": "该设备还没有配置变更，无法做前后对照"})
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False, "error": "'version' must be an integer"})
+        window_s = request.query_params.get("window_s")
+        if window_s is not None:
+            try:
+                window_s = float(window_s)
+            except (TypeError, ValueError):
+                return JSONResponse(status_code=400, content={
+                    "code": "INVALID", "ok": False, "error": "'window_s' must be a number"})
+            if window_s <= 0:
+                return JSONResponse(status_code=400, content={
+                    "code": "INVALID", "ok": False, "error": "'window_s' must be > 0"})
+        cmp = _reminder_compare(conn, device_id, version, window_s, time.time())
+    finally:
+        conn.close()
+    if cmp is None:
+        return JSONResponse(status_code=404, content={
+            "code": "NOT_FOUND", "ok": False,
+            "error": f"unknown version {version} for device '{device_id}'"})
+    return JSONResponse(status_code=200, content={"code": "OK", "ok": True, **cmp})
 
 
 @app.get("/api/v1/devices")
