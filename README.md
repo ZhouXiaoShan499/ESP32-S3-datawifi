@@ -64,6 +64,7 @@ data_capture_sim/
 │   ├── test_vision.py          # 视觉推理 / 反馈 / 重拍（需要 torch）
 │   ├── test_vision_inquiry.py  # 视觉主动询问闭环（打桩推理，不需要 torch）
 │   ├── test_sources.py         # 多源四态判据 + 板端观测（不需要 torch）
+│   ├── test_context.py         # 三层交互上下文 + 冲突规则（不需要 torch）
 │   ├── e2e_server_check.py     # 端到端自检
 │   ├── e2e_ui_check.py
 │   ├── e2e_full_task.py        # 中期完整任务链路（原始记录 + 归因清单）
@@ -245,6 +246,32 @@ network（RSSI / IP / 关联状态）、clock（SNTP 是否同步）、imu（是
 [`docs/multi_source_week10.md`](docs/multi_source_week10.md)。
 **固件只做了编译验证（IDF v5.4.3，BUILD_EXIT=0），未上板实测。**
 
+### 根据多源证据组织交互上下文（第 11 周）
+
+四态回答了「每个源现在什么状态」，第 10 个分区**「交互上下文」**接着回答
+**「凭什么这么说、还有什么没确认」**。数据摊成三层，层层可追溯：
+
+| 层 | 是什么 | 主键形式 |
+|---|---|---|
+| 原始观测（L1） | 数据库里具体某一行 | `uploads#3` / `photos#2` / `observations#7` |
+| 派生状态（L2） | 六源四态 + 数据年龄，带 `evidence_refs` 指回 L1 | `imu` / `camera` / … |
+| 交互决策（L3） | 还没收口的询问、还没执行完的任务 | `events#req-…` / `tasks#req-…` |
+
+**不要求设备端同时采样**：每个源各有自己的有效时间窗（IMU 90 s、照片语音 1 天、
+直播 5 s、网络时钟 180 s），只判「这条证据还在不在自己窗口内」，不做跨源时间戳
+对齐 —— 板子没对时时 `ts_ms` 是 1970 起的开机秒数，拿来对齐只会算出假结论。
+
+回复分成**已知事实**与**待确认信息**两段，每条都带证据来源、更新时间、时间窗与
+规则号（六条规则 `R1`–`R6`，版本 `ctx-1`）。缺失（未尝试）只进待确认，不算故障；
+四条冲突规则（摄像头失败但有新照片 / 网络通但没在采 / 报未对时但带可信 epoch /
+询问未收口但源已恢复）命中就摆出来并说明「哪条更晚」，不静默取一条；主动暂停造成
+的陈旧进「豁免」，明确写不是故障。冲突样例落 `context_conflicts` 表留档，逐行存
+规则版本，同规则同类型 300 s 内去重、超 7 天清理。
+
+AI 助手的 `query_context` 工具（问「为什么没有数据」「凭什么」「有没有矛盾」）读的是
+同一份 `reply`，页面与助手不会各说一套。`/api/v1/devices` 依旧**一字未改**。详见
+[`docs/evidence_context_week11.md`](docs/evidence_context_week11.md)。
+
 ---
 
 ## 四、板端操作
@@ -304,6 +331,7 @@ stand,1767123456789,0.02,-0.15,9.81
 | 三维姿态视图 | 纯 Canvas 手写，拖拽旋转 / 滚轮缩放 / 双击复位 |
 | 闭环事件 | 板端按钮 C 触发 → 页面显示「待处理」→ 可回应 / 取消 / 确认完成 |
 | 多源状态 | 点顶部分区「多源状态」→ 六张源卡片各自的四态徽标 + 数据年龄 + 一句话归因，下面是板端观测历史（网络 RSSI / 对时 / 惯性自检） |
+| 交互上下文 | 点顶部分区「交互上下文」→ 可解释回复（已知事实 / 待确认追问）+ 三层数据对照表（原始证据 ID → 派生四态 → 交互决策）+ 证据冲突与豁免 + 冲突样例留档 |
 
 ---
 
@@ -330,6 +358,8 @@ stand,1767123456789,0.02,-0.15,9.81
 | `POST` | `/api/v1/observations` | 板端上报一条多源观测（网络 / 时钟 / 惯性自检），回执带该源当前四态 |
 | `GET` | `/api/v1/sources?device_id=…` | 六个源的四态（未尝试 / 失败 / 成功 / 陈旧）+ 数据年龄 + 归因；`device_id` 必填 |
 | `GET` | `/api/v1/observations?device_id=…&source=…` | 板端观测历史（下钻排障） |
+| `GET` | `/api/v1/context?device_id=…` | 交互上下文：三层对照 + 已知事实 + 待确认 + 冲突 + 豁免 + `reply`；`device_id` 必填 |
+| `GET` | `/api/v1/context/conflicts?device_id=…&rule_id=C1&limit=20` | 冲突样例留档（带规则版本；`limit` 1–200） |
 | `GET` | `/ui/` | 监控面板 |
 
 > 完整接口文档（含闭环事件、直播推流、控制状态等）见 `PROJECT_STRUCTURE.md`。
@@ -349,8 +379,8 @@ stand,1767123456789,0.02,-0.15,9.81
 服务端内置一个**受限**智能体：把一句中文解析成**意图**，再分发给**受控工具**调用既有接口。
 AI 不直接碰硬件，也不能凭空说「成功」——只有设备真实回传的数据才算证据。
 
-支持 10 个意图：`query_history` / `query_latest` / `query_devices` / `query_health` /
-`query_tasks` / `query_events` / `start_capture` / `take_photo` /
+支持 11 个意图：`query_history` / `query_latest` / `query_devices` / `query_health` /
+`query_tasks` / `query_events` / `query_context` / `start_capture` / `take_photo` /
 `pause_periodic` / `resume_periodic`。
 
 | 说一句 | 实际动作 |
@@ -359,6 +389,7 @@ AI 不直接碰硬件，也不能凭空说「成功」——只有设备真实�
 | 「帮我采集一次数据」「采集 200 个点」 | 建 `kind=capture` 任务 → 等板端回传 → 有证据才报成功 |
 | 「拍一张照片」 | 建 `kind=camera` 任务 → 等 JPEG 落盘 |
 | 「暂停周期上报」「恢复上报」 | 建 `kind=pause`/`resume` 任务 → 等板端 `/applied` 确认 |
+| 「为什么没有数据」「凭什么这么说」「有没有矛盾」 | 读 `/context` 的三层证据，回「已知事实 + 待确认」并列出冲突，不动设备 |
 
 - **防幻觉**：没有设备完成证据时状态是 `no_evidence`（`evidence` 恒为 `null`），绝不返回 `success`；
   连点第二次同样是 `no_evidence`（复用同一条任务，不重复建）。
@@ -434,7 +465,7 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 | `SENSOR_VOICE_DIR` | `server/data/voice` | 板端语音音频目录（`<request_id>.wav`） |
 | `VOICE_MODEL_DIR` | `server/models/vosk-model-small-cn-0.22` | 离线识别模型目录，换模型时指这里 |
 
-数据库共 10 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（板端多源观测：网络/时钟/惯性自检）。
+数据库共 11 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（板端多源观测：网络/时钟/惯性自检）、`context_conflicts`（证据冲突样例留档，带规则版本）。
 
 ---
 
@@ -449,8 +480,9 @@ python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克�
 python server/test_vision_inquiry.py  # 视觉主动询问闭环（15 项；打桩推理，不需要 torch）
 python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
 python server/test_sources.py      # 多源状态区分（18 项；四态判据 + 板端观测，不需要 torch）
+python server/test_context.py      # 交互上下文（18 项；三层对照 + 冲突规则 + 留档，不需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（144 项；可选，无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（172 项；可选，无浏览器则 SKIP）
 python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
@@ -474,4 +506,5 @@ python server/e2e_live_check.py    # 直播自检
 - **视觉事件 → 主动询问（第 9 周：登记 · 去重 · 冷却 · 确认重拍 · 忽略）** → `docs/vision_week9.md`
 - **中期完整任务测试（原始记录 53 条 + 归因清单）** → `docs/midterm_full_task_test.md`
 - **多源状态区分（第 10 周：未尝试 · 失败 · 成功 · 陈旧 · 数据年龄 · 板端观测）** → `docs/multi_source_week10.md`
+- **多源证据交互上下文（第 11 周：三层对照 · 已知事实与追问 · 冲突规则 · 规则版本留档）** → `docs/evidence_context_week11.md`
 - **崩溃修复、上传修复等工作记录** → `docs/`

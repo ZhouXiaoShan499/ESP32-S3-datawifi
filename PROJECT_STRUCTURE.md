@@ -54,11 +54,12 @@ data_capture_sim/                  # 仓库根目录
 │   ├── vision_week9.md                 # 视觉事件 → 主动询问（登记 · 去重 · 冷却 · 确认重拍 · 忽略）
 │   ├── midterm_full_task_test.md       # 中期完整任务测试：53 条原始记录 + 12 阶段归因清单
 │   ├── multi_source_week10.md          # 多源状态区分（未尝试/失败/成功/陈旧 · 数据年龄 · 板端观测）
+│   ├── evidence_context_week11.md      # 多源证据交互上下文（三层对照 · 已知事实与追问 · 冲突规则 · 规则版本留档）
 │   ├── camera_bad_frame_fix_work_log.md # 相机坏帧/拍照失败治理：一轮基线 → 定位改写 → 修复 → 一轮验证
 │   └── camera_frame_truncation_fix_work_log.md # 直播/预览帧尾部截断（下半幅灰带/中段撕裂）：根因 → 修复 → 验证
 │
 └── server/                        # 服务端（PC 上运行，Python/FastAPI）
-    ├── main.py                    # FastAPI 服务（约 5400 行：接收 + 存储 + 查询 + 任务 + 照片 + 闭环事件 + 语音 + 视觉 + 多源状态）
+    ├── main.py                    # FastAPI 服务（约 6000 行：接收 + 存储 + 查询 + 任务 + 照片 + 闭环事件 + 语音 + 视觉 + 多源状态 + 交互上下文）
     ├── requirements.txt           # 依赖（fastapi、uvicorn、httpx）
     ├── requirements-agent.txt     # 可选真实 LLM 依赖（OpenAI 兼容协议）
     ├── requirements-voice.txt     # 可选离线识别依赖（vosk）
@@ -76,6 +77,7 @@ data_capture_sim/                  # 仓库根目录
     ├── test_vision.py             # 视觉推理与反馈闭环自测（分档阈值 / 反馈幂等 / 重拍 / 降级，需 torch）
     ├── test_vision_inquiry.py     # 视觉主动询问闭环自测（打桩推理，不需要 torch，15 项断言）
     ├── test_sources.py            # 多源状态区分自测（四态判据 + 板端观测 + 保留清理，不需要 torch，18 项断言）
+    ├── test_context.py            # 交互上下文自测（三层引用 + 各源时间窗 + 四条冲突 + 留档去重，不需要 torch，18 项断言）
     ├── requirements-vision.txt    # 视觉推理依赖（torch 运行时 + torchvision 训练）
     ├── vision/                    # 视觉推理包：engine（加载/预处理/推理）+ decision（分档口径）
     ├── train/                     # 离线训练：vision_dataset（含退化合成）+ train_vision（训练/导出/报告）
@@ -113,7 +115,7 @@ data_capture_sim/                  # 仓库根目录
 
 | 文件 | 说明 |
 |------|------|
-| `main.py` | FastAPI 应用：接收上传、校验字段、写入 SQLite、提供查询接口、任务接口（含控制任务 `/applied` 与 `/api/v1/control`）、**摄像头直播内存接口（`/api/v1/live`）**、**板端语音接口（`/api/v1/voice`，含 latest/status/audio）**、**视觉推理/反馈/主动询问（`/api/v1/vision/*`）**、**多源状态区分（`POST /api/v1/observations` + `GET /api/v1/sources` + `GET /api/v1/observations`）**、托管监控页面。 |
+| `main.py` | FastAPI 应用：接收上传、校验字段、写入 SQLite、提供查询接口、任务接口（含控制任务 `/applied` 与 `/api/v1/control`）、**摄像头直播内存接口（`/api/v1/live`）**、**板端语音接口（`/api/v1/voice`，含 latest/status/audio）**、**视觉推理/反馈/主动询问（`/api/v1/vision/*`）**、**多源状态区分（`POST /api/v1/observations` + `GET /api/v1/sources` + `GET /api/v1/observations`）**、**多源证据交互上下文（`GET /api/v1/context` + `GET /api/v1/context/conflicts`）**、托管监控页面。 |
 | `requirements.txt` | Python 依赖：`fastapi`、`uvicorn[standard]`、`httpx`（自测用）。 |
 | `requirements-agent.txt` | 在基础依赖上增加 `openai`；真实 LLM 仍通过环境变量配置，不把密钥写入仓库。 |
 | `requirements-voice.txt` | 板端语音的离线识别依赖（`vosk`）；不装只影响 `/api/v1/voice`，其它接口照常。 |
@@ -128,19 +130,20 @@ data_capture_sim/                  # 仓库根目录
 | `test_photos.py` | 拍照链路自测（临时库 + 临时照片目录）：JPEG 上传校验/落盘/取图/列表/404+410/删除/camera 任务收尾/幂等，16 项断言。 |
 | `test_events.py` | 闭环事件自测（临时库）：触发校验/板端重试幂等/状态机单向性（accept→ack、cancel→cancelled、confirm→completed）/终态不可回退/超 TTL 惰性过期/列表过滤与分页/设备侧鉴权/health 汇总，27 项断言。 |
 | `test_voice.py` | 板端语音自测（临时库 + 临时音频目录，不需要 vosk/麦克风）：合成 WAV 上传、裸 PCM、幂等重试、`latest` 游标、回放、参数与体积闸门、缺引擎降级，17 项断言。 |
-| `test_agent.py` | AI Agent 自测（临时库、不联网）：安全意图回退/强制 keyword 模式/设备白名单/防幻觉/澄清闭环/多轮上下文/慢 NLU 与在飞任务 `request_id` 取消/异常输入，24 项断言。 |
+| `test_agent.py` | AI Agent 自测（临时库、不联网）：安全意图回退/强制 keyword 模式/设备白名单/防幻觉/澄清闭环/多轮上下文/慢 NLU 与在飞任务 `request_id` 取消/异常输入/意图映射（含第 11 周「为什么没有数据」→ `query_context`），24 项断言。 |
 | `test_vision.py` | 视觉推理与反馈闭环自测（临时库 + 临时照片目录，**需要 torch**）：空库 status/分档阈值闭区间/黑图即推理/纹理图结构合法/伪 JPEG 只降级/幂等不重跑/列表过滤与参数校验/删照片结果联动/反馈校验与幂等/汇总口径/高分误判率/重拍任务/模型缺失降级/开关关闭，15 项断言。 |
 | `test_vision_inquiry.py` | 视觉主动询问闭环自测（临时库，**打桩 `vision_engine.predict`，不需要 torch**）：正常照片不询问/遮挡自动登记/未终态去重/类型独立冷却线/忽略不建任务/确认下发 camera 重拍/终态不可回退且幂等/收口后可再问/冷却抑制/低分与拒识映射/推理失败不询问/TTL 过期后可再问/列表详情汇总口径一致/kind 过滤且 alert 不建任务/开关关闭与登记异常不影响上传，15 项断言。 |
 | `test_sources.py` | 多源状态区分自测（临时库 + 临时照片目录，**不需要 torch**）：空库六源全 `never` 且缺参 400/上传即 `ok` 且 **`/devices` 字段集一字未变**/回拨时间即 `stale`/主动暂停的陈旧标注「不是故障」/采集任务失败即 `failed` 带原因再上传转 `ok`/照片成功·camera 任务惰性超时·失效张数/语音 `no_speech` 与成功的先后口径/内存帧 `ok→stale`/8 种非法观测体一律 400（含 `ok="false"` 字符串）与 detail 截断/网络 `ok→failed→恢复` 带 metrics/时钟未同步的 1970 时刻/观测与数据证据谁晚谁说话（双向）/保留清理只清本源/历史过滤与分页/设备隔离/四态计数合计 6/Token 鉴权/阈值环境变量覆盖，18 项断言。 |
 | `e2e_server_check.py` | 以子进程真实启动 uvicorn，用标准库 urllib 走真实 HTTP 完成端到端自检（含任务创建-领取-ack-回传-幂等，pause/resume 的 `/applied` 收尾与 `/devices` 暂停标注，以及闭环事件「触发 → 幂等重试 → 轮询 → 回应 → 确认完成 → 终态不可回退」9 项），23 项断言。 |
-| `e2e_ui_check.py` | 可选：用无头 Edge/Chrome 打开页面并 dump DOM（20 次），断言页面 JS 真正执行（设备下拉、trigger/request_id、波形点数、三维视图、任务与历史、控制与事件闭环，以及**语音分区的文字→Agent→结果/耗时链路、解析模式、麦克风权限、录音/停止/播报入口和 request_id 时序**、照片失效墓碑卡片、**视觉 tab 的汇总/四类按钮/结果行与主动询问卡片：徽标、冷却与有效期策略行、确认并重拍/忽略两个动作、历史行、结果表「询问」列、确认后真的下发重拍任务且终态保留记录**、**多源状态 tab：徽标「1 个源失败」、四态计数、六张源卡片的 `data-source`/`data-state`、失败原因与未对时标注、「陈旧不等于失败」提示、板端观测历史行**），144 项断言；未装浏览器时打印 SKIP。 |
+| `test_context.py` | 交互上下文自测（临时库 + 临时照片目录，**不需要 torch**）：空库六源全 `never` → 6 条事实 + 6 条追问 + 0 冲突且缺参/非法 `device_id` 400/三层引用链（L1 `表名#主键` ↔ L2 `evidence_refs` ↔ L3 `decision_id`）/各源独立时间窗（照片窗口内 + 400 s 前的上传窗口外）/`ts_ms` 未对时不可信 → 可信/四条冲突 C1–C4 各自的触发与处置（C1「观测更晚」与「照片更晚」两个方向都钉）/主动暂停的陈旧进豁免而非冲突、恢复后豁免消失/缺失输入不算故障/每条记录都带 `rule_version`/重复读取冲突留档去重/留档按规则过滤与 `limit` 边界/待办任务进 L3 且惰性超时后移出（与 `/tasks` 口径一致）/设备隔离（证据 ID 无交集）/**`/devices` 字段集一字未变**/`reply` 含每条冲突原文/超保留期样例惰性清理，18 项断言。 |
+| `e2e_ui_check.py` | 可选：用无头 Edge/Chrome 打开页面并 dump DOM（21 次），断言页面 JS 真正执行（设备下拉、trigger/request_id、波形点数、三维视图、任务与历史、控制与事件闭环，以及**语音分区的文字→Agent→结果/耗时链路、解析模式、麦克风权限、录音/停止/播报入口和 request_id 时序**、照片失效墓碑卡片、**视觉 tab 的汇总/四类按钮/结果行与主动询问卡片：徽标、冷却与有效期策略行、确认并重拍/忽略两个动作、历史行、结果表「询问」列、确认后真的下发重拍任务且终态保留记录**、**多源状态 tab：徽标「1 个源失败」、四态计数、六张源卡片的 `data-source`/`data-state`、失败原因与未对时标注、「陈旧不等于失败」提示、板端观测历史行**、**交互上下文 tab：造两条真冲突（刚入库照片 vs 板端报摄像头失败、报未对时 vs 上传带可信 epoch）后渲染规则条 R1–R6、`reply` 原文、三层对照表每源一行、已知事实/待确认追问/冲突/豁免四块列表、原始明细的「未对时，不可用」标注与冲突留档表；并断言重复读取不重复留档、`/devices` 字段集依旧没变**），172 项断言；未装浏览器时打印 SKIP。 |
 | `e2e_full_task.py` | 中期完整任务测试（真实 uvicorn + 真实 HTTP + **真模型**，需要 torch）：A 冷启动 → B 周期上报 → C 按需采集 → D 暂停/恢复 → E 按需拍照 → F 视觉推理 → G 主动询问（确认重拍/问题仍在再问/忽略）→ H 人工纠正 → I 板端按键 → J Agent 采集 → K 删除联动 → L 收尾汇总，35 项断言、53 次 HTTP 往返；跑完打印**逐条原始记录表**与**阶段归因清单**（即 `docs/midterm_full_task_test.md` 第四/五节）。 |
 | `e2e_live_check.py` | 摄像头直播自检（临时库 + 真实 uvicorn，`SENSOR_LIVE_TIMEOUT_S=1`）：推帧 201/单调 `seq`、状态 `active/尺寸/帧龄`、`/live/frame` 原样取回、只保留最新一帧、错误路径（400/413/404）、**不落盘不入库**（`photos` 总数 0 + 照片目录为空）、超时后 `active=false` 但仍可取最后一帧；有 Edge/Chrome 时再 dump 两次 DOM，断言实时卡片 `<img>`、「推流中 · 640×480」徽章与超时后的「已停止（保留最后一帧）」，28 项断言。 |
 | `e2e_device_check.py` | 真机（上板）脚本化验收：起真实服务（默认 `0.0.0.0:8000`），等板端周期上报出现后跑「建任务 → 领取 → ack → 采集窗口内周期上报为 0 → completed + upload_id → 周期恢复 → 历史可见」+「暂停周期（板端 applied → device_control 停止中 → 观察窗内 0 新周期批次 → 暂停中手动采集仍可用）→ 恢复周期」28 项断言；板端不在场时打印 `[SKIP]` 并以 0 退出。 |
-| `static/index.html` | 监控页面结构（顶部常驻设备下拉 + 仅刷新、**9 个功能分区按钮（实时数据 / 历史记录 / 语音助手 / 采集任务 / 周期控制 / 摄像头 / 事件闭环 / 视觉 / 多源状态）**、采集参数表单、暂停时长 + 暂停周期/恢复周期按钮、数据卡片、样本表、波形画布、历史记录批次表 + 单批详情、**语音输入/录音/停止/播报控件 + 澄清选项 + request_id 时序**、任务卡片、周期控制卡片、手动/周期对照表、任务历史表、摄像头实时画面、拍照画廊、三维视图画布、**视觉 tab：汇总条 + 四类样例按钮 + 结果表（含「询问」列）+ 主动询问卡片（策略行 / 询问队列 / 历史表）**、**多源状态 tab：四态计数条 + 六张源卡片（状态徽标 / 数据年龄 / 判据说明）+「陈旧不等于失败」提示 + 板端观测历史表**）。 |
-| `static/app.js` | 轮询逻辑（设备列表 / 最新数据 / 波形 / 三维视图 / 暂停状态 / 直播 / 闭环事件）、任务历史与数据历史、照片画廊与 Canvas、分区切换，以及**语音助手：Web Speech 识别/合成、文字与语音共用 Agent、澄清/重输、Abort + request_id 取消及服务端确认、迟到结果 generation 隔离、本地反馈/Agent 完成分段耗时与时序日志**、**视觉：结果表渲染与纠正弹层、主动询问队列（确认并重拍 / 忽略 / 受理，确认后跟踪重拍任务）、询问策略行与历史表；询问接口自带 try/catch，挂了不会把结果表一起清空**、**多源状态：六张源卡片与四态计数、板端观测历史；`/sources` 与 `/observations` 各自 try/catch，且只在切到该 tab 时按节流刷新，不进 800 ms 主轮询**。 |
+| `static/index.html` | 监控页面结构（顶部常驻设备下拉 + 仅刷新、**10 个功能分区按钮（实时数据 / 历史记录 / 语音助手 / 采集任务 / 周期控制 / 摄像头 / 事件闭环 / 视觉 / 多源状态 / 交互上下文）**、采集参数表单、暂停时长 + 暂停周期/恢复周期按钮、数据卡片、样本表、波形画布、历史记录批次表 + 单批详情、**语音输入/录音/停止/播报控件 + 澄清选项 + request_id 时序**、任务卡片、周期控制卡片、手动/周期对照表、任务历史表、摄像头实时画面、拍照画廊、三维视图画布、**视觉 tab：汇总条 + 四类样例按钮 + 结果表（含「询问」列）+ 主动询问卡片（策略行 / 询问队列 / 历史表）**、**多源状态 tab：四态计数条 + 六张源卡片（状态徽标 / 数据年龄 / 判据说明）+「陈旧不等于失败」提示 + 板端观测历史表**、**交互上下文 tab：规则条 + `reply` 原文块 + 三层数据对照表（原始证据 ID / 派生四态 / 交互决策 / 时间窗 / 规则号）+ 已知事实·待确认·冲突·豁免四块列表 + 原始观测明细表 + 冲突样例留档表**）。 |
+| `static/app.js` | 轮询逻辑（设备列表 / 最新数据 / 波形 / 三维视图 / 暂停状态 / 直播 / 闭环事件）、任务历史与数据历史、照片画廊与 Canvas、分区切换，以及**语音助手：Web Speech 识别/合成、文字与语音共用 Agent、澄清/重输、Abort + request_id 取消及服务端确认、迟到结果 generation 隔离、本地反馈/Agent 完成分段耗时与时序日志**、**视觉：结果表渲染与纠正弹层、主动询问队列（确认并重拍 / 忽略 / 受理，确认后跟踪重拍任务）、询问策略行与历史表；询问接口自带 try/catch，挂了不会把结果表一起清空**、**多源状态：六张源卡片与四态计数、板端观测历史；`/sources` 与 `/observations` 各自 try/catch，且只在切到该 tab 时按节流刷新，不进 800 ms 主轮询**、**交互上下文：三层对照表与四块列表（`ctxItem` 统一建 DOM）、原始明细与冲突留档表；`/context` 与 `/context/conflicts` 各自 try/catch，同样只在该 tab 可见时节流跟刷 —— 它会往审计表写留档，绝不能每 800 ms 打一次**。 |
 
-#### 服务端数据库（SQLite，十张表）
+#### 服务端数据库（SQLite，十一张表）
 
 | 表 | 说明 |
 |----|------|
@@ -154,6 +157,7 @@ data_capture_sim/                  # 仓库根目录
 | `vision_results` | 视觉结论（`photo_id` 主键 = `photos.id` ⇒ **一张照片永远只有一条结论**，重跑是 UPSERT）：`device_id`、`label`（`clear`/`blocked`/`degraded`，**拒识时 NULL**）、`score`、`decision`（`ok`/`low`/`rejected`）、`scene_label`/`scene_score`、`probabilities`（JSON）、`model_name`/`model_version`/`backend`、`latency_ms`、`error`（推理失败原因，照片本身照常入库）、`created_at`。列表与汇总都 `JOIN photos`：照片删了结论跟着消失。 |
 | `vision_feedback` | 人工纠正（`photo_id` 主键 ⇒ 一张照片只留最新一条）：`verdict`（`correct`/`wrong`/`unknown`）、`corrected_label`（`verdict=wrong` 时必填）、`note`、`created_by`、`updated_at`。「高分误判率」= `decision=ok` 的样本里被人工判 `wrong` 的比例。 |
 | `observations` | 板端多源观测（第 10 周）：`id`、`device_id`、`source`（`imu`/`camera`/`live`/`voice`/`network`/`clock`）、`ok`（**只收 bool 或 0/1**，`"false"` 字符串一律 400）、`detail`（截断 200 字）、`metrics`（JSON，重新序列化后 ≤1024 字节）、`ts_ms`（板端时刻，未对时就是 1970 基准的运行时长）、`received_at`（服务端接收时刻，**判据只用它**）、`ip`。它是**周期日志而不是命令**，所以刻意不做 `request_id` 幂等；按 `SENSOR_OBS_RETENTION_S`（默认 86400 s）在写入路径惰性清理，索引 `idx_obs_device_source (device_id, source, received_at)` 支撑「本源最近一条成功/失败」查询。 |
+| `context_conflicts` | 证据冲突样例留档（第 11 周）：`id`、`device_id`、`rule_id`（`C1`–`C4`）、**`rule_version`（逐行存当时的规则版本，口径改了旧样例仍解释得通）**、`kind`（中文类型）、`sources`（逗号分隔）、`detail`（矛盾原文）、`resolution`（处置建议，含「哪条更晚」）、`evidence`（JSON 数组，指回 L1 的 `表名#主键`）、`detected_at`。写在**读 `/context` 的路径**上：冲突是偶发的，只有人来看的那一刻才知道它发生过。同 `device_id + rule_id + kind` 在 `SENSOR_CONTEXT_CONFLICT_DEDUP_S`（默认 300 s）内只留一条，超 `SENSOR_CONTEXT_CONFLICT_RETENTION_S`（默认 7 天）惰性清掉；索引 `idx_ctx_conflict_device (device_id, rule_id, kind, detected_at)` 同时支撑去重与倒序翻页。 |
 
 - **老库迁移**：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列。`init_db()` 在 `executescript`
   之后用 `PRAGMA table_info(...)` 判断并 `ALTER TABLE` 补 `uploads.request_id` / `uploads.trigger`、
@@ -161,14 +165,16 @@ data_capture_sim/                  # 仓库根目录
   **部分唯一索引** `idx_uploads_request`（`WHERE request_id IS NOT NULL`）、
   `idx_tasks_device_kind`（支撑 `device+source+kind` 去重）与
   **`idx_events_device_kind`**（支撑视觉询问的「同设备同类型上一条」去重/冷却查询）。
-  第 10 周的 `observations` 是**新表**，`CREATE TABLE IF NOT EXISTS` 就够了，老库不需要补列。
+  第 10 周的 `observations`、第 11 周的 `context_conflicts` 都是**新表**，`CREATE TABLE IF NOT EXISTS` 就够了，老库不需要补列。
 - **幂等**：带 `request_id` 的上传先查 `uploads.request_id`，命中即返回 `200 + idempotent=true`
   且不写任何新行；`tasks` 的收尾与 `uploads/samples` 写入在同一事务内提交。
 - **惰性超时 / 惰性归零 / 惰性清理**：`_expire_stale_tasks()` 在创建/查询/领取路径调用，把 `expires_at`
   已过的非终态任务置 `timeout`；`_lazy_reset_control()` 在读控制状态的路径调用，把
   `paused_until` 已过的行置回未暂停；`_prune_observations()` 在观测写入路径按
-  `(device_id, source)` 清掉超过保留期的行。三者都不需要后台线程，服务重启后状态自洽。
-  **读路径刻意不清理**：`GET /sources` 只读不删，避免一次查询把别的源的证据抹掉。
+  `(device_id, source)` 清掉超过保留期的行；`_record_context_conflicts()` 在**读上下文**
+  的路径留档冲突并清掉超保留期的老样例。都不需要后台线程，服务重启后状态自洽。
+  **读路径刻意不清理证据**：`GET /sources` 只读不删，避免一次查询把别的源的证据抹掉；
+  `/context` 只写自己的 `context_conflicts` 审计表，不动任何证据表。
 
 #### 服务端 HTTP 接口
 
@@ -211,12 +217,14 @@ data_capture_sim/                  # 仓库根目录
 | `POST` | `/api/v1/observations` | **板端多源观测上报**（第 10 周）：`{device_id, source, ok, detail, metrics, ts_ms}`，写入前先按本源惰性清理过期行；回执 201 带 `observation` 与该源**当前算出的四态** `source_state`，板端串口日志能直接看到判定结果。`ok` 只收 bool 或 0/1，`"false"` 字符串 400。 |
 | `GET` | `/api/v1/sources?device_id=…` | **多源状态区分**（第 10 周）：六个源（`imu`/`camera`/`live`/`voice`/`network`/`clock`）各自的 `state`（`never`/`failed`/`ok`/`stale`）、`age_s`/`age_text`、`stale_after_s`、最近成功/失败时刻、`fail_count` 与一句话归因 `note`，外加四态计数 `states`。`device_id` **必填**（缺参 400）；先跑一次 `_expire_stale_tasks()` 再判，保证与任务视图口径一致。**`/devices` 刻意不扩展**——它每 0.8 s 被轮询，明细走这个独立接口。 |
 | `GET` | `/api/v1/observations?device_id=…&source=…&limit=20` | 观测历史（下钻排障）：新的在前，`limit` 1–200，返回 `count`/`total`/`retention_s`；未知 `source` 400。 |
+| `GET` | `/api/v1/context?device_id=…` | **多源证据交互上下文**（第 11 周）：`raw`（L1 原始观测，带 `表名#主键`、`received_at`、`window_s`、`within_window`、`device_ts_usable`）/ `derived`（L2 六源四态 + `evidence_refs`）/ `decisions`（L3 未收口询问与未完成任务）、`known_facts`、`pending`（追问 + 候选回答）、`conflicts`、`explained`（豁免）、`rules` 与 `rule_version`，以及拼好的 `reply`。进门先跑惰性过期，保证与 `/tasks`、`/sources` 口径一致；`device_id` **必填**。 |
+| `GET` | `/api/v1/context/conflicts?device_id=…&rule_id=C1&limit=20` | 冲突样例留档：新的在前，`limit` 1–200，返回 `count`/`total`/`rule_version`/`retention_s`；每行带**当时的** `rule_version`，未知 `rule_id` 400。 |
 | `GET` | `/` | 极简 HTML 首页（内联渲染，数值不写死）。 |
 | `GET` | `/ui/` | 实时监控面板（托管 `server/static/` 下的静态文件）。 |
 
 > 鉴权范围：设备侧接口（`/api/v1/upload`、`/api/v1/tasks/next`、`/tasks/{id}/ack`、
 > `/tasks/{id}/fail`、`/tasks/{id}/applied`、`/api/v1/live`、`/api/v1/voice`、`/api/v1/observations`）在配置了 `SENSOR_TOKEN` 时要求
-> `Authorization: Bearer <token>`；Web 侧查询/建任务接口（含 `/api/v1/sources` 与 `GET /api/v1/observations`）与既有查询接口一样不做 Token 校验。
+> `Authorization: Bearer <token>`；Web 侧查询/建任务接口（含 `/api/v1/sources`、`GET /api/v1/observations`、`/api/v1/context` 与 `/api/v1/context/conflicts`）与既有查询接口一样不做 Token 校验。
 
 ---
 
