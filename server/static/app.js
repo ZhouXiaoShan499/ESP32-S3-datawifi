@@ -32,6 +32,9 @@ const CHART_AXES = ['ax', 'ay', 'az'];
 const CHART_COLORS = { ax: '#cf222e', ay: '#1a7f37', az: '#2563eb' };
 /* 照片画廊：一次拉最近 N 张（对应 GET /api/v1/photos?limit=），点删除走 DELETE */
 const PHOTO_LIMIT = 12;
+/* 视觉推理结果：一次拉最近 N 条（GET /api/v1/vision/results?limit=），
+   与画廊共用 photo_id 对齐，所以上限不小于 PHOTO_LIMIT 才能给每张缩略图都配上角标 */
+const VISION_LIMIT = 50;
 /* 摄像头实时画面（直播）：板端长按 Button A 推流，服务端只在内存里保留最新一帧。
    本页用**独立节拍**（liveTickLoop）轮询 GET /api/v1/live：新帧一到就尽快换
    <img src>，不再被 800 ms 的主轮询拖带（板端约 250 ms/帧，见 main.c
@@ -132,10 +135,72 @@ const $ = {
   eventConfirmBtn: el('eventConfirmBtn'),
   eventStatusLine: el('eventStatusLine'),
   eventHistoryBody: el('eventHistoryBody'),
+  histTrigger: el('histTrigger'),
+  histLimit: el('histLimit'),
+  histPrevBtn: el('histPrevBtn'),
+  histNextBtn: el('histNextBtn'),
+  histRefreshBtn: el('histRefreshBtn'),
+  histInfo: el('histInfo'),
+  histBadge: el('histBadge'),
+  histBody: el('histBody'),
+  histDetailCard: el('histDetailCard'),
+  histDetailTitle: el('histDetailTitle'),
+  histDetailGrid: el('histDetailGrid'),
+  histCsvBtn: el('histCsvBtn'),
+  histCloseBtn: el('histCloseBtn'),
+  histChart: el('histChart'),
+  histChartUnit: el('histChartUnit'),
+  histChartCount: el('histChartCount'),
+  histSamplePrevBtn: el('histSamplePrevBtn'),
+  histSampleNextBtn: el('histSampleNextBtn'),
+  histSampleInfo: el('histSampleInfo'),
+  histSampleBody: el('histSampleBody'),
+  voiceBadge: el('voiceBadge'),
+  voiceStatus: el('voiceStatus'),
+  voiceThread: el('voiceThread'),
+  voiceInput: el('voiceInput'),
+  voiceRecordBtn: el('voiceRecordBtn'),
+  voiceSendBtn: el('voiceSendBtn'),
+  voiceStopBtn: el('voiceStopBtn'),
+  voiceClearBtn: el('voiceClearBtn'),
+  voiceOptions: el('voiceOptions'),
+  voiceStatusLine: el('voiceStatusLine'),
+  voiceStage: el('voiceStage'),
+  voiceRequestId: el('voiceRequestId'),
+  voiceTaskRid: el('voiceTaskRid'),
+  voiceLatency: el('voiceLatency'),
+  voiceRecognizer: el('voiceRecognizer'),
+  voiceMicPermission: el('voiceMicPermission'),
+  voiceNluState: el('voiceNluState'),
+  voiceSpeechState: el('voiceSpeechState'),
+  voiceMicTestBtn: el('voiceMicTestBtn'),
+  voiceAutoSpeak: el('voiceAutoSpeak'),
+  voiceSpeakStopBtn: el('voiceSpeakStopBtn'),
+  voiceSupport: el('voiceSupport'),
+  voiceLogInfo: el('voiceLogInfo'),
+  voiceLogBody: el('voiceLogBody'),
+  // 板端麦克风（ESP32-S3-EYE → 服务端离线识别）
+  boardVoiceBadge: el('boardVoiceBadge'),
+  boardVoiceHint: el('boardVoiceHint'),
+  boardVoiceEngine: el('boardVoiceEngine'),
+  boardVoiceRid: el('boardVoiceRid'),
+  boardVoiceText: el('boardVoiceText'),
+  boardVoiceMeta: el('boardVoiceMeta'),
+  boardVoiceAudio: el('boardVoiceAudio'),
+  boardVoiceFile: el('boardVoiceFile'),
+  boardVoiceAutoSend: el('boardVoiceAutoSend'),
+  boardVoiceRefresh: el('boardVoiceRefresh'),
+  boardVoiceStatusLine: el('boardVoiceStatusLine'),
 };
 
 const state = { busy: false, devices: [], current: '', lastPoints: [], unit: '',
                 eventRid: '' };
+
+// 视觉结果页的状态放这里（而不是挨着它的渲染函数）：poll() 在 663 行就第一次跑，
+// 深链直达「视觉」tab 时要在首轮轮询里补刷一次，那时代码还没走到文件后半段，
+// 声明放在后面会命中 TDZ。device 用来判断「设备变了才需要重拉」。
+const visionState = { filter: 'all', rows: [], summary: null, pendingId: null,
+                      device: '' };
 
 /* ------------------------------------------------------------------ *
  * 工具
@@ -347,11 +412,24 @@ function drawChartEmpty(ctx, w, h, box, text) {
 /**
  * 画 ax/ay/az 三条滚动曲线。
  * points: [{t: 绝对 epoch ms, ax, ay, az}, ...]（按 t 升序）
- * X 轴固定为 [tEnd - CHART_WINDOW_S, tEnd] 的滚动窗口，tEnd = 最后一个点的时间。
+ * X 轴为 [tEnd - spanS, tEnd] 的窗口，tEnd = 最后一个点的时间。
+ *
+ * opts（可选，全给默认值就是原来的「最近 30 s 实时波形」）：
+ *   canvas   目标画布（默认 #chart）
+ *   countEl  右上角「N 点」元素（默认 #chartCount）
+ *   spanS    窗口秒数（默认 CHART_WINDOW_S = 30）
+ *   tickS    X 轴刻度间隔秒数（默认 5）
+ *   xLabel   (秒偏移) => 刻度文案，默认 "now" / "-5s" 这种
+ * 「历史记录」里看单批数据时复用本函数（独立画布 + 按该批时长铺满 X 轴）。
  */
-function drawChart(points) {
-  const cv = $.chart;
+function drawChart(points, opts) {
+  opts = opts || {};
+  const cv = opts.canvas || $.chart;
   if (!cv || !cv.getContext) return;
+  const countEl = (opts.countEl !== undefined) ? opts.countEl : $.chartCount;
+  const spanS = opts.spanS || CHART_WINDOW_S;
+  const tickS = opts.tickS || 5;
+  const xLabel = opts.xLabel || ((s) => (s === 0 ? 'now' : '-' + s + 's'));
   const ctx = cv.getContext('2d');
   const { w, h } = fitCanvas(cv, ctx);
   ctx.clearRect(0, 0, w, h);
@@ -366,8 +444,8 @@ function drawChart(points) {
   ctx.lineWidth = 1;
   ctx.strokeRect(box.x + 0.5, box.y + 0.5, box.w - 1, box.h - 1);
 
-  if ($.chartCount) {
-    $.chartCount.textContent = (points ? points.length : 0) + ' 点';
+  if (countEl) {
+    countEl.textContent = (points ? points.length : 0) + ' 点';
   }
 
   if (!points || points.length === 0) {
@@ -375,7 +453,7 @@ function drawChart(points) {
     return;
   }
 
-  const spanMs = CHART_WINDOW_S * 1000;
+  const spanMs = spanS * 1000;
   const tEnd = points[points.length - 1].t;
   const tStart = tEnd - spanMs;
 
@@ -410,10 +488,10 @@ function drawChart(points) {
     ctx.fillText(v.toFixed(1), box.x - 6, y);
   }
 
-  // 纵向网格 + X 刻度（每 5 s 一格，最右为 now）
+  // 纵向网格 + X 刻度（默认每 5 s 一格，最右为 now；单批视图按该批时长给刻度）
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  for (let s = 0; s <= CHART_WINDOW_S; s += 5) {
+  for (let s = 0; s <= spanS + 1e-9; s += tickS) {
     const x = xOf(tEnd - s * 1000);
     ctx.strokeStyle = '#eef1f5';
     ctx.beginPath();
@@ -421,7 +499,7 @@ function drawChart(points) {
     ctx.lineTo(x + 0.5, box.y + box.h);
     ctx.stroke();
     ctx.fillStyle = '#6b7280';
-    ctx.fillText(s === 0 ? 'now' : '-' + s + 's', x, box.y + box.h + 6);
+    ctx.fillText(xLabel(s), x, box.y + box.h + 6);
   }
 
   // 三条曲线（裁剪到绘图区，防止越界绘制）
@@ -497,6 +575,13 @@ async function poll() {
     }
     rebuildSelect(devs);
 
+    // 深链直达「视觉」tab（#tab=vision）时，首轮轮询还在等设备列表，那时的
+    // refreshVision() 只能显示「请先选择设备」。设备到手后补刷一次；只在设备
+    // 变化时触发，所以不会每 800 ms 打一遍 /vision/summary。
+    if (activeTab === 'vision' && state.current && visionState.device !== state.current) {
+      refreshVision();
+    }
+
     // 3') 摄像头实时画面：主轮询里也顺手试一次（内部有 LIVE_POLL_MIN_MS 最小
     //     间隔 + busy 保护，与下面的独立定时器重复调用无副作用，还顺带覆盖了
     //     切设备 / 点「刷新」后的即时反应）。真正的高频取图由文件末尾的
@@ -538,6 +623,10 @@ async function poll() {
     // 不 await：侧栏慢或失败都不该拖住 800 ms 的主轮询。
     pollTicks++;
     if (pollTicks === 1 || pollTicks % SIDE_REFRESH_EVERY === 0) refreshSidePanels();
+
+    // 「历史记录」分区可见时顺手跟一次列表（新批次自动出现）；不可见就不打这个接口。
+    // activeTab 定义在本文件末尾，但这行在 await 之后才执行，脚本求值早已结束，不会命中 TDZ。
+    if (activeTab === 'history' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshHistory();
   } catch (e) {
     renderStatus('⚠ ' + e.message, 'error');
   } finally {
@@ -1427,9 +1516,27 @@ async function refreshGallery() {
     return;
   }
   const list = (data && data.photos) || [];
+
+  // 视觉结果按 photo_id 与照片对齐（缩略图右上角角标）。推理没开、模型没装、接口
+  // 报错都只是「没有角标」，绝不能影响画廊本体 —— 照片才是用户来看的东西。
+  let vmap = {};
+  try {
+    const v = await apiGet('/api/v1/vision/results?device_id=' +
+                           encodeURIComponent(state.current) + '&limit=' + PHOTO_LIMIT);
+    for (const r of ((v && v.results) || [])) vmap[r.photo_id] = r;
+  } catch (e) { /* 静默降级 */ }
   if ($.photoInfo) {
-    $.photoInfo.textContent = '· ' + state.current + ' · 共 ' + (data.total ?? 0) +
+    let info = '· ' + state.current + ' · 共 ' + (data.total ?? 0) +
       ' 张（显示最近 ' + list.length + ' 张）';
+    // 保留策略由服务端下发（SENSOR_PHOTO_RETENTION_DAYS / MIN_KEEP），页面不写死数字
+    const ret = data && data.retention;
+    if (ret && ret.enabled) {
+      info += ' · 保留 ' + ret.retention_days + ' 天（每台设备至少留最近 ' +
+        ret.min_keep_per_device + ' 张，超期自动删除）';
+    } else if (ret && !ret.enabled) {
+      info += ' · 自动清理已关闭';
+    }
+    $.photoInfo.textContent = info;
   }
   if ($.photoBadge) {
     $.photoBadge.className = 'badge ' + (list.length ? 'ok' : 'off');
@@ -1440,13 +1547,13 @@ async function refreshGallery() {
     return;
   }
   const frag = document.createDocumentFragment();
-  for (const p of list) frag.appendChild(photoCard(p));
+  for (const p of list) frag.appendChild(photoCard(p, vmap[p.id]));
   grid.innerHTML = '';
   grid.appendChild(frag);
 }
 
-/** 单张照片卡片：缩略图（点击看原图）+ 元数据 + 原图/删除按钮 */
-function photoCard(p) {
+/** 单张照片卡片：缩略图（点击看原图）+ 元数据 + 原图/删除按钮；可选视觉角标 */
+function photoCard(p, vision) {
   const url = p.url || ('/api/v1/photos/' + p.id);
   const wrap = document.createElement('div');
   wrap.className = 'photo-card';
@@ -1458,6 +1565,14 @@ function photoCard(p) {
   img.alt = 'photo #' + p.id;
   img.title = '点击查看原图';
   img.addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+
+  if (vision) {
+    const badge = document.createElement('div');
+    badge.className = 'vision-badge ' + visionBadgeClass(vision);
+    badge.textContent = visionBadgeText(vision);
+    badge.title = (vision.feedback && vision.feedback.text) || '';
+    wrap.appendChild(badge);
+  }
 
   const meta = document.createElement('div');
   meta.className = 'photo-meta';
@@ -1511,6 +1626,321 @@ async function deletePhoto(photoId) {
   refreshGallery();
 }
 
+/* ======================================================================
+ * 视觉推理（第 8 周）：照片 → 标签/分数/拒识 → 可理解反馈 → 人工纠正/重拍
+ *
+ * 数据来源：
+ *   GET  /api/v1/vision/results?device_id=&limit=   结果列表（含一句人话 feedback）
+ *   GET  /api/v1/vision/summary?device_id=          四类计数 / 混淆矩阵 / 高分误判率
+ *   POST /api/v1/vision/results/{id}/feedback       人工纠正（一张照片只留最新一条）
+ *   POST /api/v1/vision/recapture                   重拍（建 kind=camera 任务）
+ *
+ * 四类样例的口径（页面与 docs/vision_week8.md 必须一致）：
+ *   normal   decision=ok      模型有把握
+ *   low      decision=low     分数落在 0.55~0.75，提示建议重拍
+ *   wrong    人工 verdict=wrong（模型答错，正确答案在 corrected_label 里）
+ *   unknown  decision=rejected（拒识，模型自己说不知道）
+ * ==================================================================== */
+
+// visionState 声明在文件靠上处（poll 会在脚本求值完成前就引用它，见那里的注释）。
+
+const VISION_BUCKETS = [
+  { key: 'all', name: '全部' },
+  { key: 'normal', name: '正常' },
+  { key: 'low', name: '低分' },
+  { key: 'wrong', name: '错误' },
+  { key: 'unknown', name: '未知' },
+];
+
+/** 角标配色：遮挡最红，其次低分，拒识灰，可用绿 */
+function visionBadgeClass(v) {
+  if (!v || v.decision === 'rejected') return 'rejected';
+  if (v.label === 'blocked') return 'blocked';
+  if (v.decision === 'low') return 'low';
+  return 'ok';
+}
+
+/** 角标文案：遮挡/不可用/可用 + 百分数；拒识只说「未知」，不给标签 */
+function visionBadgeText(v) {
+  if (!v) return '';
+  if (v.decision === 'rejected') return '未知';
+  const name = ({ clear: '可用', blocked: '遮挡', degraded: '不可用' })[v.label] || v.label || '?';
+  const pct = (v.score_pct != null) ? v.score_pct : Math.round((v.score || 0) * 100);
+  return name + ' ' + pct + '%';
+}
+
+/** 一条结果归到哪一类样例；wrong 优先（人工判错的即使分数高也算错误） */
+function visionBucketOf(r) {
+  if (r.human && r.human.verdict === 'wrong') return 'wrong';
+  if (r.decision === 'rejected') return 'unknown';
+  if (r.decision === 'low') return 'low';
+  return 'normal';
+}
+
+/** 拉一次结果 + 汇总，然后整块重画（数据量小，全量重画比局部增量更好维护） */
+async function refreshVision() {
+  const wrap = el('visionTableWrap');
+  const badge = el('visionBadge');
+  if (!state.current) {
+    if (wrap) wrap.innerHTML = '<div class="photo-empty">—（请先选择设备）</div>';
+    if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    return;
+  }
+  let data, summary;
+  try {
+    const q = '?device_id=' + encodeURIComponent(state.current) + '&limit=' + VISION_LIMIT;
+    [data, summary] = await Promise.all([
+      apiGet('/api/v1/vision/results' + q),
+      apiGet('/api/v1/vision/summary?device_id=' + encodeURIComponent(state.current)),
+    ]);
+  } catch (e) {
+    if (wrap) wrap.innerHTML = '<div class="photo-empty">—（视觉结果查询失败：' + e.message + '）</div>';
+    if (badge) { badge.className = 'badge off'; badge.textContent = '不可用'; }
+    return;
+  }
+  visionState.rows = (data && data.results) || [];
+  visionState.summary = summary || null;
+  visionState.device = state.current;      // poll 用它判断「设备变了才重拉」
+  const policy = (data && data.policy) || (summary && summary.policy) || {};
+  if (badge) {
+    const ready = policy.available !== false;
+    badge.className = 'badge ' + (ready ? 'ok' : 'off');
+    badge.textContent = ready
+      ? (visionState.rows.length + ' 条结果')
+      : '模型未就绪';
+  }
+  const info = el('visionInfo');
+  if (info) {
+    info.textContent = policy.available === false
+      ? '· 推理未启用：' + (policy.reason || '模型文件缺失')
+      : '· 模型 ' + (policy.model_version || '—') + ' · 后端 ' + (policy.backend || '—') +
+        ' · 版本随每次推理写入结果，换模型不影响旧行';
+  }
+  const th = policy.thresholds || {};
+  if (el('visionThOk')) el('visionThOk').textContent = th.ok ?? '0.75';
+  if (el('visionThLow')) el('visionThLow').textContent = th.low ?? '0.55';
+
+  renderVisionSummary(summary || {});
+  renderVisionBuckets();
+  renderVisionTable();
+}
+
+/** 汇总条：四类计数 + 人工复核准确率 + 高分误判率（第 8 周的核心结论） */
+function renderVisionSummary(s) {
+  const box = el('visionSummary');
+  if (!box) return;
+  if (!s || !s.total) {
+    box.innerHTML = '—（还没有推理结果：先在「摄像头」拍一张照片，入库后会自动推理）';
+    return;
+  }
+  const dec = s.by_decision || {};
+  const rev = s.review || {};
+  const high = s.high_confidence || {};
+  const pct = (x) => (x == null ? '—' : (x * 100).toFixed(1) + '%');
+  let html = '共 <b>' + s.total + '</b> 条结果：' +
+    '有把握 <b>' + (dec.ok || 0) + '</b> · ' +
+    '低分 <b>' + (dec.low || 0) + '</b> · ' +
+    '拒识/未知 <b>' + (dec.rejected || 0) + '</b>';
+  html += '<br>人工复核 <b>' + (rev.reviewed || 0) + '</b> 条：' +
+    '判对 ' + (rev.correct || 0) + ' · 判错 ' + (rev.wrong || 0) +
+    ' · 也判断不了 ' + (rev.unknown || 0) +
+    '（复核准确率 <b>' + pct(rev.accuracy) + '</b>）';
+  if (high && high.total) {
+    const cls = (high.wrong_rate || 0) > 0.1 ? 'warn' : '';
+    html += '<br><span class="' + cls + '">高分误判率 <b>' + pct(high.wrong_rate) +
+      '</b>（' + high.wrong + '/' + high.total + '，只统计模型给了 ok 档、人工判错的）</span>';
+  } else {
+    html += '<br><span class="warn">高分误判率 —（还没有「ok 档 + 人工复核」的样本）</span>';
+  }
+  box.innerHTML = html;
+}
+
+/** 四类样例切换条；计数来自汇总（不是当前这 50 条），避免翻页后数字跳变 */
+function renderVisionBuckets() {
+  const box = el('visionBuckets');
+  if (!box) return;
+  const s = visionState.summary || {};
+  const dec = s.by_decision || {};
+  const rev = s.review || {};
+  const counts = {
+    all: s.total || 0,
+    normal: dec.ok || 0,
+    low: dec.low || 0,
+    wrong: rev.wrong || 0,
+    unknown: dec.rejected || 0,
+  };
+  box.innerHTML = '';
+  for (const b of VISION_BUCKETS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'vision-bucket' + (visionState.filter === b.key ? ' active' : '');
+    btn.innerHTML = b.name + ' <b>' + (counts[b.key] || 0) + '</b>';
+    btn.addEventListener('click', () => {
+      visionState.filter = b.key;
+      renderVisionBuckets();
+      renderVisionTable();
+    });
+    box.appendChild(btn);
+  }
+}
+
+/** 结果表：缩略图 / 判定 / 场景 / 版本 / 人工反馈 / 操作 */
+function renderVisionTable() {
+  const wrap = el('visionTableWrap');
+  if (!wrap) return;
+  const rows = visionState.rows.filter((r) =>
+    visionState.filter === 'all' ? true : visionBucketOf(r) === visionState.filter);
+  if (!rows.length) {
+    wrap.innerHTML = '<div class="photo-empty">—（这一类还没有样本）</div>';
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'vision-table';
+  const thead = document.createElement('thead');
+  thead.innerHTML = '<tr><th>照片</th><th>判定</th><th>场景</th><th>模型版本</th>' +
+    '<th>结论</th><th>人工反馈</th><th>操作</th></tr>';
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+
+    const tdImg = document.createElement('td');
+    const img = document.createElement('img');
+    img.src = r.photo_url;
+    img.alt = 'photo #' + r.photo_id;
+    img.title = '点击查看原图';
+    img.addEventListener('click', () => window.open(r.photo_url, '_blank', 'noopener'));
+    tdImg.appendChild(img);
+    tr.appendChild(tdImg);
+
+    const tdChip = document.createElement('td');
+    const chip = document.createElement('span');
+    chip.className = 'vision-chip ' + visionBadgeClass(r);
+    chip.textContent = visionBadgeText(r);
+    tdChip.appendChild(chip);
+    tdChip.appendChild(document.createTextNode(' #' + r.photo_id));
+    tr.appendChild(tdChip);
+
+    const tdScene = document.createElement('td');
+    tdScene.textContent = r.scene_label
+      ? ({ indoor: '室内', outdoor: '室外' })[r.scene_label] + ' ' +
+        Math.round((r.scene_score || 0) * 100) + '%'
+      : '—';
+    tr.appendChild(tdScene);
+
+    const tdVer = document.createElement('td');
+    tdVer.textContent = r.model_version || '—';
+    tr.appendChild(tdVer);
+
+    // 结论列用服务端返回的 feedback.text（前后端口径只此一份，页面不自己拼话术）
+    const tdText = document.createElement('td');
+    tdText.textContent = (r.feedback && r.feedback.text) || '—';
+    if (r.error) tdText.textContent = '推理失败：' + r.error;
+    tr.appendChild(tdText);
+
+    const tdHuman = document.createElement('td');
+    if (r.human && r.human.verdict) {
+      const v = ({ correct: '判对', wrong: '判错', unknown: '也判断不了' })[r.human.verdict] ||
+        r.human.verdict;
+      tdHuman.textContent = v + (r.human.corrected_label
+        ? '（应为 ' + r.human.corrected_label + '）' : '');
+      if (r.human.note) tdHuman.title = r.human.note;
+    } else {
+      tdHuman.textContent = '未复核';
+    }
+    tr.appendChild(tdHuman);
+
+    const tdAct = document.createElement('td');
+    const box = document.createElement('div');
+    box.className = 'vision-actions';
+    const btnFix = document.createElement('button');
+    btnFix.type = 'button';
+    btnFix.textContent = '纠正';
+    btnFix.addEventListener('click', () => openVisionFeedback(r));
+    const btnShot = document.createElement('button');
+    btnShot.type = 'button';
+    btnShot.textContent = '重新采集';
+    btnShot.title = '建一条 kind=camera 任务，板端拍完会自动重新推理';
+    btnShot.addEventListener('click', () => visionRecapture(r.photo_id));
+    box.appendChild(btnFix);
+    box.appendChild(btnShot);
+    tdAct.appendChild(box);
+    tr.appendChild(tdAct);
+
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.innerHTML = '';
+  wrap.appendChild(table);
+}
+
+/** 重拍：复用采集任务的同一条链路（建任务 → 板端轮询领取 → 拍照上传 → 自动推理） */
+async function visionRecapture(photoId) {
+  if (!window.confirm('对照片 #' + photoId + ' 的判定结果发起重新采集？\n' +
+                      '会新建一条拍照任务，板端拍完上传后会自动跑一次推理。')) return;
+  try {
+    const res = await apiPost('/api/v1/vision/recapture', { photo_id: photoId });
+    const task = res && res.task;
+    renderStatus('已下发重拍任务 ' + (task ? shortRid(task.request_id) : '') +
+                 '（板端 ≤3 s 轮询领取）', 'info');
+    if (task && task.request_id) watchTask(task.request_id);
+    // 拍照要等板端，这里先刷一次让用户看到"任务已下发"，新结果由主轮询补上
+    setTimeout(() => { refreshVision(); refreshGallery(); }, 4000);
+  } catch (e) {
+    renderStatus('⚠ 重拍任务下发失败：' + e.message, 'error');
+  }
+}
+
+/** 打开人工纠正弹层 */
+function openVisionFeedback(r) {
+  visionState.pendingId = r.photo_id;
+  const modal = el('visionModal');
+  if (!modal) return;
+  const sub = el('visionModalSub');
+  if (sub) {
+    sub.textContent = '#' + r.photo_id + ' · 模型判定「' + visionBadgeText(r) +
+      '」· ' + (r.model_version || '—');
+  }
+  if (el('visionVerdict')) el('visionVerdict').value = r.human ? r.human.verdict : 'correct';
+  if (el('visionCorrected')) el('visionCorrected').value = (r.human && r.human.corrected_label) || '';
+  if (el('visionNote')) el('visionNote').value = (r.human && r.human.note) || '';
+  modal.classList.remove('hidden');
+}
+
+function closeVisionFeedback() {
+  const modal = el('visionModal');
+  if (modal) modal.classList.add('hidden');
+  visionState.pendingId = null;
+}
+
+/** 保存人工反馈：verdict=wrong 时后端强制要求 corrected_label（前端先挡一道，给更快的提示） */
+async function saveVisionFeedback() {
+  const pid = visionState.pendingId;
+  if (!pid) return;
+  const verdict = el('visionVerdict') ? el('visionVerdict').value : 'correct';
+  const corrected = el('visionCorrected') ? el('visionCorrected').value : '';
+  const note = el('visionNote') ? el('visionNote').value : '';
+  if (verdict === 'wrong' && !corrected) {
+    renderStatus('⚠ 判错时必须选一个正确答案（clear / blocked / degraded）', 'error');
+    return;
+  }
+  try {
+    await apiPost('/api/v1/vision/results/' + pid + '/feedback', {
+      verdict: verdict,
+      corrected_label: corrected || null,
+      note: note || null,
+    });
+    renderStatus('已记录对照片 #' + pid + ' 的人工判断：' +
+                 ({ correct: '判对', wrong: '判错', unknown: '也判断不了' })[verdict], 'info');
+    closeVisionFeedback();
+    await refreshVision();
+    refreshGallery();          // 角标不随人工判断变化，但保持两处数据同源
+  } catch (e) {
+    renderStatus('⚠ 保存人工反馈失败：' + e.message, 'error');
+  }
+}
+
 /** /api/v1/latest 现在带回 trigger / request_id，回填到数据卡片 */
 function renderTrace(latest) {
   const up = (latest && latest.upload) || {};
@@ -1530,10 +1960,27 @@ $.resumeBtn.addEventListener('click', () => resumePeriodic());
 $.photoBtn.addEventListener('click', () => capturePhoto());
 $.previewBtn.addEventListener('click', () => togglePreview());
 
+// 视觉结果：人工纠正弹层的保存/取消。弹层元素在 index.html 里是常驻 DOM，
+// 所以这里可以一次性绑定；pendingId 为空的保存请求直接返回，不会打空接口。
+if (el('visionFeedbackSave')) {
+  el('visionFeedbackSave').addEventListener('click', () => saveVisionFeedback());
+}
+if (el('visionFeedbackCancel')) {
+  el('visionFeedbackCancel').addEventListener('click', () => closeVisionFeedback());
+}
+if (el('visionModal')) {
+  // 点遮罩关闭；点弹层内部不关（事件冒泡到 modal 才判定）
+  el('visionModal').addEventListener('click', (ev) => {
+    if (ev.target === el('visionModal')) closeVisionFeedback();
+  });
+}
+
 // 切换设备后回填该设备最近的任务、任务历史与对照区（等待 poll() 完成设备切换）
 $.deviceSel.addEventListener('change', () => {
   stopTaskWatch();
+  HIST.offset = 0;                 // 历史记录回到第一页（换设备了）
   setTimeout(refreshSidePanels, 900);
+  setTimeout(refreshHistory, 900);
 });
 
 // 设备列表首次加载后按钮才可用；这里先放开，点击时会校验是否已选设备
@@ -1547,25 +1994,42 @@ refreshSidePanels();
 
 // 便于自动化验证：用 /ui/?autocapture=1 打开页面即触发一次采集（等价于点按钮），
 // 无需人工点击也能核对「建任务 → 板端领取 → 带 request_id 回传」这条链路。
+// 这几个自动参数同时会把分区切到对应那一页，否则动作发生在隐藏面板里，人看不到结果。
+// （switchTab 用 setTimeout 推迟到脚本求值结束：TABS/activeTab 定义在文件末尾，
+//   这行同步执行会命中 TDZ；initTabs 在求值阶段跑完，0 ms 回调随后覆盖它。）
 try {
   const params = new URLSearchParams(window.location.search);
   if (params.get('autocapture') === '1') {
+    setTimeout(() => switchTab('task'), 0);
     setTimeout(captureOnce, 1200);
   }
   // ?autophoto=1：打开页面即触发一次拍照（等价于点「拍一张照片」），
   // 用于自动核对「建 camera 任务 → 板端拍照上传 → 画廊出现新照片」这条链路。
   if (params.get('autophoto') === '1') {
+    setTimeout(() => switchTab('camera'), 0);
     setTimeout(capturePhoto, 1200);
   }
   // ?autopause=1[&pause=90]：打开页面即触发一次「暂停周期」（等价于点按钮），
   // 用于自动核对「建 pause 任务 → 板端 applied → device_control 置停止中」这条链路。
   if (params.get('autopause') === '1') {
+    setTimeout(() => switchTab('control'), 0);
     const dur = Number(params.get('pause') || TASK_LIMITS.pauseDefault);
     setTimeout(() => createTask('pause', { duration_s: dur }), 1200);
   }
   // ?autoresume=1：打开页面即触发一次「恢复周期」（提前结束暂停窗口）
   if (params.get('autoresume') === '1') {
+    setTimeout(() => switchTab('control'), 0);
     setTimeout(() => createTask('resume'), 1200);
+  }
+  // ?autovoice=1&voice_text=查看系统状态：自动走一次文字版语音助手链路，
+  // 用于无头浏览器验证输入 → Agent → 结果气泡/时序日志（不伪造麦克风录音）。
+  if (params.get('autovoice') === '1') {
+    setTimeout(() => switchTab('voice'), 0);
+    setTimeout(() => {
+      if (!$.voiceInput) return;
+      $.voiceInput.value = params.get('voice_text') || '查看系统状态';
+      voiceSubmit($.voiceInput.value, { inputSource: '自动验收文字输入' });
+    }, 1200);
   }
 } catch (e) {
   /* 不支持 URLSearchParams 的环境忽略即可 */
@@ -1909,4 +2373,1520 @@ function sceneInit() {
 
 sceneInit();
 
+/* ------------------------------------------------------------------ *
+ *  数据采集历史（一行 = uploads 表里的一批数据；点开看这一批的原始采样点）
+ *
+ *  与「采集任务」分区的区别：任务表记的是「你让板端做的事」（下发/回执/完成），
+ *  这里记的是「板端真的传回来的数据批次」—— 点数、批次起点、触发方式、来源 IP，
+ *  以及每批的原始采样点和 CSV 导出。数据源就是 /api/v1/upload 写进去的
+ *  uploads / samples 两张表，不额外落盘、不新增存储。
+ *
+ *  接口：GET /api/v1/uploads（列表，分页 + trigger 过滤）
+ *        GET /api/v1/uploads/{id}（单批元数据 + 该批样本，带 t_abs_ms）
+ *  样本量级：板端单批 ≤600 点（TASK_MAX_SAMPLES），详情一次取回（上限 5000），
+ *  前端按 50 条分页显示，不再为翻页多开接口。
+ * ------------------------------------------------------------------ */
+
+const HIST = {
+  limit: 20,        // 列表每页批次数（与 histLimit 下拉同步）
+  offset: 0,        // 列表偏移（分页游标）
+  total: 0,         // 满足条件的总批次数
+  trigger: '',      // '' = 全部 / manual / periodic
+  busy: false,      // 防重入（主轮询与手动刷新可能同时触发）
+  openId: '',       // 当前打开的批次号（列表里高亮该行）
+  detail: null,     // { upload, samples, truncated }
+  page: 0,          // 详情里样本表的页码
+  pageSize: 50,     // 详情里每页显示多少条样本
+};
+
+const HIST_SAMPLE_LIMIT = 5000;    // 单批样本取回上限（与服务端 UPLOAD_SAMPLE_MAX_LIMIT 同值）
+const HIST_TRIGGER_CN = { manual: 'manual（按需采集）', periodic: 'periodic（周期上报）' };
+
+/** 列表查询串：设备跟随顶部设备下拉；未选设备时列全部设备的批次 */
+function histQuery() {
+  const q = [];
+  if (state.current) q.push('device_id=' + encodeURIComponent(state.current));
+  if (HIST.trigger) q.push('trigger=' + encodeURIComponent(HIST.trigger));
+  q.push('limit=' + HIST.limit);
+  q.push('offset=' + Math.max(0, HIST.offset));
+  return '/api/v1/uploads?' + q.join('&');
+}
+
+/** 拉列表并渲染（失败也要说清楚原因，而不是留一个空表） */
+async function refreshHistory() {
+  if (HIST.busy) return;
+  HIST.busy = true;
+  try {
+    const data = await apiGet(histQuery());
+    HIST.total = data.total || 0;
+    HIST.offset = data.offset || 0;
+    HIST.limit = data.limit || HIST.limit;
+    renderHistoryList(data.uploads || []);
+  } catch (e) {
+    histSetBodyText('—（历史数据查询失败：' + e.message + '）');
+    if ($.histInfo) $.histInfo.textContent = '· 查询失败';
+    if ($.histBadge) { $.histBadge.className = 'badge err'; $.histBadge.textContent = '读取失败'; }
+  } finally {
+    HIST.busy = false;
+  }
+}
+
+/** 列表空表 / 出错时的占位行 */
+function histSetBodyText(text) {
+  const tr = document.createElement('tr');
+  const td = document.createElement('td');
+  td.colSpan = 8;
+  td.textContent = text;
+  tr.appendChild(td);
+  $.histBody.innerHTML = '';
+  $.histBody.appendChild(tr);
+}
+
+/** 列表渲染：批号 / 接收时间 / 批次起点 / 点数 / 触发方式 / request_id / 来源 / 操作。
+ *  所有文本走 textContent —— source / ip 等字段是上报方可控的自由文本。 */
+function renderHistoryList(list) {
+  if (!list.length) {
+    histSetBodyText(state.current
+      ? '—（该设备还没有采集记录；板端上传一批数据后这里就会出现）'
+      : '—（还没有任何采集记录；设备开始上报后这里就会出现）');
+  } else {
+    const body = $.histBody;
+    body.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const u of list) {
+      const open = String(u.id) === String(HIST.openId);
+      const tr = document.createElement('tr');
+      if (open) tr.className = 'hist-open';
+      const cells = [
+        ['#' + u.id, 'upload_id=' + u.id],
+        [u.received_at_str || '—', 'received_at=' + (u.received_at ?? '')],
+        [u.ts_ms_str || '—', 'ts_ms=' + (u.ts_ms ?? '')],
+        [(u.sample_count ?? '—') + ' 点', ''],
+        [HIST_TRIGGER_CN[u.trigger] || (u.trigger || '—'), ''],
+        [shortRid(u.request_id), u.request_id || '（周期批次不带任务号）'],
+        [(u.source || '—') + (u.ip ? ' · ' + u.ip : ''),
+         'source=' + (u.source || '—') + ' unit=' + (u.unit || '—') + ' ip=' + (u.ip || '—')],
+      ];
+      for (const [text, title] of cells) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        if (title) td.title = title;
+        tr.appendChild(td);
+      }
+      const tdBtn = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.uploadId = String(u.id);
+      btn.textContent = open ? '刷新样本' : '查看样本';
+      tdBtn.appendChild(btn);
+      tr.appendChild(tdBtn);
+      frag.appendChild(tr);
+    }
+    body.appendChild(frag);
+  }
+
+  if ($.histInfo) {
+    $.histInfo.textContent = '· ' + (state.current || '全部设备') +
+      ' · 共 ' + HIST.total + ' 批' +
+      (HIST.total ? ' · 当前显示第 ' + (HIST.offset + 1) + '-' +
+                    (HIST.offset + list.length) + ' 批' : '') +
+      (HIST.trigger ? ' · 只看 ' + HIST.trigger : '');
+  }
+  if ($.histBadge) {
+    $.histBadge.className = 'badge ' + (HIST.total ? 'ok' : 'off');
+    $.histBadge.textContent = HIST.total + ' 批';
+  }
+  $.histPrevBtn.disabled = HIST.offset <= 0;
+  $.histNextBtn.disabled = (HIST.offset + HIST.limit) >= HIST.total;
+}
+
+/** 打开某一批：元数据 + 原始波形 + 样本表（前端分页） */
+async function openUploadDetail(id) {
+  const sid = String(id || '');
+  if (!/^\d+$/.test(sid)) return;
+  HIST.openId = sid;
+  HIST.page = 0;
+  HIST.detail = null;
+  $.histDetailCard.classList.remove('hidden');
+  $.histDetailTitle.textContent = '· 批次 #' + sid + '（加载中…）';
+  $.histDetailGrid.innerHTML = '';
+  $.histCsvBtn.disabled = true;
+  $.histSampleBody.innerHTML = '<tr><td colspan="6">加载中…</td></tr>';
+  $.histSampleInfo.textContent = '';
+  $.histSamplePrevBtn.disabled = true;
+  $.histSampleNextBtn.disabled = true;
+  try {
+    const data = await apiGet('/api/v1/uploads/' + encodeURIComponent(sid) +
+                              '?limit=' + HIST_SAMPLE_LIMIT);
+    HIST.detail = {
+      upload: data.upload || {},
+      samples: data.samples || [],
+      truncated: !!data.truncated,
+    };
+    renderUploadDetail();
+  } catch (e) {
+    $.histDetailTitle.textContent = '· 批次 #' + sid;
+    $.histSampleBody.innerHTML = '';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（读取失败：' + e.message + '）';
+    tr.appendChild(td);
+    $.histSampleBody.appendChild(tr);
+    renderStatus('⚠ 读取历史批次 #' + sid + ' 失败：' + e.message, 'error');
+  }
+  refreshHistory();     // 让列表跟上（行高亮 / 按钮文案）
+}
+
+/** 详情里的一个「k / v」单元格（与页面上其它卡片同一套样式） */
+function histKv(label, value, title) {
+  const wrap = document.createElement('div');
+  wrap.className = 'kv';
+  const k = document.createElement('span');
+  k.className = 'k';
+  k.textContent = label;
+  const v = document.createElement('span');
+  v.className = 'v';
+  v.textContent = value;
+  if (title) v.title = title;
+  wrap.appendChild(k);
+  wrap.appendChild(v);
+  return wrap;
+}
+
+/** 单批 X 轴的刻度步长：目标 6 格，取「好看的」数值 */
+function histTickStep(target) {
+  const steps = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600];
+  for (const s of steps) {
+    if (s >= target) return s;
+  }
+  return 600;
+}
+
+function renderUploadDetail() {
+  const d = HIST.detail;
+  if (!d) return;
+  const up = d.upload;
+  const samples = d.samples;
+
+  $.histDetailTitle.textContent = '· 批次 #' + up.id + ' · ' + (up.device_id || '—') +
+    ' · 共 ' + samples.length + ' 点';
+
+  const grid = $.histDetailGrid;
+  grid.innerHTML = '';
+  grid.appendChild(histKv('设备 ID', up.device_id || '—'));
+  grid.appendChild(histKv('数据源 / 单位', (up.source || '—') + ' (' + (up.unit || '—') + ')'));
+  grid.appendChild(histKv('本批样本数', (up.sample_count ?? '—') + ' 点'));
+  grid.appendChild(histKv('批次起点 ts_ms', up.ts_ms_str || '—', 'ts_ms=' + (up.ts_ms ?? '')));
+  grid.appendChild(histKv('服务端接收时间', up.received_at_str || '—',
+                          'received_at=' + (up.received_at ?? '')));
+  grid.appendChild(histKv('触发方式 trigger', HIST_TRIGGER_CN[up.trigger] || (up.trigger || '—')));
+  grid.appendChild(histKv('任务号 request_id', up.request_id || '—（周期批次不带任务号）'));
+  grid.appendChild(histKv('来源', (up.ip || '—') + ' · upload_id=' + up.id));
+
+  // 波形用这一批的时长铺满 X 轴（实时波形那套固定 30 s 窗口不适合看单批）
+  if ($.histChartUnit) $.histChartUnit.textContent = up.unit || 'm/s^2';
+  const points = samples.map((s) => ({ t: s.t_abs_ms, ax: s.ax, ay: s.ay, az: s.az }));
+  if (points.length >= 2) {
+    const spanS = Math.max(0.05, (points[points.length - 1].t - points[0].t) / 1000);
+    drawChart(points, {
+      canvas: $.histChart,
+      countEl: $.histChartCount,
+      spanS: spanS,
+      tickS: histTickStep(spanS / 6),
+      xLabel: (s) => Math.max(0, spanS - s).toFixed(1) + 's',
+    });
+  } else {
+    drawChart(points, { canvas: $.histChart, countEl: $.histChartCount });
+  }
+
+  $.histCsvBtn.disabled = !samples.length;
+  renderUploadSamples();
+}
+
+/** 详情里的样本表：前端按 pageSize 分页（单批通常 ≤600 条） */
+function renderUploadSamples() {
+  const d = HIST.detail;
+  if (!d) return;
+  const total = d.samples.length;
+  const pages = Math.max(1, Math.ceil(total / HIST.pageSize));
+  HIST.page = Math.min(Math.max(0, HIST.page), pages - 1);
+  const start = HIST.page * HIST.pageSize;
+  const rows = d.samples.slice(start, start + HIST.pageSize);
+  const body = $.histSampleBody;
+  body.innerHTML = '';
+
+  if (!total) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（这一批没有样本点）';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  } else {
+    const frag = document.createDocumentFragment();
+    for (const s of rows) {
+      const tr = document.createElement('tr');
+      for (const v of [s.seq, s.t_ms, s.t_abs_ms, fmtNum(s.ax), fmtNum(s.ay), fmtNum(s.az)]) {
+        const td = document.createElement('td');
+        td.textContent = v;
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    body.appendChild(frag);
+  }
+  $.histSampleInfo.textContent = total
+    ? '· 第 ' + (start + 1) + '-' + (start + rows.length) + ' 条 / 共 ' + total + ' 条' +
+      (d.truncated ? '（服务端只返回了前 ' + total + ' 条）' : '')
+    : '';
+  $.histSamplePrevBtn.disabled = HIST.page <= 0;
+  $.histSampleNextBtn.disabled = HIST.page >= pages - 1;
+}
+
+function closeUploadDetail() {
+  HIST.detail = null;
+  HIST.openId = '';
+  $.histDetailCard.classList.add('hidden');
+  refreshHistory();     // 清掉行高亮与「刷新样本」文案
+}
+
+/** 导出这一批为 CSV：列名与板端 SD 卡 CSV 对齐，label 填触发方式 */
+function histDownloadCsv() {
+  const d = HIST.detail;
+  if (!d || !d.samples.length) return;
+  const up = d.upload || {};
+  const lines = [
+    '# device_id=' + (up.device_id || '') + ' upload_id=' + (up.id || '') +
+      ' source=' + (up.source || '') + ' unit=' + (up.unit || '') +
+      ' trigger=' + (up.trigger || ''),
+    '# ts_ms=' + (up.ts_ms || '') + ' received_at=' + (up.received_at_str || ''),
+    'label,timestamp_ms,accel_x,accel_y,accel_z',
+  ];
+  for (const s of d.samples) {
+    lines.push([up.trigger || '', s.t_abs_ms, s.ax, s.ay, s.az].join(','));
+  }
+  // BOM：Windows 双击打开 CSV 时 Excel 才不会把中文/数字搞乱
+  const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'imu_' + String(up.device_id || 'device').replace(/[^\w.-]+/g, '_') +
+               '_batch' + (up.id || '') + '_' + String(up.ts_ms || '') + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// ---- 历史记录分区的控件 ----
+$.histTrigger.addEventListener('change', () => {
+  HIST.trigger = $.histTrigger.value;
+  HIST.offset = 0;
+  refreshHistory();
+});
+$.histLimit.addEventListener('change', () => {
+  HIST.limit = Number($.histLimit.value) || 20;
+  HIST.offset = 0;
+  refreshHistory();
+});
+$.histPrevBtn.addEventListener('click', () => {
+  HIST.offset = Math.max(0, HIST.offset - HIST.limit);
+  refreshHistory();
+});
+$.histNextBtn.addEventListener('click', () => {
+  HIST.offset += HIST.limit;
+  refreshHistory();
+});
+$.histRefreshBtn.addEventListener('click', () => refreshHistory());
+$.histCloseBtn.addEventListener('click', () => closeUploadDetail());
+$.histCsvBtn.addEventListener('click', () => histDownloadCsv());
+$.histSamplePrevBtn.addEventListener('click', () => { HIST.page--; renderUploadSamples(); });
+$.histSampleNextBtn.addEventListener('click', () => { HIST.page++; renderUploadSamples(); });
+
+// 「查看样本」按钮是每行动态生成的，用事件委托接（避免每次渲染绑 N 个监听）
+$.histBody.addEventListener('click', (ev) => {
+  const btn = (ev.target && ev.target.closest) ? ev.target.closest('button[data-upload-id]') : null;
+  if (btn) openUploadDetail(btn.dataset.uploadId);
+});
+
+/* ------------------------------------------------------------------ *
+ *  语音任务助手
+ *
+ *  文字和录音不是两条业务链路：录音只负责把浏览器识别结果填进输入框，
+ *  最终都走 POST /api/v1/agent/chat。每个请求带独立的 Agent request_id；
+ *  「停止」会 Abort 当前 fetch、停止识别/播报，并请求服务端取消仍在轮询的
+ *  设备任务。generation 单调递增，用来丢弃取消后才返回的迟到响应。
+ * ------------------------------------------------------------------ */
+
+const VOICE_SESSION_KEY = 'imu_voice_agent_session';
+const VOICE_LOG_MAX = 40;
+const SpeechRecognitionCtor = window.SpeechRecognition ||
+                              window.webkitSpeechRecognition || null;
+
+const VOICE = {
+  generation: 0,
+  busy: false,
+  stopping: false,
+  testingMic: false,
+  requestId: '',
+  taskRequestId: '',
+  sessionId: '',
+  startedAt: 0,
+  firstFeedbackMs: null,
+  agentResponseMs: null,
+  abortController: null,
+  recognition: null,
+  listening: false,
+  micVerified: false,
+  recognitionToken: 0,
+  recognitionError: '',
+  captureRequestId: '',
+  transcript: '',
+  interimLogged: false,
+  pendingOptions: [],
+  logs: [],
+  cancellationWarning: '',
+};
+
+try {
+  VOICE.sessionId = window.sessionStorage.getItem(VOICE_SESSION_KEY) || '';
+} catch (e) {
+  VOICE.sessionId = '';
+}
+
+function voiceNewRequestId(prefix) {
+  let token = '';
+  try {
+    token = window.crypto && window.crypto.randomUUID
+      ? window.crypto.randomUUID()
+      : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+  } catch (e) {
+    token = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  }
+  token = String(token).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 52);
+  return (prefix || 'voice') + '-' + token;
+}
+
+function voiceClock(epochMs) {
+  const d = new Date(epochMs || Date.now());
+  const p = (n, width) => String(n).padStart(width || 2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) +
+         '.' + p(d.getMilliseconds(), 3);
+}
+
+function voiceElapsedMs() {
+  return VOICE.startedAt ? Math.max(0, performance.now() - VOICE.startedAt) : null;
+}
+
+function voiceRefreshButtons() {
+  const synthBusy = !!(window.speechSynthesis && window.speechSynthesis.speaking);
+  if ($.voiceRecordBtn) {
+    $.voiceRecordBtn.disabled = VOICE.busy || VOICE.stopping || VOICE.testingMic;
+    $.voiceRecordBtn.classList.toggle('recording', VOICE.listening);
+    $.voiceRecordBtn.setAttribute('aria-pressed', VOICE.listening ? 'true' : 'false');
+    $.voiceRecordBtn.textContent = VOICE.listening ? '■ 停止录音' : '🎙 开始录音';
+  }
+  if ($.voiceSendBtn) {
+    $.voiceSendBtn.disabled = VOICE.busy || VOICE.stopping || VOICE.testingMic || !$.voiceInput ||
+                              !$.voiceInput.value.trim();
+  }
+  if ($.voiceStopBtn) {
+    $.voiceStopBtn.disabled = VOICE.stopping ||
+      (!VOICE.busy && !VOICE.listening && !synthBusy);
+  }
+  if ($.voiceSpeakStopBtn) {
+    $.voiceSpeakStopBtn.disabled = !synthBusy;
+  }
+  if ($.voiceClearBtn) {
+    $.voiceClearBtn.disabled = VOICE.stopping || VOICE.testingMic;
+  }
+  if ($.voiceMicTestBtn) {
+    $.voiceMicTestBtn.disabled = VOICE.busy || VOICE.stopping || VOICE.testingMic;
+  }
+}
+
+function voiceSetStage(label, cls, statusText) {
+  if ($.voiceBadge) {
+    $.voiceBadge.className = 'badge ' + (cls || 'off');
+    $.voiceBadge.textContent = label || '空闲';
+  }
+  if ($.voiceStage) $.voiceStage.textContent = label || '空闲';
+  if ($.voiceStatus && statusText !== undefined) $.voiceStatus.textContent = statusText;
+  if ($.voiceStatusLine && statusText !== undefined) {
+    $.voiceStatusLine.textContent = statusText || '';
+  }
+  voiceRefreshButtons();
+}
+
+function voiceSetLatency() {
+  if (!$.voiceLatency) return;
+  const parts = [];
+  if (VOICE.firstFeedbackMs !== null) {
+    parts.push('本地反馈 ' + Math.round(VOICE.firstFeedbackMs) + ' ms');
+  }
+  if (VOICE.agentResponseMs !== null) {
+    parts.push('Agent 完成 ' + Math.round(VOICE.agentResponseMs) + ' ms');
+  } else if (VOICE.startedAt) {
+    parts.push('已等待 ' + Math.round(voiceElapsedMs()) + ' ms');
+  }
+  $.voiceLatency.textContent = parts.length ? parts.join(' · ') : '—';
+}
+
+function voiceAddBubble(role, text) {
+  if (!$.voiceThread || !text) return;
+  const bubble = document.createElement('div');
+  bubble.className = 'voice-bubble ' + role;
+  bubble.textContent = text;
+  $.voiceThread.appendChild(bubble);
+  $.voiceThread.scrollTop = $.voiceThread.scrollHeight;
+}
+
+function voiceSetOptions(options) {
+  VOICE.pendingOptions = Array.isArray(options) ? options.slice() : [];
+  if (!$.voiceOptions) return;
+  $.voiceOptions.innerHTML = '';
+  VOICE.pendingOptions.forEach((choice) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = choice;
+    btn.addEventListener('click', () => voiceSubmit(choice, {
+      clarify: true,
+      inputSource: '澄清选项',
+    }));
+    $.voiceOptions.appendChild(btn);
+  });
+}
+
+function voiceRenderLog() {
+  if (!$.voiceLogBody) return;
+  if (!VOICE.logs.length) {
+    $.voiceLogBody.innerHTML = '<tr><td colspan="5">—（尚未发起语音或文字任务）</td></tr>';
+  } else {
+    $.voiceLogBody.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const item of VOICE.logs) {
+      const tr = document.createElement('tr');
+      const values = [
+        voiceClock(item.at),
+        shortRid(item.requestId || '—'),
+        item.phase,
+        item.detail || '—',
+        item.elapsedMs === null || item.elapsedMs === undefined
+          ? '—' : Math.round(item.elapsedMs) + ' ms',
+      ];
+      values.forEach((value, idx) => {
+        const td = document.createElement('td');
+        td.textContent = value;
+        if (idx === 1 && item.requestId) td.title = item.requestId;
+        tr.appendChild(td);
+      });
+      frag.appendChild(tr);
+    }
+    $.voiceLogBody.appendChild(frag);
+  }
+  if ($.voiceLogInfo) {
+    $.voiceLogInfo.textContent = '· 已记录 ' + VOICE.logs.length + ' 条';
+  }
+}
+
+function voiceLog(phase, detail, requestId) {
+  VOICE.logs.unshift({
+    at: Date.now(),
+    requestId: requestId || VOICE.requestId || '',
+    phase: phase,
+    detail: detail || '',
+    elapsedMs: voiceElapsedMs(),
+  });
+  if (VOICE.logs.length > VOICE_LOG_MAX) VOICE.logs.length = VOICE_LOG_MAX;
+  voiceRenderLog();
+}
+
+async function refreshAgentStatus() {
+  if (!$.voiceNluState) return;
+  try {
+    const data = await apiGet('/api/v1/agent/status');
+    if (data.mode === 'llm') {
+      $.voiceNluState.textContent = 'LLM · ' + (data.model || data.provider);
+      $.voiceNluState.title =
+        '真实语言模型已配置：' + data.provider + ' / ' + data.api_base_url;
+    } else {
+      $.voiceNluState.textContent = '关键词回退';
+      $.voiceNluState.title = data.fallback_reason ||
+        '真实语言模型未配置，使用本地安全关键词解析';
+    }
+  } catch (e) {
+    $.voiceNluState.textContent = '状态读取失败';
+    $.voiceNluState.title = e.message;
+  }
+}
+
+async function refreshMicPermission() {
+  if (!$.voiceMicPermission) return;
+  const set = (text, title) => {
+    $.voiceMicPermission.textContent = text;
+    $.voiceMicPermission.title = title || text;
+  };
+  if (!navigator.permissions || !navigator.permissions.query) {
+    set('由浏览器询问', '当前浏览器不支持 Permissions API，录音时会直接请求权限');
+    return;
+  }
+  try {
+    const result = await navigator.permissions.query({ name: 'microphone' });
+    const labels = {
+      granted: '已允许',
+      prompt: '未选择',
+      denied: '已拒绝',
+    };
+    set(labels[result.state] || result.state,
+        '麦克风权限状态：' + result.state + '；页面来源：' + window.location.origin);
+    result.onchange = () => {
+      set(labels[result.state] || result.state,
+          '麦克风权限状态：' + result.state + '；页面来源：' + window.location.origin);
+    };
+  } catch (e) {
+    set('由浏览器询问', '无法读取麦克风权限；录音时会请求。' + e.message);
+  }
+}
+
+function voicePersistSession() {
+  try {
+    if (VOICE.sessionId) {
+      window.sessionStorage.setItem(VOICE_SESSION_KEY, VOICE.sessionId);
+    } else {
+      window.sessionStorage.removeItem(VOICE_SESSION_KEY);
+    }
+  } catch (e) {
+    /* 隐私模式忽略 */
+  }
+}
+
+function voiceStopSpeech(silent) {
+  const hadSpeech = !!(window.speechSynthesis &&
+                       (window.speechSynthesis.speaking ||
+                        window.speechSynthesis.pending));
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  if ($.voiceSpeechState) $.voiceSpeechState.textContent = '已停止';
+  if (hadSpeech && !silent) {
+    voiceLog('播报停止', '用户停止浏览器语音合成');
+  }
+  voiceRefreshButtons();
+}
+
+function voiceSpeak(text) {
+  if (!text || !window.speechSynthesis || !window.SpeechSynthesisUtterance) {
+    if ($.voiceSpeechState) $.voiceSpeechState.textContent = '当前浏览器不支持播报';
+    return;
+  }
+  voiceStopSpeech(true);
+  const speechText = String(text).replace(/[`*#]/g, '').trim();
+  if (!speechText) return;
+  const utter = new SpeechSynthesisUtterance(speechText);
+  utter.lang = 'zh-CN';
+  utter.rate = 1.02;
+  utter.onstart = () => {
+    if ($.voiceSpeechState) $.voiceSpeechState.textContent = '播报中';
+    voiceLog('播报开始', '浏览器语音合成');
+    voiceRefreshButtons();
+  };
+  utter.onend = () => {
+    if ($.voiceSpeechState) $.voiceSpeechState.textContent = '已完成';
+    voiceLog('播报完成', '浏览器语音合成');
+    voiceRefreshButtons();
+  };
+  utter.onerror = (ev) => {
+    if ($.voiceSpeechState) $.voiceSpeechState.textContent = '播报失败';
+    voiceLog('播报异常', ev.error || 'unknown');
+    voiceRefreshButtons();
+  };
+  if ($.voiceSpeechState) $.voiceSpeechState.textContent = '准备播报';
+  window.speechSynthesis.speak(utter);
+  voiceRefreshButtons();
+}
+
+function voiceStopRecognition(abort) {
+  const rec = VOICE.recognition;
+  VOICE.listening = false;
+  // graceful stop 仍允许浏览器补发最后一帧 final result 和 onend；
+  // abort 才递增 token，让已经切走/清空的回调彻底失效。
+  if (abort) VOICE.recognitionToken++;
+  if (rec) {
+    try {
+      if (abort) rec.abort(); else rec.stop();
+    } catch (e) {
+      /* 已经结束 */
+    }
+  }
+  voiceRefreshButtons();
+}
+
+async function voiceTestMicrophone(forRecognition) {
+  if (VOICE.testingMic) return false;
+  if (!window.isSecureContext) {
+    voiceSetStage('需要 HTTPS', 'warn',
+                  '当前页面不是安全上下文。请在本机使用 localhost，或通过 HTTPS 访问后再测试麦克风。');
+    return false;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    voiceSetStage('无录音接口', 'err',
+                  '当前浏览器没有提供 getUserMedia，不能测试或使用麦克风。');
+    return false;
+  }
+
+  VOICE.testingMic = true;
+  voiceRefreshButtons();
+  voiceSetStage('测试麦克风', 'warn',
+                forRecognition ? '正在检查麦克风，随后开始识别…'
+                               : '正在请求麦克风并读取设备参数…');
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: false,
+    });
+    const track = stream.getAudioTracks()[0];
+    if (!track) throw new DOMException('没有可用的音频轨道', 'NotFoundError');
+    const settings = track.getSettings ? track.getSettings() : {};
+    const detail = [
+      '设备=' + (track.label || '默认麦克风'),
+      settings.sampleRate ? '采样率=' + settings.sampleRate + ' Hz' : '',
+      settings.channelCount ? '声道=' + settings.channelCount : '',
+      track.readyState ? '状态=' + track.readyState : '',
+    ].filter(Boolean).join('；');
+    if ($.voiceMicPermission) $.voiceMicPermission.textContent = '已允许';
+    VOICE.micVerified = true;
+    voiceLog('麦克风测试', detail,
+             VOICE.requestId || VOICE.captureRequestId || 'microphone-test');
+    if (!forRecognition) {
+      voiceSetStage('麦克风正常', 'ok', detail + '。麦克风已释放，可以开始录音。');
+    }
+    return true;
+  } catch (e) {
+    const name = e && e.name ? e.name : 'UnknownError';
+    const messages = {
+      NotAllowedError: '麦克风权限被拒绝。请允许该网站使用麦克风，并检查 Windows 隐私设置。',
+      PermissionDeniedError: '麦克风权限被拒绝。请允许该网站使用麦克风。',
+      NotFoundError: '系统没有检测到可用的麦克风。请连接或启用输入设备，并在 Windows“声音设置 → 输入”中确认有活动设备。',
+      DevicesNotFoundError: '系统没有检测到可用的麦克风。',
+      NotReadableError: '麦克风存在但无法读取，可能被其他程序占用或驱动异常。',
+      TrackStartError: '麦克风无法启动，可能被其他程序占用。',
+      OverconstrainedError: '当前麦克风不满足请求的音频参数。',
+      SecurityError: '浏览器安全策略阻止麦克风，请使用 localhost 或 HTTPS。',
+      AbortError: '麦克风启动被系统中止，请检查设备和驱动。',
+    };
+    if ((name === 'NotAllowedError' || name === 'PermissionDeniedError') &&
+        $.voiceMicPermission) {
+      $.voiceMicPermission.textContent = '已拒绝';
+    }
+    VOICE.micVerified = false;
+    voiceSetStage('麦克风不可用', 'err',
+                  (messages[name] || ('麦克风测试失败：' + (e.message || name))) +
+                  '（' + name + '）');
+    voiceLog('麦克风测试失败', name + ' · ' + (e.message || ''),
+             VOICE.requestId || VOICE.captureRequestId || 'microphone-test');
+    return false;
+  } finally {
+    if (stream) stream.getTracks().forEach((track) => track.stop());
+    VOICE.testingMic = false;
+    voiceRefreshButtons();
+  }
+}
+
+async function voiceStartRecognition() {
+  if (VOICE.busy || VOICE.stopping) return;
+  if (!SpeechRecognitionCtor) {
+    voiceSetStage('不支持识别', 'warn',
+                  '当前浏览器不支持语音识别，请继续使用文字输入。');
+    voiceLog('识别不可用', '缺少 SpeechRecognition 或 webkitSpeechRecognition');
+    return;
+  }
+  if (!window.isSecureContext) {
+    voiceSetStage('需要 HTTPS', 'warn',
+                  '当前页面不是安全上下文。请在本机使用 localhost，或通过 HTTPS 访问后再录音。');
+    voiceLog('识别不可用', '页面不是 secure context');
+    return;
+  }
+  if (VOICE.listening) {
+    voiceStopRecognition(false);
+    return;
+  }
+  const micReady = await voiceTestMicrophone(true);
+  if (!micReady) return;
+
+  VOICE.captureRequestId = VOICE.captureRequestId || voiceNewRequestId('speech');
+  VOICE.requestId = VOICE.captureRequestId;
+  if ($.voiceRequestId) {
+    $.voiceRequestId.textContent = shortRid(VOICE.requestId);
+    $.voiceRequestId.title = VOICE.requestId;
+  }
+  VOICE.transcript = '';
+  VOICE.interimLogged = false;
+  VOICE.recognitionError = '';
+  VOICE.recognitionToken++;
+  const token = VOICE.recognitionToken;
+  const rec = new SpeechRecognitionCtor();
+  VOICE.recognition = rec;
+  rec.lang = 'zh-CN';
+  rec.interimResults = true;
+  rec.continuous = false;
+  rec.maxAlternatives = 1;
+
+  rec.onstart = () => {
+    if (token !== VOICE.recognitionToken) return;
+    VOICE.listening = true;
+    if ($.voiceMicPermission) $.voiceMicPermission.textContent = '已允许';
+    voiceSetStage('录音 / 识别中', 'warn',
+                  '正在使用浏览器麦克风录音并识别，再点一次按钮可停止。');
+    voiceLog('录音开始', '音频源=浏览器麦克风；识别=Web Speech API',
+             VOICE.captureRequestId);
+    voiceRefreshButtons();
+  };
+
+  rec.onresult = (event) => {
+    if (token !== VOICE.recognitionToken) return;
+    let finalText = '';
+    let interimText = '';
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const part = event.results[i];
+      if (part.isFinal) finalText += part[0].transcript;
+      else interimText += part[0].transcript;
+    }
+    if (finalText) {
+      VOICE.transcript += finalText;
+      voiceLog('识别结果', finalText.trim(), VOICE.captureRequestId);
+    } else if (interimText && !VOICE.interimLogged) {
+      VOICE.interimLogged = true;
+      voiceLog('识别中间结果', interimText.trim(), VOICE.captureRequestId);
+    }
+    if ($.voiceInput) {
+      $.voiceInput.value = (VOICE.transcript + interimText).trim();
+    }
+    voiceSetStage('识别中', 'warn',
+                  interimText ? '识别中：' + interimText.trim()
+                              : '已识别，等待录音结束。');
+    voiceRefreshButtons();
+  };
+
+  rec.onerror = (event) => {
+    if (token !== VOICE.recognitionToken) return;
+    VOICE.listening = false;
+    VOICE.recognitionError = event.error || 'unknown';
+    if (event.error === 'not-allowed' && !VOICE.micVerified &&
+        $.voiceMicPermission) {
+      $.voiceMicPermission.textContent = '已拒绝';
+    }
+    let message;
+    if (event.error === 'service-not-allowed' ||
+        (event.error === 'not-allowed' && VOICE.micVerified)) {
+      message = '麦克风硬件已通过测试，但当前浏览器的 Web Speech 语音识别服务不可用或被禁用。请尝试新版 Edge/Chrome，或改用文字输入。';
+    } else if (event.error === 'not-allowed') {
+      message = '麦克风权限被拒绝（not-allowed）。请点地址栏左侧站点图标 → 网站权限 → 麦克风 → 允许；再到 Windows“隐私和安全性 → 麦克风”允许浏览器访问，修改后刷新页面。';
+    } else {
+      message = '语音识别失败（' + (event.error || 'unknown') + '），可改用文字输入。';
+    }
+    voiceSetStage('识别异常', 'err', message);
+    voiceLog('识别异常', event.error || 'unknown', VOICE.captureRequestId);
+    voiceRefreshButtons();
+  };
+
+  rec.onend = () => {
+    if (token !== VOICE.recognitionToken) return;
+    VOICE.listening = false;
+    VOICE.recognition = null;
+    if (VOICE.recognitionError) {
+      voiceRefreshButtons();
+      return;
+    }
+    const text = ($.voiceInput && $.voiceInput.value || VOICE.transcript).trim();
+    if (text) {
+      voiceSetStage('识别完成', 'ok',
+                    '识别文字已填入输入框；确认无误后点击“发送任务”。');
+      voiceLog('录音结束', '识别文字已进入输入框', VOICE.captureRequestId);
+    } else {
+      voiceSetStage('空闲', 'off',
+                    '没有识别到文字，请重试录音或直接输入文字。');
+      voiceLog('录音结束', '未得到识别文字', VOICE.captureRequestId);
+    }
+    voiceRefreshButtons();
+  };
+
+  try {
+    rec.start();
+  } catch (e) {
+    VOICE.listening = false;
+    voiceSetStage('识别异常', 'err', '无法启动麦克风：' + e.message);
+    voiceLog('识别异常', e.message, VOICE.captureRequestId);
+    voiceRefreshButtons();
+  }
+}
+
+async function voiceCancelOnServer(requestId) {
+  if (!requestId) return { cancelled: false, missing: true };
+  let res;
+  try {
+    const options = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: requestId }),
+      cache: 'no-store',
+      keepalive: true,
+    };
+    if (window.AbortSignal && AbortSignal.timeout) {
+      options.signal = AbortSignal.timeout(3000);
+    }
+    res = await fetch('/api/v1/agent/cancel', options);
+  } catch (e) {
+    throw new Error('取消请求未送达：' + e.message);
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (!res.ok) {
+    throw new Error((data && data.error) || ('取消接口返回 ' + res.status));
+  }
+  return data || { cancelled: false };
+}
+
+async function voiceStopCurrent(reason) {
+  if (VOICE.stopping) return;
+  VOICE.stopping = true;
+  VOICE.cancellationWarning = '';
+  const requestId = VOICE.requestId;
+  const taskActive = VOICE.busy || VOICE.listening;
+  const speechActive = !!(window.speechSynthesis &&
+                          window.speechSynthesis.speaking);
+  VOICE.generation++;
+  VOICE.busy = false;
+  voiceStopRecognition(true);
+  voiceStopSpeech(true);
+  if (VOICE.abortController) {
+    try { VOICE.abortController.abort(); } catch (e) { /* 忽略 */ }
+    VOICE.abortController = null;
+  }
+  voiceSetOptions([]);
+  if (taskActive) {
+    voiceLog('取消中', reason || '用户停止当前任务', requestId);
+    voiceSetStage('正在取消', 'warn', '界面已停止；正在等待服务端确认取消…');
+  } else if (speechActive) {
+    voiceLog('播报停止', reason || '用户停止播报', requestId);
+    voiceAddBubble('system', '已停止播报。');
+  }
+  let cancellationNote = '';
+  if (taskActive && requestId) {
+    try {
+      const data = await voiceCancelOnServer(requestId);
+      if (data.cancelled) {
+        voiceLog('取消确认', '服务端已取消等待并处理设备任务', requestId);
+        voiceAddBubble('system',
+          '服务端已确认取消，迟到的结果不会再覆盖当前界面。');
+        cancellationNote = '服务端已确认取消，已回到空闲。';
+      } else {
+        voiceLog('取消未确认', '请求可能已完成或已不存在', requestId);
+        voiceAddBubble('system',
+          '界面已停止；该请求可能已经完成，因此服务端没有可取消的任务。');
+        cancellationNote = '界面已停止；请求可能已经完成。';
+      }
+    } catch (e) {
+      voiceLog('取消异常', e.message, requestId);
+      voiceAddBubble('system',
+        '界面已停止，但服务端取消未确认；设备任务可能仍在执行。');
+      cancellationNote = '界面已停止；服务端取消未确认，设备任务可能继续。';
+      VOICE.cancellationWarning = cancellationNote;
+    }
+  }
+  VOICE.firstFeedbackMs = null;
+  VOICE.agentResponseMs = null;
+  VOICE.startedAt = 0;
+  VOICE.stopping = false;
+  voiceSetLatency();
+  voiceSetStage('空闲', 'off',
+                cancellationNote || '已回到空闲，可重新输入或录音。');
+  voiceRefreshButtons();
+}
+
+async function voiceClearAssistant() {
+  await voiceStopCurrent('清空并重新输入');
+  const cancellationWarning = VOICE.cancellationWarning;
+  VOICE.generation++;
+  VOICE.requestId = '';
+  VOICE.taskRequestId = '';
+  VOICE.sessionId = '';
+  VOICE.captureRequestId = '';
+  VOICE.transcript = '';
+  VOICE.logs = [];
+  VOICE.pendingOptions = [];
+  voicePersistSession();
+  if ($.voiceInput) $.voiceInput.value = '';
+  if ($.voiceThread) {
+    $.voiceThread.innerHTML = '';
+    voiceAddBubble('system',
+      '会话已清空。可以输入文字，或点击“开始录音”发起一次新任务。');
+    if (cancellationWarning) {
+      voiceAddBubble('system', cancellationWarning);
+    }
+  }
+  if ($.voiceRequestId) $.voiceRequestId.textContent = '—';
+  if ($.voiceTaskRid) $.voiceTaskRid.textContent = '—';
+  if ($.voiceLatency) $.voiceLatency.textContent = '—';
+  if ($.voiceSpeechState) $.voiceSpeechState.textContent = '空闲';
+  voiceSetOptions([]);
+  voiceRenderLog();
+  voiceSetStage('空闲', cancellationWarning ? 'warn' : 'off',
+                cancellationWarning ||
+                '会话已清空，等待新的文字或语音输入。');
+  VOICE.cancellationWarning = '';
+  voiceRefreshButtons();
+}
+
+async function voiceSubmit(text, options) {
+  options = options || {};
+  const message = String(text || '').trim();
+  if (!message) {
+    voiceSetStage('等待输入', 'warn', '请输入任务文字，或先点击“开始录音”。');
+    if ($.voiceInput) $.voiceInput.focus();
+    return;
+  }
+  if (VOICE.busy) {
+    voiceSetStage('任务进行中', 'warn',
+                  '当前任务仍在执行。先点“停止当前任务”，再输入下一条。');
+    return;
+  }
+  if (VOICE.stopping) {
+    voiceSetStage('正在取消', 'warn', '请等待服务端取消结果后再发送下一条任务。');
+    return;
+  }
+  if (options.clarify && !VOICE.sessionId) {
+    voiceSetStage('澄清上下文失效', 'err', '没有待澄清会话，请重新输入任务。');
+    return;
+  }
+
+  voiceStopSpeech(true);
+  if (VOICE.listening) voiceStopRecognition(false);
+  const requestId = VOICE.captureRequestId || voiceNewRequestId('voice');
+  VOICE.captureRequestId = '';
+  VOICE.requestId = requestId;
+  VOICE.taskRequestId = '';
+  VOICE.generation++;
+  const generation = VOICE.generation;
+  const controller = new AbortController();
+  VOICE.abortController = controller;
+  VOICE.busy = true;
+  VOICE.startedAt = performance.now();
+  VOICE.firstFeedbackMs = null;
+  VOICE.abortController = controller;
+  voiceSetOptions([]);
+  if ($.voiceRequestId) {
+    $.voiceRequestId.textContent = shortRid(requestId);
+    $.voiceRequestId.title = requestId;
+  }
+  if ($.voiceTaskRid) $.voiceTaskRid.textContent = '—';
+  voiceAddBubble('user', message);
+  voiceLog('输入完成', (options.inputSource || '文字输入') +
+           ' · ' + message, requestId);
+  voiceSetStage('任务执行中', 'warn',
+                '已收到输入，正在解析意图并等待任务结果…');
+  VOICE.firstFeedbackMs = voiceElapsedMs();
+  voiceLog('首次反馈', '界面进入“任务执行中”', requestId);
+  voiceSetLatency();
+  voiceRefreshButtons();
+
+  const endpoint = options.clarify ? '/api/v1/agent/clarify' : '/api/v1/agent/chat';
+  const body = options.clarify
+    ? { session_id: VOICE.sessionId, choice: message, request_id: requestId }
+    : { message: message, session_id: VOICE.sessionId,
+        device_id: state.current || '', request_id: requestId };
+
+  try {
+    let res;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      throw new Error('无法连接 Agent 服务：' + e.message);
+    }
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (generation !== VOICE.generation) return;
+    if (!res.ok) {
+      throw new Error((data && data.error) || ('接口返回 ' + res.status));
+    }
+    if (!data) throw new Error('Agent 响应不是合法 JSON');
+    VOICE.agentResponseMs = voiceElapsedMs();
+
+    if (data.session_id) {
+      VOICE.sessionId = data.session_id;
+      voicePersistSession();
+    }
+    if (data.request_id && data.request_id !== requestId) {
+      voiceLog('请求号异常', '响应 request_id=' + data.request_id, requestId);
+    }
+
+    const status = data.status || 'failure';
+    const reply = data.message || 'Agent 未返回消息。';
+    const task = data.data && data.data.task ? data.data.task : null;
+    const taskRequestId = (task && task.request_id) ||
+                          (data.data && data.data.task_request_id) || '';
+    if (taskRequestId) {
+      VOICE.taskRequestId = taskRequestId;
+      if ($.voiceTaskRid) {
+        $.voiceTaskRid.textContent = shortRid(taskRequestId);
+        $.voiceTaskRid.title = taskRequestId;
+      }
+    }
+
+    if (data.type === 'clarification' || status === 'ambiguous') {
+      voiceSetStage('需要澄清', 'warn', '请选择一项，或重新输入更明确的任务。');
+      voiceSetOptions(data.options || []);
+    } else if (status === 'cancelled') {
+      voiceSetStage('已取消', 'off', reply);
+    } else if (status === 'success') {
+      voiceSetStage('已完成', 'ok', reply);
+    } else if (status === 'no_evidence') {
+      voiceSetStage('等待设备证据', 'warn', reply);
+    } else if (status === 'not_found') {
+      voiceSetStage('未找到数据', 'warn', reply);
+    } else {
+      voiceSetStage('执行失败', 'err', reply);
+    }
+    voiceAddBubble('assistant', reply);
+    voiceLog('任务响应', status + (data.elapsed_ms !== undefined
+      ? ' · 服务端 ' + data.elapsed_ms + ' ms' : ''), requestId);
+    voiceSetLatency();
+    if ($.voiceAutoSpeak && $.voiceAutoSpeak.checked) voiceSpeak(reply);
+  } catch (e) {
+    if (generation !== VOICE.generation || e.name === 'AbortError') return;
+    VOICE.agentResponseMs = voiceElapsedMs();
+    const reply = '请求失败：' + e.message;
+    voiceSetStage('执行失败', 'err', reply);
+    voiceAddBubble('assistant', reply);
+    voiceLog('请求异常', e.message, requestId);
+  } finally {
+    if (generation === VOICE.generation) {
+      VOICE.busy = false;
+      VOICE.abortController = null;
+      voiceSetLatency();
+      voiceRefreshButtons();
+    }
+  }
+}
+
+function initVoiceAssistant() {
+  if (!$.voiceInput) return;
+  const ttsSupported = !!(window.speechSynthesis &&
+                          window.SpeechSynthesisUtterance);
+  if ($.voiceRecognizer) {
+    $.voiceRecognizer.textContent = SpeechRecognitionCtor
+      ? 'Web Speech（浏览器）' : '不支持，使用文字';
+  }
+  if ($.voiceSupport) {
+    $.voiceSupport.textContent =
+      '语音识别：' + (SpeechRecognitionCtor ? '可用（zh-CN）' : '当前浏览器不支持') +
+      '；语音播报：' + (ttsSupported ? '可用' : '当前浏览器不支持') +
+      '。首次录音时浏览器会请求麦克风权限。' +
+      (window.isSecureContext
+        ? ' 当前页面满足安全上下文要求。'
+        : ' 当前页面不是安全上下文；请使用 localhost 或 HTTPS。') +
+      ' 当前来源：' + window.location.origin + '。';
+  }
+  if (!ttsSupported && $.voiceAutoSpeak) $.voiceAutoSpeak.checked = false;
+
+  $.voiceRecordBtn.addEventListener('click', voiceStartRecognition);
+  $.voiceMicTestBtn.addEventListener('click', () => {
+    void voiceTestMicrophone(false);
+  });
+  $.voiceSendBtn.addEventListener('click', () => {
+    voiceSubmit($.voiceInput.value, { inputSource: '文字输入' });
+  });
+  $.voiceStopBtn.addEventListener('click', () => {
+    void voiceStopCurrent('用户停止');
+  });
+  $.voiceClearBtn.addEventListener('click', () => {
+    void voiceClearAssistant();
+  });
+  $.voiceSpeakStopBtn.addEventListener('click', () => voiceStopSpeech(false));
+  $.voiceInput.addEventListener('input', voiceRefreshButtons);
+  $.voiceInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault();
+      voiceSubmit($.voiceInput.value, { inputSource: '文字输入' });
+    }
+  });
+  window.addEventListener('beforeunload', () => {
+    if (VOICE.requestId && navigator.sendBeacon) {
+      const payload = new Blob(
+        [JSON.stringify({ request_id: VOICE.requestId })],
+        { type: 'application/json' });
+      const queued = navigator.sendBeacon('/api/v1/agent/cancel', payload);
+      if (!queued) void voiceCancelOnServer(VOICE.requestId);
+    } else if (VOICE.requestId) {
+      void voiceCancelOnServer(VOICE.requestId);
+    }
+    voiceStopRecognition(true);
+    voiceStopSpeech(true);
+  });
+  voiceRenderLog();
+  voiceSetStage('空闲', 'off', '可以输入文字，或点击“开始录音”');
+  void refreshAgentStatus();
+  void refreshMicPermission();
+}
+
+initVoiceAssistant();
+
+/* ------------------------------------------------------------------ *
+ *  板端麦克风（ESP32-S3-EYE → 服务端离线识别）
+ *
+ *  与上面的浏览器录音是两条独立入口，最终汇到同一个 voiceSubmit()：
+ *    板端 BOOT 键录音 → POST /api/v1/voice → 服务端 Vosk 识别
+ *    → 本页轮询 GET /api/v1/voice/latest?after_id= → 填输入框（可选自动发送）
+ *
+ *  游标 last_id 存 sessionStorage：刷新页面不会把旧语音重新执行一遍；
+ *  服务端库被重置（id 变小）时自动把游标拉回最新，不会永久卡死。
+ * ------------------------------------------------------------------ */
+const BOARD_VOICE_POLL_MS = 1500;
+const BOARD_VOICE_LAST_KEY = 'imu_board_voice_last_id';
+
+const BOARD_VOICE = {
+  lastId: 0,
+  primed: false,
+  polling: false,
+  timer: null,
+};
+
+try {
+  BOARD_VOICE.lastId = Number(
+    window.sessionStorage.getItem(BOARD_VOICE_LAST_KEY) || 0) || 0;
+} catch (e) {
+  BOARD_VOICE.lastId = 0;
+}
+
+function boardVoiceSetLine(text) {
+  if ($.boardVoiceStatusLine) $.boardVoiceStatusLine.textContent = text || '';
+}
+
+function boardVoiceSaveCursor() {
+  try {
+    window.sessionStorage.setItem(BOARD_VOICE_LAST_KEY, String(BOARD_VOICE.lastId));
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+
+/** 把一条板端识别记录渲染到卡片（不触发任务） */
+function boardVoiceRenderNote(note) {
+  if (!note) return;
+  if ($.boardVoiceRid) {
+    $.boardVoiceRid.textContent = shortRid(note.request_id);
+    $.boardVoiceRid.title = note.request_id;
+  }
+  if ($.boardVoiceText) {
+    $.boardVoiceText.textContent = note.text || ('（' + (note.status || '—') + '）');
+    $.boardVoiceText.title = note.text || '';
+  }
+  if ($.boardVoiceMeta) {
+    const ms = (note.duration_ms === null || note.duration_ms === undefined)
+      ? '—' : (note.duration_ms + ' ms');
+    $.boardVoiceMeta.textContent = ms + ' · ' + (note.sample_rate || '—') + ' Hz · ' +
+      (note.source === 'upload' ? '网页上传' : '板端') +
+      (note.created ? ' · ' + note.created : '');
+  }
+  if ($.boardVoiceAudio) {
+    $.boardVoiceAudio.textContent = '';
+    if (note.audio_url) {
+      const a = document.createElement('a');
+      a.href = note.audio_url;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = '▶ 回放';
+      $.boardVoiceAudio.appendChild(a);
+    } else {
+      $.boardVoiceAudio.textContent = '—';
+    }
+  }
+}
+
+/** 读取识别引擎状态（缺库/缺模型时这里给出可执行提示） */
+async function refreshBoardVoiceStatus() {
+  if (!$.boardVoiceBadge) return null;
+  try {
+    const data = await apiGet('/api/v1/voice/status');
+    const ready = !!data.ready;
+    $.boardVoiceBadge.className = 'badge ' + (ready ? 'ok' : 'warn');
+    $.boardVoiceBadge.textContent = ready ? '就绪' : '未就绪';
+    if ($.boardVoiceEngine) {
+      $.boardVoiceEngine.textContent =
+        (data.engine || 'none') +
+        (data.vosk_installed ? ' · vosk 已安装' : ' · 未安装 vosk') +
+        (data.model_present ? ' · 模型已就位' : ' · 缺中文模型');
+      $.boardVoiceEngine.title = data.model_dir || '';
+    }
+    if ($.boardVoiceHint) $.boardVoiceHint.textContent = data.detail || '';
+    if (data.last_note) {
+      boardVoiceRenderNote(data.last_note);
+      // 首次打开 / 服务端库被重建：把游标对齐到最新一条，不回放历史
+      if (!BOARD_VOICE.lastId || data.last_note.note_id < BOARD_VOICE.lastId) {
+        BOARD_VOICE.lastId = data.last_note.note_id;
+        boardVoiceSaveCursor();
+      }
+    }
+    return data;
+  } catch (e) {
+    $.boardVoiceBadge.className = 'badge err';
+    $.boardVoiceBadge.textContent = '不可用';
+    if ($.boardVoiceHint) $.boardVoiceHint.textContent = e.message;
+    return null;
+  }
+}
+
+/** 处理一条新记录：填入输入框；勾选自动发送且空闲时直接执行 */
+function boardVoiceHandleNote(note) {
+  boardVoiceRenderNote(note);
+  if (note.status === 'ok' && note.text) {
+    if ($.voiceInput) $.voiceInput.value = note.text;
+    voiceLog('板端识别', note.text, note.request_id);
+    boardVoiceSetLine('识别完成：' + note.text);
+    if ($.boardVoiceAutoSend && $.boardVoiceAutoSend.checked &&
+        !VOICE.busy && !VOICE.stopping && !VOICE.listening) {
+      voiceSubmit(note.text, { inputSource: '板端麦克风' });
+    } else if (VOICE.busy) {
+      voiceSetStage('板端识别完成', 'ok',
+        '识别文字已填入输入框；当前任务还在执行，完成后可手动发送。');
+      boardVoiceSetLine('已填入输入框（当前任务执行中，未自动发送）');
+    } else {
+      voiceSetStage('板端识别完成', 'ok', '识别文字已填入输入框，点击“发送任务”。');
+    }
+  } else {
+    const why = note.error || note.status || 'unknown';
+    voiceLog('板端识别异常', note.status + ' · ' + why, note.request_id);
+    voiceSetStage('板端识别失败', 'err', '板端语音未能识别：' + why);
+    boardVoiceSetLine('识别失败：' + why +
+      (note.hint ? '（' + note.hint + '）' : ''));
+  }
+}
+
+/** 轮询新记录（只取 id > lastId，最多 5 条） */
+async function boardVoiceTick() {
+  if (BOARD_VOICE.polling || document.hidden) return;
+  BOARD_VOICE.polling = true;
+  try {
+    const data = await apiGet('/api/v1/voice/latest?after_id=' +
+      encodeURIComponent(BOARD_VOICE.lastId) + '&limit=5');
+    const notes = data.notes || [];
+    if (!notes.length) return;
+    if (!BOARD_VOICE.primed || !BOARD_VOICE.lastId) {
+      // 还没建立游标（首次打开 / 状态接口失败）：只把游标推到最新，不重放历史
+      BOARD_VOICE.primed = true;
+      BOARD_VOICE.lastId = notes[notes.length - 1].note_id;
+      boardVoiceSaveCursor();
+      boardVoiceRenderNote(notes[notes.length - 1]);
+      return;
+    }
+    for (const note of notes) {
+      if (note.note_id > BOARD_VOICE.lastId) {
+        BOARD_VOICE.lastId = note.note_id;
+        boardVoiceHandleNote(note);
+      }
+    }
+    boardVoiceSaveCursor();
+  } catch (e) {
+    /* 状态卡片负责报错；轮询本身不弹窗 */
+  } finally {
+    BOARD_VOICE.polling = false;
+  }
+}
+
+/** 网页上传一段 WAV 自测（不依赖板子，用来先验证服务端 + 页面链路） */
+async function boardVoiceUpload(file) {
+  if (!file) return;
+  if (VOICE.busy || VOICE.stopping) {
+    boardVoiceSetLine('当前任务执行中，稍后再上传。');
+    return;
+  }
+  const device = (state.current && /^[A-Za-z0-9._-]+$/.test(state.current))
+    ? state.current : 'web-upload';
+  const rid = voiceNewRequestId('voice');
+  boardVoiceSetLine('正在上传 ' + file.name + ' …');
+  try {
+    const res = await fetch('/api/v1/voice?device_id=' + encodeURIComponent(device) +
+      '&source=upload&request_id=' + encodeURIComponent(rid), {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+      cache: 'no-store',
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) {
+      throw new Error((data && data.error) || ('接口返回 ' + res.status));
+    }
+    if (data.note) {
+      boardVoiceHandleNote(data.note);
+      if (data.note.note_id > BOARD_VOICE.lastId) {
+        BOARD_VOICE.lastId = data.note.note_id;
+        boardVoiceSaveCursor();
+      }
+    }
+    boardVoiceSetLine('上传完成：' + (data.status || '') +
+      (data.text ? ' → ' + data.text : ' (无文字)'));
+  } catch (e) {
+    boardVoiceSetLine('上传失败：' + e.message);
+  }
+}
+
+function initBoardVoice() {
+  if (!$.boardVoiceBadge) return;
+  if ($.boardVoiceRefresh) {
+    $.boardVoiceRefresh.addEventListener('click', () => {
+      void refreshBoardVoiceStatus();
+    });
+  }
+  if ($.boardVoiceFile) {
+    $.boardVoiceFile.addEventListener('change', () => {
+      const file = $.boardVoiceFile.files && $.boardVoiceFile.files[0];
+      $.boardVoiceFile.value = '';       // 允许连续选同一个文件
+      if (file) void boardVoiceUpload(file);
+    });
+  }
+  void (async () => {
+    const data = await refreshBoardVoiceStatus();
+    if (data && data.last_note) {
+      if (!BOARD_VOICE.lastId || data.last_note.note_id < BOARD_VOICE.lastId) {
+        BOARD_VOICE.lastId = data.last_note.note_id;
+        boardVoiceSaveCursor();
+      }
+    }
+    BOARD_VOICE.primed = true;
+    if (BOARD_VOICE.timer) clearInterval(BOARD_VOICE.timer);
+    BOARD_VOICE.timer = setInterval(boardVoiceTick, BOARD_VOICE_POLL_MS);
+    void boardVoiceTick();
+  })();
+}
+
+initBoardVoice();
+
+/* ------------------------------------------------------------------ *
+ *  功能分区（同一页面内切换，避免 9 张卡片竖着堆成一长条）
+ *
+ *  6 个分区按钮 ↔ 6 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
+ *  所有卡片/控件的元素 id 都没改，隐藏只是给面板加/去 .active；DOM 一直在，
+ *  所以 800 ms 主轮询照常把数据写进"看不见"的卡片，切过去看到的就是最新的。
+ *
+ *  两个必须注意的点：
+ *   1) canvas 在 display:none 的父节点里 clientWidth = 0，fitCanvas 会退回 900px
+ *      兜底宽度 —— 所以切回「实时数据」时要按真实尺寸重画一次（refreshTab 做）。
+ *   2) 顶层 const/let（LIVE / SCENE / TABS 等）在脚本求值阶段处于 TDZ，本模块的
+ *      同步代码只碰 DOM；所有刷新调用都发生在初始化之后或事件回调里。
+ * ------------------------------------------------------------------ */
+
+const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event'];
+const TAB_KEY = 'imu_web_tab';    // localStorage：记住上次停留的分区，下次打开还停在那页
+let activeTab = 'data';
+
+/** 切换分区。opts.silent 不写 hash；opts.noRefresh 不补刷数据（首屏用，避免重复打接口） */
+function switchTab(id, opts) {
+  opts = opts || {};
+  if (TABS.indexOf(id) < 0) id = 'data';
+  activeTab = id;
+
+  TABS.forEach((t) => {
+    const panel = el('panel-' + t);
+    if (panel) panel.classList.toggle('active', t === id);
+    const btn = el('tab-' + t);
+    if (btn) {
+      btn.setAttribute('aria-selected', t === id ? 'true' : 'false');
+      btn.tabIndex = (t === id) ? 0 : -1;     // 只有当前分区留在 Tab 键序列里
+    }
+  });
+
+  if (!opts.silent) {
+    try { window.location.hash = 'tab=' + id; } catch (e) { /* 某些环境忽略 */ }
+  }
+  try { window.localStorage.setItem(TAB_KEY, id); } catch (e) { /* 隐私模式忽略 */ }
+  if (!opts.noRefresh) refreshTab(id);
+}
+
+/** 切过去时补刷一次：数据不用等下一轮 800 ms 轮询；canvas 按真实尺寸重画 */
+function refreshTab(id) {
+  if (id === 'data') {
+    drawChart(state.lastPoints || []);
+    drawScene3D(state.lastPoints || []);
+  } else if (id === 'history') {
+    refreshHistory();          // 采集历史列表（新批次 / 换设备 / 换过滤条件）
+  } else if (id === 'voice') {
+    void refreshAgentStatus();
+    void refreshMicPermission();
+    void refreshBoardVoiceStatus();   // 板端识别引擎状态（vosk/模型是否就绪）
+    voiceRefreshButtons();     // 输入框、录音、停止按钮按当前状态重新启用
+  } else if (id === 'task') {
+    refreshLatestTask();       // 任务卡片 + 任务历史表（同一次 /api/v1/tasks 请求）
+  } else if (id === 'control') {
+    refreshControl();          // device_control 真相源
+    renderCompare();           // 手动批次 vs 周期批次
+  } else if (id === 'camera') {
+    refreshLive();             // 直播最新一帧
+    refreshGallery();          // 照片画廊
+  } else if (id === 'vision') {
+    refreshVision();           // 推理结果 + 四类样例 + 汇总
+  } else if (id === 'event') {
+    refreshEvents(true);       // 闭环事件卡片 + 流水表
+  }
+}
+
+/** #tab=camera 这类深链（也便于自动化自检直达某个分区；只认已知分区名） */
+function tabFromHash() {
+  try {
+    const m = /(?:^#|&)tab=([a-z]+)/.exec(window.location.hash || '');
+    if (m && TABS.indexOf(m[1]) >= 0) return m[1];
+  } catch (e) { /* 忽略 */ }
+  return '';
+}
+
+// 分区条：点击切换；左右方向键在分区之间移动（WAI-ARIA tabs 的惯例操作）
+document.querySelectorAll('#tabNav .tab').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  btn.addEventListener('keydown', (ev) => {
+    const step = ev.key === 'ArrowRight' ? 1 : (ev.key === 'ArrowLeft' ? -1 : 0);
+    if (!step) return;
+    ev.preventDefault();
+    const next = TABS[(TABS.indexOf(btn.dataset.tab) + step + TABS.length) % TABS.length];
+    switchTab(next);
+    const nextBtn = el('tab-' + next);
+    if (nextBtn) nextBtn.focus();
+  });
+});
+
+// 浏览器前进 / 后退（只变 hash，不会重新加载页面）
+window.addEventListener('hashchange', () => {
+  const t = tabFromHash();
+  if (t && t !== activeTab) switchTab(t);
+});
+
+/** ?upload=<批号>：直达某一批历史数据的详情（可分享的链接，也便于自动化自检） */
+function uploadFromQuery() {
+  try {
+    const v = new URLSearchParams(window.location.search).get('upload') || '';
+    return /^\d+$/.test(v) ? v : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+// 首屏分区优先级：URL hash（#tab=camera）> ?upload=（历史详情）> 上次停留的分区 > 默认「实时数据」。
+// noRefresh：首屏数据由下面的 poll() / refreshSidePanels() 统一拉取，别重复打接口。
+(function initTabs() {
+  const autoUpload = uploadFromQuery();
+  let t = tabFromHash();
+  if (!t && autoUpload) t = 'history';
+  if (!t) {
+    try {
+      const saved = window.localStorage.getItem(TAB_KEY);
+      if (saved && TABS.indexOf(saved) >= 0) t = saved;
+    } catch (e) { /* 忽略 */ }
+  }
+  switchTab(t || 'data', { silent: true, noRefresh: true });
+  // 等首屏设备列表落地再打开详情（列表要按设备过滤，晚了才不会先闪一次「全部设备」）
+  if (autoUpload) setTimeout(() => openUploadDetail(autoUpload), 800);
+})();
 

@@ -19,6 +19,16 @@ Web 界面端到端自检（可选，需要本机已安装 Edge 或 Chrome 的�
     模拟板端领取并 POST /api/v1/photos 上传一帧 JPEG → 任务 completed 且详情带 photo、
     画廊出现缩略图/尺寸/删除按钮、任务卡片显示关联照片；DELETE 后画廊回到空态、计数归零
     （第七/八/九次 dump）
+  * 视觉推理：「视觉」tab 深链直达（/ui/#tab=vision）能渲染汇总条、四类样例按钮、
+    模型/后端信息行，并把那条照片列进结果表（第十次 dump）
+
+  * 数据采集历史（第 12/13 次 dump）：#tab=history 列出 uploads 表每一批（批号 / 点数 /
+    触发方式 / request_id / 来源），?upload=<批号> 深链展开该批的全部原始样本 + 波形 +
+    CSV 导出按钮
+
+  * 语音助手（第 14/15 次 dump）：#tab=voice 可从分区按钮直达，页面同时提供文字输入、
+    开始/停止录音、停止任务、停止播报、清空重输与 request_id 时序日志；
+    ?autovoice=1 走一次真实文字→Agent→结果气泡/耗时日志链路（不伪造麦克风）。
 
 运行：python server/e2e_ui_check.py
   未找到浏览器时打印 [SKIP] 并以 0 退出；可用 EDGE_PATH 指定浏览器可执行文件。
@@ -33,6 +43,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -196,10 +207,47 @@ def field(dom, elem_id):
     return m.group(1).strip() if m else ""
 
 
+def inner_html(dom, elem_id):
+    """取出带指定 id 的元素的内层 HTML，**按标签嵌套深度配对**。
+
+    不能用 `<tag id=x>(.*?)</tag>` 那种非贪婪写法：一旦元素内部第一个子节点是
+    同名标签（照片卡片里第一个子节点从 <img> 变成 <div class="vision-badge">），
+    正则就会在子节点闭合处收尾，把后半个卡片切掉 —— 断言于是看到「没有尺寸信息」，
+    明明是页面正常、测试自己看漏了。
+    """
+    m = re.search(r'<(\w+)[^>]*\bid="%s"[^>]*>' % elem_id, dom)
+    if not m:
+        return ""
+    tag = m.group(1)
+    start = m.end()          # 内层内容的起点（固定不动）
+    scan = start             # 扫描游标（随每次命中前进）
+    depth = 1
+    pat = re.compile(r'<(/?)%s\b[^>]*>' % tag, re.I)
+    while True:
+        mm = pat.search(dom, scan)
+        if not mm:
+            return dom[start:]
+        if mm.group(1):                       # 闭合标签
+            depth -= 1
+            if depth == 0:
+                return dom[start:mm.start()]
+        else:
+            depth += 1
+        scan = mm.end()
+
+
 def any_text(dom, elem_id):
     """取出任意标签（span / p / td …）且带指定 id 的元素文本。"""
-    m = re.search(r'<(\w+)[^>]*id="%s"[^>]*>(.*?)</\1>' % elem_id, dom, re.S)
-    return m.group(2).strip() if m else ""
+    return inner_html(dom, elem_id).strip()
+
+
+def elem_class(dom, elem_id):
+    """取某个元素的 class 属性（用来判断 5 个分区面板里当前显示的是哪一个）。"""
+    m = re.search(r'<[a-z]+[^>]*\bid="%s"[^>]*>' % elem_id, dom)
+    if not m:
+        return ""
+    c = re.search(r'\bclass="([^"]*)"', m.group(0))
+    return c.group(1) if c else ""
 
 
 def tbody_rows(dom, elem_id):
@@ -503,6 +551,26 @@ def main_run():
           ("照片 #%d" % photo_id) in field(dom8, "taskUploadId"),
           field(dom8, "taskUploadId"))
 
+    # 17') 视觉 tab：照片入库就该有推理结果，页面必须把它渲染出来。
+    #      深链直达 + 首屏 noRefresh ⇒ 数据要等首轮轮询拿到设备后再补刷，
+    #      这里正好把那条时序也钉住（曾经停在「请先选择设备」不动）。
+    domv = dump_dom(browser, BASE + "/ui/#tab=vision")
+    summary = any_text(domv, "visionSummary")
+    check("vision tab activated", "active" in elem_class(domv, "panel-vision"),
+          elem_class(domv, "panel-vision"))
+    check("vision tab renders summary", "条结果" in summary, summary[:200])
+    check("vision bucket buttons present",
+          all(k in any_text(domv, "visionBuckets")
+              for k in ("正常", "低分", "错误", "未知")),
+          any_text(domv, "visionBuckets")[:200])
+    vinfo = any_text(domv, "visionInfo")
+    check("vision info line shows model and backend",
+          "模型" in vinfo and ("torchscript" in vinfo or "onnx" in vinfo), vinfo[:200])
+    vtable = any_text(domv, "visionTableWrap")
+    # 这张是合成图，模型可能解不出内容而拒识 —— 拒识同样是合法结论，
+    # 断言只要求「这一行被渲染出来」，不要求某个具体标签。
+    check("vision table lists the new photo", ("#%d" % photo_id) in vtable, vtable[:200])
+
     # 18) 删除：DELETE 后画廊回到空态、计数归零（服务端同时删库行与磁盘文件）
     st, body = delete_json("/api/v1/photos/%d" % photo_id)
     check("photo deleted via API",
@@ -554,6 +622,89 @@ def main_run():
           "已回应" in field(dom11, "eventStatus"), field(dom11, "eventStatus"))
     check("event card records who responded",
           "板端按键" in field(dom11, "eventResponded"), field(dom11, "eventResponded"))
+
+    # 20) 数据采集历史（新增分区）：列表一行 = uploads 表一批；
+    #     ?upload=<批号> 深链直接展开这一批的原始采样点 + 波形 + CSV 导出。
+    st, body = get_json("/api/v1/uploads?device_id=" + DEV)
+    check("uploads api lists the seeded batches",
+          st == 200 and body["total"] >= 2 and body["uploads"][0]["id"] >= 1,
+          "total=%s" % body.get("total"))
+    up_id = body["uploads"][0]["id"]
+    up_points = body["uploads"][0]["sample_count"]
+
+    dom12 = dump_dom(browser, BASE + "/ui/#tab=history")
+    check("history tab is the active panel",
+          "tab-panel active" in elem_class(dom12, "panel-history"),
+          elem_class(dom12, "panel-history"))
+    check("history tab hides the other panels",
+          "active" not in elem_class(dom12, "panel-data"),
+          elem_class(dom12, "panel-data"))
+    check("history table lists the batches",
+          ("#%d" % up_id) in tbody_html(dom12, "histBody"),
+          tbody_html(dom12, "histBody")[:200])
+    check("history row offers 查看样本",
+          ('data-upload-id="%d"' % up_id) in tbody_html(dom12, "histBody"),
+          tbody_html(dom12, "histBody")[:200])
+    check("history info shows the batch count",
+          ("共 %d 批" % body["total"]) in field(dom12, "histInfo"),
+          field(dom12, "histInfo"))
+
+    dom13 = dump_dom(browser, BASE + "/ui/?upload=%d" % up_id)
+    check("?upload= deep link opens the batch detail",
+          "hidden" not in elem_class(dom13, "histDetailCard"),
+          elem_class(dom13, "histDetailCard"))
+    check("batch detail renders every sample of the batch",
+          tbody_rows(dom13, "histSampleBody") == up_points,
+          "%s vs %s" % (tbody_rows(dom13, "histSampleBody"), up_points))
+    check("batch waveform canvas drew the batch",
+          field(dom13, "histChartCount") == ("%d 点" % up_points),
+          field(dom13, "histChartCount"))
+    check("batch detail offers the CSV export",
+          'id="histCsvBtn" type="button" disabled' not in dom13
+          and 'id="histCsvBtn"' in dom13,
+          "histCsvBtn")
+
+    # 21) 语音助手：先验证控件与分区切换，再用 ?autovoice=1 走真实文字→Agent
+    #     链路。headless 浏览器不一定有麦克风，所以不伪造真实语音识别。
+    dom14 = dump_dom(browser, BASE + "/ui/#tab=voice")
+    check("voice tab is the active panel",
+          "tab-panel active" in elem_class(dom14, "panel-voice"),
+          elem_class(dom14, "panel-voice"))
+    check("voice tab exposes text and recording entry",
+          all(('id="%s"' % eid) in dom14 for eid in
+              ("voiceInput", "voiceRecordBtn", "voiceSendBtn")),
+          "voiceInput / voiceRecordBtn / voiceSendBtn")
+    check("voice assistant exposes stop, clear and speak-stop controls",
+          all(('id="%s"' % eid) in dom14 for eid in
+              ("voiceStopBtn", "voiceClearBtn", "voiceSpeakStopBtn",
+               "voiceMicTestBtn")),
+          "voiceStopBtn / voiceClearBtn / voiceSpeakStopBtn / voiceMicTestBtn")
+    check("voice assistant states its audio source and runtime",
+          "当前浏览器麦克风" in dom14 and "Web Speech API" in dom14,
+          field(dom14, "voiceSupport"))
+    mic_permission = field(dom14, "voiceMicPermission")
+    check("voice assistant surfaces microphone permission state",
+          bool(mic_permission) and mic_permission != "检测中…", mic_permission)
+    check("voice assistant renders request-correlated timeline",
+          "request_id" in dom14 and 'id="voiceLogBody"' in dom14,
+          field(dom14, "voiceLogInfo"))
+
+    dom15 = dump_dom(
+        browser, BASE + "/ui/?autovoice=1&voice_text=" +
+        urllib.parse.quote("查看系统状态"))
+    check("voice assistant submits text through the Agent",
+          "voice-bubble user" in dom15 and "查看系统状态" in dom15,
+          "user bubble")
+    check("voice assistant renders the Agent result",
+          "voice-bubble assistant" in dom15 and "任务响应" in tbody_html(dom15, "voiceLogBody"),
+          tbody_html(dom15, "voiceLogBody")[:220])
+    check("voice assistant measures local and Agent response separately",
+          "本地反馈" in field(dom15, "voiceLatency")
+          and "Agent 完成" in field(dom15, "voiceLatency"),
+          field(dom15, "voiceLatency"))
+    nlu_mode = field(dom15, "voiceNluState")
+    check("voice assistant shows the actual language-parser mode",
+          "LLM" in nlu_mode or "关键词回退" in nlu_mode, nlu_mode)
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 

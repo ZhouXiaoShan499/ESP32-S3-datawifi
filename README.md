@@ -41,8 +41,14 @@ data_capture_sim/
 ├── server/                     # 服务端（PC，Python/FastAPI）
 │   ├── main.py                 # FastAPI 服务
 │   ├── requirements.txt
+│   ├── requirements-agent.txt  # 可选真实 LLM 依赖（OpenAI 兼容协议）
+│   ├── https_proxy.py          # 浏览器 HTTPS → 本机 Uvicorn HTTP 代理
+│   ├── make_dev_https.ps1      # 生成本地开发 CA/证书
+│   ├── start_https_proxy.bat   # 启动 8443 HTTPS 代理
+│   ├── start_local_nokey.bat   # 强制关键词模式，不调用模型 API
+│   ├── check_microphone.ps1    # 检查 Windows 输入端点与 Edge 麦克风策略
 │   ├── agent/                  # AI Agent：自然语言 → 意图 → 受限工具
-│   │   ├── api.py              # /api/v1/agent/chat · /clarify
+│   │   ├── api.py              # /api/v1/agent/chat · /clarify · /cancel
 │   │   ├── nlu.py              # LLM 解析 + 本地关键词回退
 │   │   ├── router.py           # 意图 → 工具分发
 │   │   ├── config.py           # 模型档 / 设备白名单 / 等待回执超时
@@ -100,6 +106,12 @@ pip install -r requirements.txt   # 首次
 python main.py                    # 监听 http://0.0.0.0:8000
 ```
 
+不需要任何模型 API Key 时，可直接使用本地关键词模式：
+
+```powershell
+server\start_local_nokey.bat
+```
+
 记下电脑的局域网 IP：Windows 用 `ipconfig`，找 IPv4 地址（如 `192.168.1.100`）。
 
 ### ② 板端 —— 配置并烧录
@@ -110,6 +122,11 @@ idf.py menuconfig                # 配置 WiFi 和上传地址
 idf.py build
 idf.py -p COMx flash monitor     # COMx = 实际串口
 ```
+
+> 分区表用根目录的 `partitions.csv`：8 MB flash 上给 app 6 MB。IDF 自带的
+> `singleapp_large` 只有 1.5 MB，链接 LVGL + 摄像头 + 板端语音后会超出约 23 KB
+> （`app partition is too small ... overflow 0x59a0`）。第一次用新分区表刷机时
+> `idf.py flash` 会自动写入 `partition-table.bin`，`nvs` 偏移不变，原有 WiFi 配网数据不受影响。
 
 `menuconfig` 里需要改的：
 
@@ -126,6 +143,61 @@ idf.py -p COMx flash monitor     # COMx = 实际串口
 
 > Windows 防火墙可能会拦截 `8000/TCP`，放行「专用网络」即可。
 
+### 本机 HTTPS 语音入口（没有 VPS 时使用）
+
+板端继续访问明文 `http://<电脑IP>:8000/api/v1/upload`；如果从另一台电脑或手机
+打开 Web 页面并使用麦克风，再启动一个只面向浏览器的 HTTPS 代理：
+
+```powershell
+# 1. 首次生成本地 CA 和带局域网 IP 的服务器证书
+powershell -ExecutionPolicy Bypass -File server\make_dev_https.ps1 -LanIp 192.168.1.100
+
+# 2. 后端仍按原方式启动：http://0.0.0.0:8000
+python server/main.py
+
+# 3. 另一个终端启动 HTTPS 代理：https://<电脑IP>:8443
+server\start_https_proxy.bat
+```
+
+将 `server/certs/dev-ca-cert.pem` 安装为受控客户端设备的受信任根证书，再打开
+`https://<电脑IP>:8443/ui/`。本机访问 `http://127.0.0.1:8000/ui/` 本身是安全上下文，
+无需代理。代理不改变板端协议，也不要求 VPS。
+
+### 板端语音（用板子自己的麦克风，推荐）
+
+浏览器拿不到 ESP32-S3-EYE 的麦克风（Web Speech API 只认系统采集设备），所以板端语音
+走「板子录音 → 电脑本地离线识别」：
+
+```powershell
+pip install -r server\requirements-voice.txt
+python server\download_voice_model.py      # 约 42 MB，Vosk 中文小模型；慢可手动下 zip 再用 --zip
+python server\main.py
+```
+
+板端按 **BOOT**（GPIO0）录 5 秒 → `POST /api/v1/voice` → 服务端 Vosk 识别 →
+网页「语音助手 → 板端麦克风」卡片显示文字、自动填进输入框（勾选“自动发送任务”时直接执行）。
+没有板子时可先用卡片里的「上传 WAV 自测」验证整条链路；没装 vosk 也能启动服务，
+接口返回 `asr_unavailable` 并提示缺什么，音频照样保存在 `server/data/voice/`。
+详见 [`docs/local_no_key_voice.md`](docs/local_no_key_voice.md)。
+
+### 视觉推理（照片能不能用，入库即判）
+
+模型（3.6 MB TorchScript）**已经在仓库里**，不需要下载；只缺运行时依赖：
+
+```powershell
+pip install -r server\requirements-vision.txt   # torch / torchvision / Pillow（CPU 版即可）
+python server\main.py
+```
+
+照片 `POST /api/v1/photos` 入库后立刻推理，结果写进 `vision_results`：
+`clear / blocked / degraded` 三分类 + 置信度，再按 0.75 / 0.55 两档折成
+**可用 / 把握不足 / 未知** 三档结论（拒识时不给标签）。网页「摄像头」画廊每张缩略图
+右上角有角标，「视觉」tab 能按 **正常 / 低分 / 错误 / 未知** 四类看样例、一键纠正、
+对不可用的画面直接下发重拍任务，并统计**高分误判率**。
+
+没装 torch 也能启动服务：`GET /api/v1/vision/status` 返回 `ready=false` 并说明缺什么，
+照片照常入库，其它功能不受影响。详见 [`docs/vision_week8.md`](docs/vision_week8.md)。
+
 ---
 
 ## 四、板端操作
@@ -140,6 +212,7 @@ idf.py -p COMx flash monitor     # COMx = 实际串口
 | 短按 C | 触发闭环事件 |
 | 短按 D | 回应闭环事件 |
 | 长按 D（2s） | 取消闭环事件 |
+| 短按 BOOT（GPIO0） | 录 5 秒 → `POST /api/v1/voice` → 电脑本地识别 |
 
 ### 动作采集协议
 
@@ -175,6 +248,8 @@ stand,1767123456789,0.02,-0.15,9.81
 | 功能 | 怎么用 |
 |------|--------|
 | 实时数据面板 | 自动刷新（0.8s），显示最新一批加速度 + 设备状态 |
+| 历史记录 | 每批采集数据一行（批号 / 接收时间 / 点数 / 触发方式 / 任务号 / 来源），可翻页、按触发方式过滤；点「查看样本」看该批原始采样点 + 波形，并可导出 CSV |
+| 语音助手 | 点顶部分区「语音助手」→ 输入文字，或点「开始录音」说话 → 确认识别文字后发送；支持澄清选项、自动播报、停止任务、停止播报、清空重输，并按 `request_id` 显示交互时序 |
 | 采集一次最新数据 | 填样本数 / 采样率 → 点按钮 → 板端按需采集一批 → 结果实时显示 |
 | 暂停 / 恢复周期上报 | 暂停后板端停止 1s 周期上传（采样和落盘照旧），到点自动恢复 |
 | 拍一张照片 | 点按钮 → 板端拍 640×480 JPEG → 画廊显示缩略图，可看原图 / 删除 |
@@ -192,16 +267,25 @@ stand,1767123456789,0.02,-0.15,9.81
 | `GET` | `/api/v1/health` | 健康状态 + 汇总 |
 | `GET` | `/api/v1/devices` | 设备列表 |
 | `GET` | `/api/v1/latest?device_id=…` | 最近一次上报 |
+| `GET` | `/api/v1/uploads?device_id=…&limit=20&offset=0` | 数据采集历史（每批一行，可按 `&trigger=manual\|periodic` 过滤） |
+| `GET` | `/api/v1/uploads/{id}` | 单批详情：元数据 + 该批原始样本点（带 `t_abs_ms`） |
 | `POST` | `/api/v1/tasks` | 创建采集/拍照/暂停任务 |
 | `GET` | `/api/v1/tasks/next?device_id=…` | 板端领取任务 |
 | `POST` | `/api/v1/photos` | 板端上传照片（body = JPEG 字节） |
 | `GET` | `/api/v1/photos/{id}` | 取照片 |
 | `DELETE` | `/api/v1/photos/{id}` | 删除照片（库 + 文件同时删） |
+| `POST` | `/api/v1/photos/cleanup` | 手动触发一次照片保留期清理（**隐私**：超期照片连库行带 JPEG 一并删除） |
 | `POST` | `/api/v1/agent/chat` | AI Agent：一句中文 → 意图 → 受限工具 |
 | `POST` | `/api/v1/agent/clarify` | 回答 AI 的反问（选完候选意图继续执行） |
+| `POST` | `/api/v1/agent/cancel` | 按 Agent `request_id` 取消仍在等待设备回执的请求 |
+| `GET` | `/api/v1/agent/status` | 当前解析引擎：真实 LLM 或关键词回退、模型名与回退原因，不返回密钥 |
 | `GET` | `/ui/` | 监控面板 |
 
 > 完整接口文档（含闭环事件、直播推流、控制状态等）见 `PROJECT_STRUCTURE.md`。
+>
+> **照片隐私保留**：照片默认只保留 7 天（`SENSOR_PHOTO_RETENTION_DAYS`，设 `0` 关闭），
+> 且每台设备至少保留最近 10 张（`SENSOR_PHOTO_MIN_KEEP`）；超期照片在列表 / 取图 /
+> health / 上传成功时惰性清理，库行与磁盘 JPEG 一起删除，`POST /api/v1/photos/cleanup` 可立刻清一次。
 
 ---
 
@@ -233,9 +317,10 @@ curl -X POST http://127.0.0.1:8000/api/v1/agent/chat \
   -d "{\"message\":\"帮我采集一次数据\",\"device_id\":\"esp32s3-eye-0001\"}"
 ```
 
-响应：`{session_id, type, status, message, data, options, evidence}`，其中
+响应：`{session_id, request_id, type, status, message, data, options, evidence, elapsed_ms}`，其中
 `status` = `success`（有设备证据）/ `no_evidence`（任务已提交但设备没回执）/
-`not_found`（查无数据）/ `failure`（参数或权限错误）/ `ambiguous`（需要追问）。
+`not_found`（查无数据）/ `failure`（参数或权限错误）/ `ambiguous`（需要追问）/
+`cancelled`（用户已停止）。
 会话存在服务端进程内存里（TTL 15 分钟），重启即丢。
 
 ### 接入真实 LLM（可选）
@@ -243,7 +328,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/agent/chat \
 不装也能用（走关键词回退）；要让它真正「听懂」自然语言：
 
 ```bash
-pip install openai          # 可选依赖，不进 CI
+pip install -r server/requirements-agent.txt   # 可选依赖，不进 CI
 # 默认 AGENT_ENV=dev，读 OPENAI_API_KEY
 # 本地 Ollama 离线：AGENT_ENV=local（默认 qwen2.5:7b @ localhost:11434/v1）
 ```
@@ -251,6 +336,7 @@ pip install openai          # 可选依赖，不进 CI
 | 变量 | 默认 | 说明 |
 |------|------|------|
 | `AGENT_ENV` | `dev` | `dev` 开发模型 / `prod` 低温度稳定 / `local` 走 Ollama |
+| `AGENT_NLU_MODE` | `auto` | `keyword` 强制完全本地、不调用模型 API；`auto` 无 Key 时自动回退；`llm` 使用已配置模型 |
 | `OPENAI_API_KEY`（dev）· `AGENT_API_KEY`（prod） | 空 | 留空 ⇒ 回退关键词解析 |
 | `AGENT_DEV_MODEL` / `AGENT_PROD_MODEL` / `AGENT_LOCAL_MODEL` | `gpt-4o-mini` / `gpt-4o-mini` / `qwen2.5:7b` | 模型名 |
 | `AGENT_DEV_BASE_URL` / `AGENT_PROD_BASE_URL` / `AGENT_LOCAL_BASE_URL` | OpenAI 官方 / OpenAI 官方 / `http://localhost:11434/v1` | OpenAI 兼容端点 |
@@ -258,8 +344,20 @@ pip install openai          # 可选依赖，不进 CI
 | `AGENT_CONFIDENCE_THRESHOLD` | `0.7` | 低于此置信度触发追问 |
 | `AGENT_CAPTURE_TIMEOUT_S` / `AGENT_PHOTO_TIMEOUT_S` / `AGENT_CONTROL_TIMEOUT_S` | `60` / `30` / `30` | 等设备回执的上限（秒） |
 
-> 目前只提供 HTTP 接口，Web 页面还没有对话入口。自测 `python server/test_agent.py`
-> **不需要 `openai`、不联网**（内部强制走关键词回退分支）。
+Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音识别结果走同一个输入框；
+录音、识别中间结果、任务执行、播报状态都会显示。录音与播报使用浏览器
+`SpeechRecognition` / `SpeechSynthesis`，音频源是当前浏览器麦克风，运行位置是当前页面所在浏览器。
+浏览器不支持识别（或麦克风权限拿不到）时，还可以用「板端麦克风」入口：板子录 5 秒上传，
+电脑本地 Vosk 识别后同样填进输入框，见上一节。浏览器两条入口都不支持时仍可用文字入口。
+停止操作会同时中止识别/播报、`Abort` 当前请求并通过
+`/api/v1/agent/cancel` 通知服务端；页面用单调递增 generation 丢弃迟到结果。
+
+自测 `python server/test_agent.py` **不需要 `openai`、不联网**（内部强制走关键词回退分支）。
+页面右侧「语言解析」会显示当前实际模式；只有 `LLM · 模型名` 才表示真实语言模型已配置，
+`关键词回退` 表示当前没有启用语言模型。状态接口不会暴露 API Key。
+
+无 Key 使用、录音步骤及 `not-allowed` 麦克风权限排查见
+[`docs/local_no_key_voice.md`](docs/local_no_key_voice.md)。
 
 ---
 
@@ -274,8 +372,12 @@ pip install openai          # 可选依赖，不进 CI
 | `SENSOR_DB` | `server/data/upload.db` | SQLite 路径 |
 | `SENSOR_TOKEN` | 空（不鉴权） | 可选上传鉴权 |
 | `SENSOR_PHOTO_DIR` | `server/photos` | 照片目录 |
+| `SENSOR_PHOTO_RETENTION_DAYS` | `7` | 照片保留天数（**隐私**：超期自动删除；`0` = 关闭自动清理） |
+| `SENSOR_PHOTO_MIN_KEEP` | `10` | 每台设备至少保留的最近照片张数（即使全部超期也不删） |
+| `SENSOR_VOICE_DIR` | `server/data/voice` | 板端语音音频目录（`<request_id>.wav`） |
+| `VOICE_MODEL_DIR` | `server/models/vosk-model-small-cn-0.22` | 离线识别模型目录，换模型时指这里 |
 
-数据库共 6 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件）。
+数据库共 7 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件）、`voice_notes`（板端语音识别记录）。
 
 ---
 
@@ -285,7 +387,8 @@ pip install openai          # 可选依赖，不进 CI
 python server/test_receive.py      # 单元自测（校验/入库/查询/任务全流程）
 python server/test_photos.py       # 拍照链路自测
 python server/test_events.py       # 闭环事件自测（23 项）
-python server/test_agent.py        # AI Agent 自测（19 项；不需要 openai、不联网）
+python server/test_agent.py        # AI Agent 自测（24 项；不需要 openai、不联网）
+python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克风，合成音频 + mock 识别）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
 python server/e2e_ui_check.py      # 界面自检（可选；无浏览器则 SKIP）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
@@ -304,4 +407,7 @@ python server/e2e_live_check.py    # 直播自检
 - **摄像头直播** → `docs/camera_live_stream.md`
 - **闭环事件** → `docs/loop_trigger_callback.md`
 - **AI Agent（需求 · 修复 · 验证记录）** → `docs/ai_agent_work_log.md`
+- **语音任务助手（入口 · 状态 · 取消 · 验收）** → `docs/voice_assistant_ui.md`
+- **无 API Key 语音流程与麦克风权限排查** → `docs/local_no_key_voice.md`
+- **视觉推理与反馈闭环（第 8 周：遮挡/可用性判别 · 拒识 · 人工纠正 · 高分误判）** → `docs/vision_week8.md`
 - **崩溃修复、上传修复等工作记录** → `docs/`

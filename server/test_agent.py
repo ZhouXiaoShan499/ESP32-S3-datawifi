@@ -16,9 +16,11 @@ AI Agent（自然语言 → 意图 → 受限工具调用）自测。
       拍照、暂停、恢复四条动作路径）/ 工具层返回值结构 / 会话 TTL / 包导入布局。
 """
 
+import asyncio
 import os
 import subprocess
 import sys
+import threading
 import time
 
 # 中文输出固定 UTF-8：中文 Windows 下控制台/重定向默认 cp936，日志会变乱码
@@ -55,6 +57,7 @@ sys.path.insert(0, _HERE)
 from fastapi.testclient import TestClient        # noqa: E402
 import main                                       # noqa: E402
 import agent.api as agent_api                     # noqa: E402
+import agent.config as agent_config               # noqa: E402
 import agent.nlu as nlu_mod                       # noqa: E402
 from agent.router import get_router               # noqa: E402
 from agent.tools.base import (                    # noqa: E402
@@ -70,11 +73,15 @@ def ok(msg):
     print("[PASS] %s" % msg)
 
 
-def chat(client, message, device_id=""):
+def chat(client, message, device_id="", request_id="", session_id=""):
     """POST /agent/chat，要求 200 并返回 JSON（404/500 都在这里炸出来）。"""
     body = {"message": message}
     if device_id:
         body["device_id"] = device_id
+    if request_id:
+        body["request_id"] = request_id
+    if session_id:
+        body["session_id"] = session_id
     r = client.post("/api/v1/agent/chat", json=body)
     assert r.status_code == 200, (r.status_code, r.text)
     return r.json()
@@ -92,8 +99,26 @@ def main_run():
     # 1) 路由确实挂在 app 上（没挂上时下面的请求会是 404，而不是 200）
     assert "/api/v1/agent/chat" in getattr(main, "_AGENT_PATHS", []), \
         getattr(main, "_AGENT_PATHS", None)
+    st = client.get("/api/v1/agent/status")
+    agent_status = st.json()
+    assert st.status_code == 200, st.text
+    assert agent_status["mode"] == "keyword_fallback", agent_status
+    assert agent_status["openai_installed"] is False, agent_status
+    assert "api_key" not in agent_status, agent_status
     assert chat(client, "查看系统状态")["status"] == "success"
-    ok("main.app 已挂载 AI Agent 路由（/api/v1/agent/chat 可达）")
+    ok("main.app 已挂载 AI Agent；status 如实报告关键词回退且不泄露密钥")
+
+    original_mode = agent_config.AGENT_NLU_MODE
+    agent_config.AGENT_NLU_MODE = "keyword"
+    keyword_parser = nlu_mod.NLUParser()
+    keyword_parser._ensure_client = lambda: (_ for _ in ()).throw(
+        AssertionError("keyword 模式不应尝试创建模型客户端"))
+    parsed_keyword = keyword_parser.parse("查看系统状态")
+    keyword_status = client.get("/api/v1/agent/status").json()
+    assert parsed_keyword["intent"] == "query_health", parsed_keyword
+    assert keyword_status["requested_mode"] == "keyword", keyword_status
+    agent_config.AGENT_NLU_MODE = original_mode
+    ok("AGENT_NLU_MODE=keyword：强制本地解析，不创建模型 API 客户端")
 
     # 2) LLM 不可达 → 关键词回退；逐条核对意图映射
     parser = nlu_mod.get_nlu_parser()
@@ -114,11 +139,48 @@ def main_run():
         assert got["confidence"] > 0, (text, got)
     ok("LLM 不可达时回退关键词解析：%d 句话映射到正确意图" % len(expect))
 
+    safe_cases = {
+        "查看采集任务": "query_tasks",
+        "采集完成了吗": "query_tasks",
+        "暂停了吗": "query_tasks",
+        "查看采集数据": "query_latest",
+        "获取数据": "query_latest",
+        "今天采集了多少": "query_history",
+    }
+    for text, intent in safe_cases.items():
+        got = parser.parse(text)
+        assert got["intent"] == intent, (text, got)
+        assert got["intent"] not in (
+            "start_capture", "take_photo", "pause_periodic", "resume_periodic"), got
+    for text in ("不要采集", "别拍照", "取消暂停"):
+        got = parser.parse(text)
+        assert got["ambiguous"] is True and not got["intent"], (text, got)
+    weak_action = get_router().route({
+        "intent": "start_capture", "parameters": {},
+        "confidence": 0.4, "clarification_message": "",
+        "clarification_options": []})
+    assert weak_action.status is ToolResultStatus.AMBIGUOUS, weak_action
+    ok("关键词回退安全：查询不误采集、否定句不执行、低置信度动作强制追问")
+
     # 3) 正面用例：成功结果必须带 evidence
-    body = chat(client, "查看系统状态")
+    body = chat(client, "查看系统状态", request_id="test-health-0001")
     assert body["status"] == "success" and body["evidence"], body
     assert body["data"]["total_uploads"] == 0, body["data"]
-    ok("成功返回必带 evidence（空库 query_health 也是 success + 证据）")
+    assert body["request_id"] == "test-health-0001", body
+    ok("成功返回必带 evidence，且回显客户端 request_id")
+
+    # 3b) 最小多轮上下文：记录上一次意图，并支持安全的“再查一次”。
+    ctx_sid = "test-context-session"
+    body = chat(client, "查看系统状态", session_id=ctx_sid,
+                request_id="test-context-0001")
+    assert body["status"] == "success", body
+    ctx = agent_api._sessions[ctx_sid]
+    assert ctx["last_intent"] == "query_health", ctx
+    assert ctx["last_message"] == "查看系统状态", ctx
+    body = chat(client, "再查一次", session_id=ctx_sid,
+                request_id="test-context-0002")
+    assert body["status"] == "success", body
+    ok("有限多轮上下文：保存 last_intent/last_message，支持重复只读查询")
 
     # 4) 空库下的查询类意图：不 500，如实说“没数据”
     for text in ("看看最新的数据", "查看设备列表", "有事件吗"):
@@ -167,6 +229,14 @@ def main_run():
                        json={"message": "   "}).status_code == 400
     assert client.post("/api/v1/agent/chat",
                        json={"message": 123}).status_code == 400
+    assert client.post("/api/v1/agent/chat",
+                       json={"message": "状态", "request_id": "x"}).status_code == 400
+    assert client.post("/api/v1/agent/chat", json=[]).status_code == 400
+    assert client.post("/api/v1/agent/chat", json="状态").status_code == 400
+    assert client.post("/api/v1/agent/chat",
+                       json={"message": "状态", "session_id": 123}).status_code == 400
+    assert client.post("/api/v1/agent/chat",
+                       json={"message": "状态", "device_id": 123}).status_code == 400
     assert client.post("/api/v1/agent/clarify",
                        json={"choice": "x"}).status_code == 400
     assert client.post("/api/v1/agent/clarify",
@@ -174,7 +244,113 @@ def main_run():
     r = client.post("/api/v1/agent/chat", content=b"{not json",
                     headers={"Content-Type": "application/json"})
     assert r.status_code == 400, r.text
-    ok("入参校验：缺/空白 message、缺 session_id|choice、非法 JSON → 400")
+    ok("入参校验：缺/空白/错误类型字段、非对象 JSON、非法 JSON → 400")
+
+    # 7b) request_id 取消链：Event、取消接口和路由入口状态一致；
+    #     已取消的请求不会继续执行工具，也不会产生 evidence。
+    cancel_rid = "test-cancel-0001"
+    cancel_event = agent_api._register_request(cancel_rid)
+    assert cancel_event is not None
+    r = client.post("/api/v1/agent/cancel", json={"request_id": cancel_rid})
+    assert r.status_code == 200 and r.json()["cancelled"] is True, r.text
+    assert cancel_event.is_set()
+    cancelled = get_router().route(
+        {"intent": "query_health", "parameters": {}},
+        cancel_event=cancel_event, agent_request_id=cancel_rid)
+    assert cancelled.status is ToolResultStatus.CANCELLED, cancelled
+    assert cancelled.error == "cancelled" and cancelled.evidence is None, cancelled
+    agent_api._finish_request(cancel_rid)
+    r = client.post("/api/v1/agent/cancel", json={"request_id": cancel_rid})
+    assert r.status_code == 200 and r.json()["cancelled"] is False, r.text
+    assert client.post("/api/v1/agent/cancel",
+                       json={"request_id": "x"}).status_code == 400
+    agent_api._requests.pop(cancel_rid, None)
+
+    # 7c) 慢 NLU 也必须能及时结束等待：同步模型客户端不能被强杀，但 HTTP
+    # 请求应在 Event 置位后返回；后台线程完成后只清理登记，不再进入工具路由。
+    slow_rid = "test-slow-nlu-0001"
+    slow_event = agent_api._register_request(slow_rid)
+    assert slow_event is not None
+
+    class SlowParser:
+        def parse(self, message, context=None):
+            time.sleep(0.5)
+            return parser._fallback(message, context)
+
+    timer = threading.Timer(0.1, slow_event.set)
+    timer.start()
+    loop = asyncio.new_event_loop()
+    try:
+        t0 = time.monotonic()
+        early = loop.run_until_complete(agent_api._run_nlu_cancellable(
+            SlowParser(), "查看系统状态", {}, slow_event, slow_rid))
+        elapsed = time.monotonic() - t0
+        assert early is None and elapsed < 0.35, (early, elapsed)
+        deadline = time.time() + 2
+        while not agent_api._requests[slow_rid]["done"] and time.time() < deadline:
+            loop.run_until_complete(asyncio.sleep(0.05))
+        assert agent_api._requests[slow_rid]["done"], agent_api._requests[slow_rid]
+    finally:
+        loop.close()
+        agent_api._requests.pop(slow_rid, None)
+    ok("慢 NLU 取消：HTTP 等待及时退出，后台完成后不再执行工具")
+
+    # 真实在飞请求：工具创建 task 后阻塞在 Event.wait；/cancel 应立即唤醒并
+    # 把尚未领取的设备任务标成 failed，HTTP 最终返回 cancelled 而不是等 3 s 超时。
+    inflight_rid = "test-inflight-0001"
+    conn = main._connect()
+    before_tasks = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    conn.close()
+    inflight = {}
+
+    def _run_inflight():
+        threaded_client = TestClient(main.app)
+        try:
+            inflight["body"] = chat(
+                threaded_client, "帮我采集一次数据", device_id=DEV,
+                request_id=inflight_rid)
+        except Exception as exc:                         # noqa: BLE001
+            inflight["error"] = repr(exc)
+        finally:
+            threaded_client.close()
+
+    worker = threading.Thread(target=_run_inflight, daemon=True)
+    worker.start()
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        conn = main._connect()
+        now_tasks = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        conn.close()
+        if now_tasks > before_tasks:
+            break
+        time.sleep(0.04)
+    assert now_tasks > before_tasks, "在飞采集任务没有及时创建"
+    r = client.post("/api/v1/agent/cancel", json={"request_id": inflight_rid})
+    assert r.status_code == 200 and r.json()["cancelled"] is True, r.text
+    worker.join(timeout=2)
+    assert not worker.is_alive(), "取消没有唤醒正在等待设备的 Agent 请求"
+    assert "error" not in inflight, inflight["error"]
+    assert inflight["body"]["status"] == "cancelled", inflight["body"]
+    conn = main._connect()
+    cancelled_task = conn.execute(
+        "SELECT request_id, status, error FROM tasks"
+        " ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+    conn.close()
+    assert cancelled_task["status"] == "failed", dict(cancelled_task)
+    assert cancelled_task["error"] == "cancelled by user", dict(cancelled_task)
+    late_upload = client.post("/api/v1/upload", json={
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+        "ts_ms": int(time.time() * 1000),
+        "request_id": cancelled_task["request_id"],
+        "samples": [
+            {"i": i, "t_ms": i * 10, "ax": 0, "ay": 0, "az": 9.81}
+            for i in range(100)],
+    })
+    assert late_upload.status_code == 409, late_upload.text
+    assert late_upload.json()["code"] == "TASK_CANCELLED", late_upload.text
+    agent_api._requests.pop(inflight_rid, None)
+    ok("request_id 取消：Event 唤醒在飞 Agent，任务落库取消，迟到上传被 409 隔离")
 
     # 8) 防幻觉（核心，两条不变量）：
     #    a) 没有真机领任务并回传时，start_capture 只能 no_evidence；

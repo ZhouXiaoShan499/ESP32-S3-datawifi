@@ -40,6 +40,9 @@ ESP32-S3-EYE 真实传感数据接收与存储服务（Web 平台端，FastAPI�
     并在同一事务里把任务置 completed（幂等：同一 request_id 重复上传不会重复存图）
   查询/管理接口：GET /api/v1/photos（列表）· GET /api/v1/photos/{id}（JPEG 字节）
   · DELETE /api/v1/photos/{id}（删库行 + 删文件）。
+  隐私保留：照片默认只留 SENSOR_PHOTO_RETENTION_DAYS 天（默认 7，<=0 关闭），且每台设备
+  至少保留最近 SENSOR_PHOTO_MIN_KEEP 张（默认 10）。列表 / 取图 / health / 上传成功时
+  惰性清理超期照片（库行与磁盘 JPEG 一起删），POST /api/v1/photos/cleanup 可手动清一次。
 
 摄像头实时直播（live camera）—— 对应板端长按 Button A 的「实时画面」：
   * 板端侧：长按 Button A 开启后，live_stream_task 循环「拍一帧 JPEG → POST /api/v1/live」
@@ -105,6 +108,23 @@ MAX_BODY_BYTES = 2 * 1024 * 1024      # 单次请求体上限 2 MB
 MAX_JSON_BODY_BYTES = 64 * 1024       # 64 KiB
 SUPPORTED_AXES = ("ax", "ay", "az")
 
+# ---------------------------------------------------------------------------
+# 板端语音（ESP32-S3-EYE 数字 I2S 麦克风 → 上传 → 电脑本地离线识别）
+#   板端：BOOT 键触发 → 录 5 s 16 kHz/16 bit 单声道 → POST /api/v1/voice
+#   服务端：音频落盘 server/data/voice/、识别结果入库 voice_notes
+#   网页：/api/v1/voice/latest 轮询，拿到文字后填进语音助手输入框
+#   识别引擎见 voice_asr.py（Vosk，无 Key、纯离线；缺库/缺模型时降级为
+#   asr_unavailable，音频仍保存，不影晌其它接口）
+# ---------------------------------------------------------------------------
+VOICE_API_PATH = "/api/v1/voice"
+VOICE_DIR = (os.environ.get("SENSOR_VOICE_DIR")
+             or os.path.join(_DATA_DIR, "voice"))
+MAX_VOICE_BYTES = 2 * 1024 * 1024     # 16 kHz/16 bit 单声道约 65 s，足够 5 s 录音
+VOICE_DEFAULT_RATE = 16000
+VOICE_SOURCE_DEVICE = "device"
+VOICE_SOURCE_UPLOAD = "upload"
+VOICE_MAX_LIMIT = 50                  # /api/v1/voice/latest 单次最多返回条数
+
 # /api/v1/window（实时波形）上限：
 #   300 s × 100 Hz = 30000 点，这里限 12000 点（约 120 s @100Hz）避免响应过大
 MAX_WINDOW_SECONDS = 300
@@ -168,6 +188,23 @@ PHOTO_MAX_LIMIT = 200
 PHOTO_JPEG_MAGIC = b"\xff\xd8\xff"    # JPEG SOI + 首个 marker，用于拒绝非图片 body
 PHOTO_MAX_NOTE_LEN = 200
 PHOTO_ID_RE = re.compile(r"^\d{1,18}$")
+
+# 隐私保留：照片只在服务器上留一段时间（默认 7 天，<=0 表示关闭自动清理），
+# 且**每台设备至少保留最近 N 张** —— 即使全部超期也不会把画廊清空。
+# 清理由读路径（列表 / 取图 / health）与上传成功后**惰性触发**，不引入后台线程：
+# 与 tasks、events 的超时判定同一套模式（uvicorn reload / 多 worker 下后台线程会
+# 互相打架，惰性清理天然重启自洽）。删的是「库行 + 磁盘 JPEG」两处，缺一不可。
+PHOTO_RETENTION_DAYS = float(os.environ.get("SENSOR_PHOTO_RETENTION_DAYS", "7"))
+PHOTO_RETENTION_MIN_KEEP = int(os.environ.get("SENSOR_PHOTO_MIN_KEEP", "10"))
+
+# 数据采集历史（GET /api/v1/uploads*）：uploads 一行 = 一批采集数据
+# （周期上报一批 / 手动采集一批）。/api/v1/latest 只回答「最近一批」，
+# 这两个接口回答「历史上都采过哪些批、每批采到了什么」。
+UPLOAD_DEFAULT_LIMIT = 20              # 列表默认返回批次数
+UPLOAD_MAX_LIMIT = 200
+UPLOAD_SAMPLE_DEFAULT_LIMIT = 2000     # 单批样本默认返回条数（板端单批上限 600 点）
+UPLOAD_SAMPLE_MAX_LIMIT = 5000
+UPLOAD_ID_RE = re.compile(r"^\d{1,18}$")
 
 # request_id 允许的字符集（uuid4().hex 天然满足，也兼容自定 id）
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
@@ -310,12 +347,31 @@ except Exception as _agent_exc:                       # noqa: BLE001
     print(f"[sensor-server] [agent] AI Agent 路由注册失败"
           f"（该功能不可用，主服务不受影响）: {_agent_exc}")
 
+# ---------------------------------------------------------------------------
+# 板端语音识别模块（纯标准库封装，vosk 是可选依赖）
+#   与 agent 同样的两种落点：python server/main.py 时是顶层包 voice_asr，
+#   仓库根目录布局下是 server.voice_asr。
+# ---------------------------------------------------------------------------
+try:
+    try:
+        import voice_asr
+    except ImportError:
+        from server import voice_asr  # type: ignore
+except Exception as _voice_exc:                       # noqa: BLE001
+    voice_asr = None                                  # type: ignore
+    print(f"[sensor-server] [voice] 语音识别模块加载失败"
+          f"（该功能不可用，主服务不受影响）: {_voice_exc}")
+else:
+    print(f"[sensor-server] 板端语音已挂载: POST {VOICE_API_PATH}"
+          f" · GET {VOICE_API_PATH}/latest · GET {VOICE_API_PATH}/status")
+
 # sqlite 连接：多线程下为每个请求单独建连接，见 get_db()
 _db_init_lock = threading.Lock()
 _initialized = False
 
 # _table_columns() 的白名单（见该函数 docstring）。
-_SQL_TABLES = ("uploads", "samples", "tasks", "device_control", "photos", "events")
+_SQL_TABLES = ("uploads", "samples", "tasks", "device_control", "photos", "events",
+               "voice_notes", "vision_results", "vision_feedback")
 
 
 # ---------------------------------------------------------------------------
@@ -341,12 +397,54 @@ def _tune_conn(conn):
         print(f"[sensor-server] WAL/busy_timeout 设置失败（继续用默认日志模式）: {e}")
 
 
-def _connect():
-    os.makedirs(_DATA_DIR, exist_ok=True)
+# 「首次附加 WAL」的串行化锁，见 _connect()。
+_wal_attach_lock = threading.Lock()
+
+
+def _open_conn():
     conn = sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_MS / 1000.0)
     conn.row_factory = sqlite3.Row
     _tune_conn(conn)
     return conn
+
+
+def _connect():
+    """打开一个连接；-wal 不存在时把「建连接 + 首次写」整段串行化。
+
+    WAL 的 -wal / -shm 是**随最后一个连接关闭而删除**的附属文件。库里一条连接都不剩
+    时，两个线程同时建连接、同时做第一个写事务，其中一个会拿到
+    `sqlite3.OperationalError: attempt to write a readonly database`（错误码 8 /
+    SQLITE_READONLY）。库文件和目录都可写，这纯粹是共享内存初始化的竞态 —— 实测在
+    Windows + SQLite 3.41 上必现，且只在「-wal 不存在」的那一瞬间出现。
+
+    关键是**锁必须包住 sqlite3.connect() 本身**：先连接再抢锁是不够的，抢先建出
+    -wal 的那个连接会让另一条「在 -wal 创建过程中完成 connect」的连接读到只读视图，
+    它后面的 BEGIN IMMEDIATE 照样报 readonly。所以这里在锁内完成「建连接 + 空写
+    事务」，空事务随后 rollback，不写任何数据；-wal 已存在时只多一次 os.path.exists，
+    热路径不退化。
+    """
+    os.makedirs(_DATA_DIR, exist_ok=True)
+    if os.path.exists(DB_PATH + "-wal"):
+        return _open_conn()
+    with _wal_attach_lock:
+        conn = _open_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.rollback()
+        except sqlite3.Error as e:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            # 这条连接可能拿到的是「只读视图」，直接交给调用方等于把隐患往后传；
+            # 关掉重开一条（此时 -wal 一般已被别的线程建好，快路径直接返回可用连接）。
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            print(f"[sensor-server] WAL 预附加失败，已换新连接: {e}")
+            return _open_conn()
+        return conn
 
 
 def _table_columns(conn, table):
@@ -568,6 +666,61 @@ def init_db():
                     ON events (device_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_events_status
                     ON events (status, created_at);
+                -- 板端语音：一行 = 一次上传。音频文件放 server/data/voice/，
+                -- 库里只存元数据 + 识别文字（同 photos：BLOB 会让备份/查询变重）。
+                -- request_id 唯一：板端重试上传同一段录音不会产生两行。
+                CREATE TABLE IF NOT EXISTS voice_notes (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id  TEXT NOT NULL UNIQUE,
+                    device_id   TEXT NOT NULL,
+                    source      TEXT NOT NULL DEFAULT 'device',  -- device / upload
+                    sample_rate INTEGER,
+                    duration_ms INTEGER,
+                    bytes       INTEGER,
+                    text        TEXT,                 -- 识别结果（失败时为空）
+                    status      TEXT NOT NULL,        -- ok/no_speech/asr_unavailable/...
+                    engine      TEXT,                 -- vosk / none
+                    error       TEXT,
+                    audio_path  TEXT,                 -- 相对 server/ 的 wav 路径
+                    ip          TEXT,
+                    created_at  REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_voice_created
+                    ON voice_notes (created_at);
+                -- 视觉推理结果：一行 = 一张照片的**当前**结论（photo_id 一对一）。
+                -- 用 photos.id 当主键而不是自增 id，是为了让「输入 → 结果」天然可反查，
+                -- 也不会因为重跑推理而在同一张照片上堆出多条互相矛盾的历史。
+                -- label 在拒识时为空：模型说"不知道"时，宁可不给标签，也不硬答一个。
+                CREATE TABLE IF NOT EXISTS vision_results (
+                    photo_id      INTEGER PRIMARY KEY,   -- = photos.id
+                    device_id     TEXT NOT NULL,
+                    label         TEXT,                  -- clear/blocked/degraded；拒识时 NULL
+                    score         REAL,                  -- 该标签的 softmax 概率
+                    decision      TEXT NOT NULL,         -- ok/low/rejected
+                    scene_label   TEXT,                  -- indoor/outdoor；拒识/遮挡时 NULL
+                    scene_score   REAL,
+                    probabilities TEXT,                  -- JSON：三类概率全量留档
+                    model_name    TEXT,
+                    model_version TEXT,                  -- 换模型不影响旧行
+                    backend       TEXT,                  -- torchscript/onnx
+                    latency_ms    INTEGER,
+                    error         TEXT,                  -- 推理失败原因（照片本身仍有效）
+                    created_at    REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vision_decision
+                    ON vision_results (device_id, decision, created_at);
+                CREATE INDEX IF NOT EXISTS idx_vision_created
+                    ON vision_results (created_at);
+                -- 人工反馈：一行 = 一张照片的最新人工判断（photo_id 唯一，UPSERT 覆盖）。
+                -- verdict=wrong 时 corrected_label 才是"正确答案"，这是算高分误判率的依据。
+                CREATE TABLE IF NOT EXISTS vision_feedback (
+                    photo_id        INTEGER PRIMARY KEY,   -- = photos.id
+                    verdict         TEXT NOT NULL,         -- correct/wrong/unknown
+                    corrected_label TEXT,                  -- clear/blocked/degraded
+                    note            TEXT,
+                    created_by      TEXT DEFAULT 'web',
+                    updated_at      REAL NOT NULL
+                );
                 """
             )
             _migrate_uploads_columns(conn)
@@ -975,7 +1128,101 @@ def _photo_view(row):
     return photo
 
 
-def store_photo(data):
+def photo_retention_policy():
+    """对外暴露的保留策略（列表接口、/health 与页面提示共用一份口径）。"""
+    return {
+        "enabled": PHOTO_RETENTION_DAYS > 0,
+        "retention_days": PHOTO_RETENTION_DAYS,
+        "min_keep_per_device": PHOTO_RETENTION_MIN_KEEP,
+    }
+
+
+_photo_cleanup_lock = threading.Lock()
+_photo_cleanup_state = {
+    "last_run": None,          # 最近一次真正跑完清理的 epoch 秒（没删东西也会更新）
+    "last_deleted": 0,         # 最近一次删掉的库行数
+    "last_files_deleted": 0,   # 最近一次删掉的磁盘文件数（文件已丢失时小于库行数）
+    "total_deleted": 0,        # 进程生命周期内累计删掉的库行数
+}
+
+
+def _expire_stale_photos(conn, now=None):
+    """删除超过保留期的照片（先删库行并提交，再删磁盘文件）。
+
+    返回 (deleted_rows, deleted_files)。判据是「比它新的同设备照片已经够
+    PHOTO_RETENTION_MIN_KEEP 张」，这样每台设备永远留得下最近 N 张。
+
+    为什么先提交再删文件：事务回滚时绝不能把**仍在库里**的照片文件删掉
+    （delete_photo 也是这个顺序）。文件删不掉只算磁盘垃圾，不让整次清理失败。
+    """
+    if PHOTO_RETENTION_DAYS <= 0:
+        return 0, 0
+    cutoff = (time.time() if now is None else now) - PHOTO_RETENTION_DAYS * 86400
+    with _photo_cleanup_lock:
+        rows = conn.execute(
+            "SELECT id, path FROM photos p"
+            " WHERE p.received_at < ?"
+            "   AND (SELECT COUNT(*) FROM photos q"
+            "         WHERE q.device_id = p.device_id"
+            "           AND (q.received_at > p.received_at"
+            "                OR (q.received_at = p.received_at AND q.id > p.id))) >= ?",
+            (cutoff, PHOTO_RETENTION_MIN_KEEP),
+        ).fetchall()
+        deleted_at = time.time()
+        _photo_cleanup_state["last_run"] = deleted_at
+        if not rows:
+            _photo_cleanup_state["last_deleted"] = 0
+            _photo_cleanup_state["last_files_deleted"] = 0
+            return 0, 0
+        ids = [r["id"] for r in rows]
+        conn.execute(
+            "DELETE FROM photos WHERE id IN (%s)" % ",".join("?" * len(ids)),
+            ids,
+        )
+        conn.commit()
+        deleted_files = 0
+        for row in rows:
+            rel_path = row["path"] or ""
+            if not rel_path:
+                continue
+            try:
+                abs_path = os.path.join(PHOTO_DIR, rel_path)
+                if os.path.isfile(abs_path):
+                    os.remove(abs_path)
+                    deleted_files += 1
+            except OSError:
+                pass          # 库行已删，文件残留只是磁盘垃圾
+    _photo_cleanup_state["last_deleted"] = len(ids)
+    _photo_cleanup_state["last_files_deleted"] = deleted_files
+    _photo_cleanup_state["total_deleted"] += len(ids)
+    print(f"[sensor-server] photo retention: deleted {len(ids)} row(s),"
+          f" {deleted_files} file(s) older than {PHOTO_RETENTION_DAYS:g} day(s)"
+          f" (min keep {PHOTO_RETENTION_MIN_KEEP}/device)")
+    return len(ids), deleted_files
+
+
+def cleanup_expired_photos():
+    """在独立连接上跑一次保留期清理（上传后 / 手动接口调用）。
+
+    读路径有自己的连接，直接调 _expire_stale_photos(conn) 即可；这里只是给
+    「没有现成连接」的异步路径一个入口，并且吞掉数据库异常 —— 清理失败
+    不应该让上传请求或手动触发返回 500。
+    """
+    try:
+        conn = _connect()
+    except sqlite3.Error as e:
+        print(f"[sensor-server] photo retention skipped: {e}")
+        return 0, 0
+    try:
+        return _expire_stale_photos(conn)
+    except sqlite3.Error as e:
+        print(f"[sensor-server] photo retention skipped: {e}")
+        return 0, 0
+    finally:
+        conn.close()
+
+
+def _store_photo_row(data):
     """一个事务内写 photos 行 + 落盘 JPEG；带 request_id 时联动 camera 任务收尾。
 
     data 由 validate_photo_payload() 产出（含已读进内存的 jpeg 字节）。
@@ -1069,6 +1316,24 @@ def store_photo(data):
         raise
     finally:
         conn.close()
+
+
+def store_photo(data):
+    """photos 入库 + 立刻跑一次视觉推理。
+
+    推理失败**绝不影响照片入库**：训练好的模型、缺 onnxruntime、JPEG 解不开……
+    这些都不该让一次成功的采集在服务端变成一个 500。失败只写进
+    vision_results.error，页面照常显示"推理不可用"。
+
+    幂等命中（同一 request_id 第二次上传）不重复推理：那张图上一轮已经算过了。
+    """
+    photo_id, idempotent = _store_photo_row(data)
+    if not idempotent:
+        try:
+            analyze_photo(photo_id)
+        except Exception as e:                      # noqa: BLE001
+            print(f"[sensor-server] vision: photo {photo_id} 推理跳过: {e}")
+    return photo_id, idempotent
 
 
 # ---------------------------------------------------------------------------
@@ -1363,6 +1628,15 @@ def _check_task_match(request_id, data):
                          "error": f"unknown request_id: {request_id}"},
             )
         task = dict(row)
+        if (task.get("status") == "failed" and
+                task.get("error") == "cancelled by user"):
+            conn.rollback()
+            return JSONResponse(
+                status_code=409,
+                content={"code": "TASK_CANCELLED", "ok": False,
+                         "error": "task was cancelled by user",
+                         "request_id": request_id},
+            )
         # 控制任务（pause/resume）不产生观测数据，因此永远不应该收到带它 request_id
         # 的上传。板端若真这么干了，属于板端 bug，直接拒绝且不动任务状态。
         if task.get("kind") in TASK_CONTROL_KINDS:
@@ -1443,6 +1717,15 @@ def _check_photo_task_match(request_id, data):
             )
         task = dict(row)
         kind = task.get("kind") or TASK_KIND_CAPTURE
+        if (task.get("status") == "failed" and
+                task.get("error") == "cancelled by user"):
+            conn.rollback()
+            return JSONResponse(
+                status_code=409,
+                content={"code": "TASK_CANCELLED", "ok": False,
+                         "error": "task was cancelled by user",
+                         "request_id": request_id},
+            )
         if kind != TASK_KIND_CAMERA:
             conn.rollback()
             return JSONResponse(
@@ -1612,6 +1895,9 @@ async def upload_photo(request: Request):
         row = conn.execute("SELECT * FROM photos WHERE id=?", (photo_id,)).fetchone()
     finally:
         conn.close()
+    # 隐私保留：板端只要还在上传，就顺带把超期照片清掉（不必等有人打开页面）。
+    # 放在线程池里跑：删库 + 删文件都是同步 IO，不能占用事件循环。
+    await run_in_threadpool(cleanup_expired_photos)
     return JSONResponse(
         status_code=200 if idempotent else 201,
         content={
@@ -1659,6 +1945,10 @@ def list_photos(request: Request):
 
     conn = _connect()
     try:
+        # 先做惰性清理，再统计：否则 total 会把刚过期、马上要被删的照片算进去
+        # （与 tasks/events 的 health 口径问题同源）。
+        _expire_stale_photos(conn)
+        conn.commit()
         where, args = "", []
         if device_id:
             where, args = " WHERE device_id=?", [device_id]
@@ -1675,7 +1965,29 @@ def list_photos(request: Request):
         status_code=200,
         content={"code": "OK", "ok": True, "count": len(rows), "total": total,
                  "device_id": device_id or None,
+                 "retention": photo_retention_policy(),
                  "photos": [_photo_view(r) for r in rows]},
+    )
+
+
+@app.post("/api/v1/photos/cleanup")
+async def cleanup_photos():
+    """手动触发一次保留期清理（隐私：超期照片连库行带 JPEG 一起删掉）。
+
+    日常不需要调用：列表 / 取图 / health / 上传都会惰性清理一次。这个入口
+    用于演示、验收和「想立刻清干净」的场景。
+    """
+    deleted, files_deleted = await run_in_threadpool(cleanup_expired_photos)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "code": "OK",
+            "ok": True,
+            "deleted": deleted,
+            "files_deleted": files_deleted,
+            "retention": photo_retention_policy(),
+            "cleanup": dict(_photo_cleanup_state),
+        },
     )
 
 
@@ -1694,6 +2006,9 @@ def get_photo(photo_id: str):
         )
     conn = _connect()
     try:
+        # 取图前先清理：一张刚过期的照片不应该再被当成「文件丢失(410)」返回。
+        _expire_stale_photos(conn)
+        conn.commit()
         row = conn.execute(
             "SELECT * FROM photos WHERE id=?", (int(photo_id),)
         ).fetchone()
@@ -1773,6 +2088,509 @@ def delete_photo(photo_id: str):
                  "photo_id": int(photo_id), "file_deleted": file_deleted,
                  "warning": warning, "photo": photo},
     )
+
+
+# ---------------------------------------------------------------------------
+# 视觉推理路由（第 8 周：把视觉结果变成可理解、可纠正、可统计的反馈）
+#
+#   POST /api/v1/vision/analyze                        补跑推理（单张 / 某设备最新一张）
+#   GET  /api/v1/vision/status                         模型就绪状态与阈值
+#   GET  /api/v1/vision/results                        结果列表（按 decision/label 过滤）
+#   GET  /api/v1/vision/results/{photo_id}             单张结果 + 人工反馈
+#   POST /api/v1/vision/results/{photo_id}/feedback    人工纠正（幂等 UPSERT）
+#   POST /api/v1/vision/recapture                      低分/遮挡 → 建 camera 任务重拍
+#   GET  /api/v1/vision/summary                        四类计数 + 混淆矩阵 + 高分误判率
+#
+# 设计口径（与 docs/vision_week8.md 一致）：
+#   · decision 只表示**置信档位**（ok/low/rejected），label 才是内容判断；
+#   · 拒识时 label 为空 —— 不确定就不硬答，这是"未知样例"的来源；
+#   · 人工反馈一张照片只保留最新一条（photo_id 唯一），历史判断不进库。
+# ---------------------------------------------------------------------------
+try:
+    from vision import DECISIONS as VISION_DECISIONS
+    from vision import engine as vision_engine
+    from vision.decision import describe as vision_describe
+except Exception as _vision_exc:                    # noqa: BLE001 - 缺依赖不该让服务起不来
+    VISION_DECISIONS = ("ok", "low", "rejected")
+    vision_engine = None
+    vision_describe = None
+    print(f"[sensor-server] 视觉推理不可用（主服务不受影响）: {_vision_exc}")
+
+VISION_VERDICTS = ("correct", "wrong", "unknown")
+VISION_LIST_LIMIT = 200
+PHOTO_ID_INT_RE = re.compile(r"^\d{1,12}$")
+
+
+def vision_policy():
+    """对外暴露的视觉策略（阈值 + 版本），页面和 /summary 共用一份口径。"""
+    if vision_engine is None:
+        return {"available": False, "reason": "vision 模块导入失败"}
+    st = vision_engine.status()
+    return {
+        "available": bool(st.get("ready")),
+        "enabled": st.get("enabled"),
+        "model_version": st.get("model_version"),
+        "labels": st.get("labels"),
+        "scene_labels": st.get("scene_labels"),
+        "thresholds": st.get("thresholds"),
+        "backend": st.get("backend"),
+        "reason": st.get("error") or st.get("reason"),
+    }
+
+
+def _vision_label_text(label):
+    return {"clear": "画面可用", "blocked": "镜头被遮挡",
+            "degraded": "画面不可用"}.get(label or "", label or "未知")
+
+
+def _vision_view(row, feedback=None):
+    """vision_results 行 → 对外结构（含一句人话与照片 URL）。"""
+    data = dict(row)
+    raw = data.pop("probabilities", None)
+    if raw:
+        try:
+            data["probabilities"] = json.loads(raw)
+        except (TypeError, ValueError):
+            data["probabilities"] = None
+    data["created_at_str"] = _fmt_time(data.get("created_at"))
+    data["label_text"] = _vision_label_text(data.get("label"))
+    data["score_pct"] = int(round((data.get("score") or 0) * 100))
+    data["photo_url"] = f"/api/v1/photos/{data.get('photo_id')}"
+    if vision_describe is not None:
+        try:
+            data["feedback"] = vision_describe(data.get("decision") or "rejected",
+                                               data.get("label"),
+                                               data.get("score") or 0.0)
+        except Exception:                           # noqa: BLE001
+            data["feedback"] = None
+    data["human"] = dict(feedback) if feedback is not None else None
+    return data
+
+
+def _vision_write_result(conn, photo_id, device_id, payload, error=None):
+    """把一次推理（或一次失败）落到 vision_results。同一张照片只留最新结论。"""
+    now = time.time()
+    probs = json.dumps(payload.get("probabilities") or {}, ensure_ascii=False) \
+        if payload else None
+    conn.execute(
+        "INSERT INTO vision_results (photo_id, device_id, label, score, decision,"
+        " scene_label, scene_score, probabilities, model_name, model_version,"
+        " backend, latency_ms, error, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(photo_id) DO UPDATE SET"
+        "  label=excluded.label, score=excluded.score, decision=excluded.decision,"
+        "  scene_label=excluded.scene_label, scene_score=excluded.scene_score,"
+        "  probabilities=excluded.probabilities, model_name=excluded.model_name,"
+        "  model_version=excluded.model_version, backend=excluded.backend,"
+        "  latency_ms=excluded.latency_ms, error=excluded.error,"
+        "  created_at=excluded.created_at",
+        (
+            photo_id, device_id,
+            payload.get("label") if payload else None,
+            payload.get("score") if payload else None,
+            payload.get("decision") if payload else "rejected",
+            payload.get("scene_label") if payload else None,
+            payload.get("scene_score") if payload else None,
+            probs,
+            payload.get("model_name") if payload else None,
+            payload.get("model_version") if payload else None,
+            payload.get("backend") if payload else None,
+            payload.get("latency_ms") if payload else None,
+            error,
+            now,
+        ),
+    )
+
+
+def analyze_photo(photo_id, jpeg=None):
+    """对一张已入库照片跑推理并落库；返回结果视图（失败也返回，error 非空）。
+
+    jpeg 为 None 时从磁盘读。调用方（store_photo）刚写完文件，直接传字节可以
+    省一次读盘，也避免"文件刚 replace 完、读到的却是旧 inode"这类边角问题。
+    """
+    conn = _connect()
+    try:
+        photo = conn.execute("SELECT * FROM photos WHERE id=?", (int(photo_id),)).fetchone()
+    finally:
+        conn.close()
+    if photo is None:
+        raise LookupError(f"unknown photo_id: {photo_id}")
+
+    payload, error = None, None
+    if vision_engine is None:
+        error = "vision 模块导入失败"
+    else:
+        try:
+            if jpeg is None:
+                with open(os.path.join(PHOTO_DIR, photo["path"]), "rb") as fh:
+                    jpeg = fh.read()
+            payload = vision_engine.predict(jpeg)
+        except Exception as e:                      # noqa: BLE001 - 任何失败都降级
+            error = f"{type(e).__name__}: {e}"
+
+    conn = _connect()
+    try:
+        _vision_write_result(conn, int(photo_id), photo["device_id"], payload, error)
+        conn.commit()
+        row = conn.execute("SELECT * FROM vision_results WHERE photo_id=?",
+                           (int(photo_id),)).fetchone()
+        fb = conn.execute("SELECT * FROM vision_feedback WHERE photo_id=?",
+                          (int(photo_id),)).fetchone()
+    finally:
+        conn.close()
+    return _vision_view(row, fb)
+
+
+@app.get("/api/v1/vision/status")
+def vision_status():
+    if vision_engine is None:
+        return JSONResponse(status_code=200,
+                            content={"code": "OK", "ok": True,
+                                     "ready": False, "reason": "vision 模块导入失败"})
+    st = vision_engine.status()
+    st["code"] = "OK"
+    st["ok"] = True
+    return JSONResponse(status_code=200, content=st)
+
+
+@app.post("/api/v1/vision/analyze")
+async def vision_analyze(request: Request):
+    """补跑一次推理。body: {"photo_id": 12} 或 {"device_id": "esp32s3-eye-0001"}。"""
+    body_raw, too_large = await _read_body_limited(request, MAX_JSON_BODY_BYTES)
+    if too_large is not None:
+        return too_large
+    try:
+        body = json.loads(body_raw.decode("utf-8")) if body_raw else {}
+    except Exception:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "body must be JSON"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "body must be an object"})
+
+    photo_id = body.get("photo_id")
+    device_id = (body.get("device_id") or "").strip()
+    if photo_id is None and not device_id:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "需要 photo_id 或 device_id"})
+
+    conn = _connect()
+    try:
+        if photo_id is None:
+            # 不指定照片时取该设备最新一张：这正是"重新采集后立刻复核"的用法
+            row = conn.execute(
+                "SELECT id FROM photos WHERE device_id=? ORDER BY id DESC LIMIT 1",
+                (device_id,),
+            ).fetchone()
+            if row is None:
+                return JSONResponse(status_code=404,
+                                    content={"code": "NOT_FOUND", "ok": False,
+                                             "error": f"设备 {device_id} 还没有照片"})
+            photo_id = row["id"]
+        else:
+            if not PHOTO_ID_INT_RE.match(str(photo_id)):
+                return JSONResponse(status_code=400,
+                                    content={"code": "INVALID", "ok": False,
+                                             "error": "invalid photo_id"})
+            photo_id = int(photo_id)
+    finally:
+        conn.close()
+
+    try:
+        result = await run_in_threadpool(analyze_photo, photo_id)
+    except LookupError as e:
+        return JSONResponse(status_code=404,
+                            content={"code": "NOT_FOUND", "ok": False, "error": str(e)})
+    return JSONResponse(status_code=200,
+                        content={"code": "OK", "ok": True, "result": result})
+
+
+@app.get("/api/v1/vision/results")
+def vision_results(request: Request):
+    device_id = (request.query_params.get("device_id") or "").strip()
+    decision = (request.query_params.get("decision") or "").strip()
+    label = (request.query_params.get("label") or "").strip()
+    try:
+        limit = int(request.query_params.get("limit") or 50)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "invalid 'limit'"})
+    if limit < 1 or limit > VISION_LIST_LIMIT:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": f"invalid 'limit' (expect 1-{VISION_LIST_LIMIT})"})
+    if decision and decision not in VISION_DECISIONS:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": f"unknown decision: {decision}"})
+
+    where, args = [], []
+    if device_id:
+        where.append("r.device_id=?")
+        args.append(device_id)
+    if decision:
+        where.append("r.decision=?")
+        args.append(decision)
+    if label:
+        where.append("r.label=?")
+        args.append(label)
+    sql_where = (" WHERE " + " AND ".join(where)) if where else ""
+
+    conn = _connect()
+    try:
+        # 与 photos 保持同一口径：过期照片的结论不该再出现在列表里
+        _expire_stale_photos(conn)
+        conn.commit()
+        rows = conn.execute(
+            "SELECT r.*, p.ts_ms, p.received_at, p.width, p.height, p.bytes"
+            " FROM vision_results r JOIN photos p ON p.id = r.photo_id"
+            + sql_where + " ORDER BY r.photo_id DESC LIMIT ?", args + [limit],
+        ).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM vision_results r JOIN photos p ON p.id = r.photo_id"
+            + sql_where, args).fetchone()[0]
+        fbs = {}
+        if rows:
+            ids = [r["photo_id"] for r in rows]
+            for fb in conn.execute(
+                    "SELECT * FROM vision_feedback WHERE photo_id IN (%s)"
+                    % ",".join("?" * len(ids)), ids):
+                fbs[fb["photo_id"]] = fb
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200,
+                        content={"code": "OK", "ok": True, "count": len(rows),
+                                 "total": total, "policy": vision_policy(),
+                                 "results": [_vision_view(r, fbs.get(r["photo_id"]))
+                                             for r in rows]})
+
+
+@app.get("/api/v1/vision/results/{photo_id}")
+def vision_result_detail(photo_id: str):
+    if not PHOTO_ID_INT_RE.match(photo_id or ""):
+        return JSONResponse(status_code=404,
+                            content={"code": "NOT_FOUND", "ok": False,
+                                     "error": f"unknown photo id: {photo_id}"})
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM vision_results WHERE photo_id=?",
+                           (int(photo_id),)).fetchone()
+        fb = conn.execute("SELECT * FROM vision_feedback WHERE photo_id=?",
+                          (int(photo_id),)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return JSONResponse(status_code=404,
+                            content={"code": "NOT_FOUND", "ok": False,
+                                     "error": f"photo {photo_id} 还没有推理结果"})
+    return JSONResponse(status_code=200,
+                        content={"code": "OK", "ok": True,
+                                 "result": _vision_view(row, fb)})
+
+
+@app.post("/api/v1/vision/results/{photo_id}/feedback")
+async def vision_feedback(photo_id: str, request: Request):
+    """人工纠正。verdict: correct（模型对）/ wrong（模型错，必须给 corrected_label）
+    / unknown（人也判断不了）。同一张照片只保留最新一条。"""
+    if not PHOTO_ID_INT_RE.match(photo_id or ""):
+        return JSONResponse(status_code=404,
+                            content={"code": "NOT_FOUND", "ok": False,
+                                     "error": f"unknown photo id: {photo_id}"})
+    body_raw, too_large = await _read_body_limited(request, MAX_JSON_BODY_BYTES)
+    if too_large is not None:
+        return too_large
+    try:
+        body = json.loads(body_raw.decode("utf-8")) if body_raw else {}
+    except Exception:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "body must be JSON"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "body must be an object"})
+
+    verdict = (body.get("verdict") or "").strip()
+    if verdict not in VISION_VERDICTS:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": f"verdict 必须是 {list(VISION_VERDICTS)}"})
+    labels = (vision_policy().get("labels") or [])
+    corrected = body.get("corrected_label")
+    if corrected is not None:
+        corrected = str(corrected).strip() or None
+        if corrected and labels and corrected not in labels:
+            return JSONResponse(status_code=400,
+                                content={"code": "INVALID", "ok": False,
+                                         "error": f"unknown corrected_label: {corrected}"})
+    if verdict == "wrong" and not corrected:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "verdict=wrong 必须给 corrected_label"})
+    note = (body.get("note") or "")
+    note = note.strip()[:256] if isinstance(note, str) else None
+
+    pid = int(photo_id)
+    conn = _connect()
+    try:
+        if conn.execute("SELECT 1 FROM vision_results WHERE photo_id=?",
+                        (pid,)).fetchone() is None:
+            return JSONResponse(status_code=404,
+                                content={"code": "NOT_FOUND", "ok": False,
+                                         "error": f"photo {pid} 还没有推理结果"})
+        conn.execute(
+            "INSERT INTO vision_feedback (photo_id, verdict, corrected_label, note,"
+            " created_by, updated_at) VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(photo_id) DO UPDATE SET"
+            "  verdict=excluded.verdict, corrected_label=excluded.corrected_label,"
+            "  note=excluded.note, updated_at=excluded.updated_at",
+            (pid, verdict, corrected, note, "web", time.time()),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM vision_results WHERE photo_id=?",
+                           (pid,)).fetchone()
+        fb = conn.execute("SELECT * FROM vision_feedback WHERE photo_id=?",
+                          (pid,)).fetchone()
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200,
+                        content={"code": "OK", "ok": True,
+                                 "result": _vision_view(row, fb)})
+
+
+@app.post("/api/v1/vision/recapture")
+async def vision_recapture(request: Request):
+    """对一张不理想的照片发起重拍：建 kind=camera 任务，走的是同一条拍照链路。"""
+    body_raw, too_large = await _read_body_limited(request, MAX_JSON_BODY_BYTES)
+    if too_large is not None:
+        return too_large
+    try:
+        body = json.loads(body_raw.decode("utf-8")) if body_raw else {}
+    except Exception:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "body must be JSON"})
+    photo_id = (body or {}).get("photo_id")
+    if not PHOTO_ID_INT_RE.match(str(photo_id or "")):
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False,
+                                     "error": "invalid photo_id"})
+    conn = _connect()
+    try:
+        photo = conn.execute("SELECT * FROM photos WHERE id=?",
+                             (int(photo_id),)).fetchone()
+    finally:
+        conn.close()
+    if photo is None:
+        return JSONResponse(status_code=404,
+                            content={"code": "NOT_FOUND", "ok": False,
+                                     "error": f"unknown photo id: {photo_id}"})
+
+    ok, result = validate_task_request({"device_id": photo["device_id"],
+                                        "kind": "camera"})
+    if not ok:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False, "error": result})
+    request_id = uuid.uuid4().hex
+    now = time.time()
+    conn = _connect()
+    try:
+        _expire_stale_tasks(conn, result["device_id"])
+        conn.execute(
+            "INSERT INTO tasks (request_id, device_id, source, unit, sample_rate_hz,"
+            " sample_count, trigger, kind, duration_s, status, created_at, expires_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (request_id, result["device_id"], result["source"], result["unit"],
+             result["sample_rate_hz"], result["sample_count"], "manual",
+             result["kind"], result["duration_s"], "submitted", now,
+             now + result["timeout_s"]))
+        conn.commit()
+        task = conn.execute("SELECT * FROM tasks WHERE request_id=?",
+                            (request_id,)).fetchone()
+    finally:
+        conn.close()
+    print(f"[sensor-server] vision: recapture for photo {photo_id} -> task {request_id}")
+    return JSONResponse(status_code=201,
+                        content={"code": "OK", "ok": True,
+                                 "photo_id": int(photo_id),
+                                 "task": _task_view(task)})
+
+
+@app.get("/api/v1/vision/summary")
+def vision_summary(request: Request):
+    """四类样例计数 + 混淆矩阵 + 高分误判率 —— 第 8 周结论就出在这里。"""
+    device_id = (request.query_params.get("device_id") or "").strip()
+    where, args = "", []
+    if device_id:
+        where, args = " WHERE r.device_id=?", [device_id]
+
+    conn = _connect()
+    try:
+        _expire_stale_photos(conn)
+        conn.commit()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM vision_results r JOIN photos p ON p.id=r.photo_id"
+            + where, args).fetchone()[0]
+        by_decision = {row["decision"]: row["n"] for row in conn.execute(
+            "SELECT r.decision, COUNT(*) AS n FROM vision_results r"
+            " JOIN photos p ON p.id=r.photo_id" + where + " GROUP BY r.decision", args)}
+        by_label = {row["label"] or "unknown": row["n"] for row in conn.execute(
+            "SELECT r.label, COUNT(*) AS n FROM vision_results r"
+            " JOIN photos p ON p.id=r.photo_id" + where + " GROUP BY r.label", args)}
+
+        # 人工反馈：verdict + 模型当时的 label/decision/score，一次查回来在内存里算
+        rows = conn.execute(
+            "SELECT r.photo_id, r.label, r.decision, r.score, f.verdict,"
+            " f.corrected_label FROM vision_results r"
+            " JOIN photos p ON p.id=r.photo_id"
+            " JOIN vision_feedback f ON f.photo_id=r.photo_id" + where, args).fetchall()
+    finally:
+        conn.close()
+
+    labels = (vision_policy().get("labels") or [])
+    reviewed = len(rows)
+    correct = sum(1 for r in rows if r["verdict"] == "correct")
+    wrong = sum(1 for r in rows if r["verdict"] == "wrong")
+    unsure = sum(1 for r in rows if r["verdict"] == "unknown")
+
+    # 高分误判率：只看 decision=ok（模型有把握）的那批，人工判错的比例。
+    # 这是"自信地错"的量化指标 —— 比整体准确率更能说明能不能直接信模型。
+    high = [r for r in rows if r["decision"] == "ok"]
+    high_wrong = sum(1 for r in high if r["verdict"] == "wrong")
+
+    confusion = {lab: {t: 0 for t in labels + ["unknown"]} for lab in labels + ["unknown"]}
+    for r in rows:
+        pred = r["label"] or "unknown"
+        if r["verdict"] == "correct":
+            truth = pred
+        elif r["verdict"] == "wrong":
+            truth = r["corrected_label"] or "unknown"
+        else:
+            truth = "unknown"
+        if pred not in confusion:
+            confusion[pred] = {}
+        confusion.setdefault(pred, {})
+        confusion[pred][truth] = confusion[pred].get(truth, 0) + 1
+
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id or None,
+        "policy": vision_policy(),
+        "total": total,
+        "by_decision": {d: by_decision.get(d, 0) for d in VISION_DECISIONS},
+        "by_label": by_label,
+        "review": {"reviewed": reviewed, "correct": correct, "wrong": wrong,
+                   "unknown": unsure,
+                   "accuracy": round(correct / reviewed, 4) if reviewed else None},
+        "high_confidence": {
+            "total": len(high), "wrong": high_wrong,
+            "wrong_rate": round(high_wrong / len(high), 4) if high else None,
+        },
+        "confusion": confusion,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -2864,6 +3682,7 @@ def health():
             # 于是每条读路径都重算一遍、状态永远落不了库。
             _expire_stale_tasks(conn)
             _expire_stale_events(conn)
+            _expire_stale_photos(conn)
             conn.commit()
             n_uploads = conn.execute(
                 "SELECT COUNT(*) FROM uploads"
@@ -2927,6 +3746,8 @@ def health():
             "total_tasks": sum(r["n"] for r in task_rows),
             "tasks_by_status": {r["status"]: r["n"] for r in task_rows},
             "total_photos": n_photos,
+            "photo_retention": dict(photo_retention_policy(),
+                                    cleanup=dict(_photo_cleanup_state)),
             "latest_photo": latest_photo,
             "total_events": sum(r["n"] for r in event_rows),
             "events_by_status": {r["status"]: r["n"] for r in event_rows},
@@ -3040,6 +3861,175 @@ def latest(request: Request):
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# 数据采集历史：uploads 一行 = 一批采集数据
+#   GET /api/v1/uploads       批次列表（新→旧，可分页、可按 trigger 过滤）
+#   GET /api/v1/uploads/{id}  单批详情（元数据 + 该批样本点）
+# 与 /api/v1/latest 的区别：latest 只回答「最近一批」，这里回答
+# 「历史上都采过哪些批、每批采到的原始采样点是什么」（监控页「历史记录」分区用）。
+# ---------------------------------------------------------------------------
+def _upload_view(row):
+    """uploads 行 → 展示用 dict：去掉体积最大的 payload，补两个格式化时间串。"""
+    up = dict(row)
+    up.pop("payload", None)
+    up["received_at_str"] = _fmt_time(up.get("received_at"))
+    up["ts_ms_str"] = _fmt_epoch_ms(up.get("ts_ms"))
+    return up
+
+
+@app.get("/api/v1/uploads")
+def list_uploads(request: Request):
+    """数据采集历史：一批一行，按 id 倒序（新的在前）。
+
+    ?device_id=（可选，按设备过滤）· ?trigger=manual|periodic（可选，按触发方式过滤）
+    ?limit=（可选，默认 20，范围 1-200）· ?offset=（可选，默认 0）
+    返回 total（满足条件的总批次数）+ 当前页 uploads 元数据（不含原始 payload）。
+    """
+    qp = request.query_params
+    device_id = (qp.get("device_id") or "").strip()
+    trigger = (qp.get("trigger") or "").strip()
+    if trigger and trigger not in ("manual", "periodic"):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'trigger' (expected manual or periodic)"},
+        )
+    try:
+        limit = (int(qp.get("limit"))
+                 if qp.get("limit") not in (None, "") else UPLOAD_DEFAULT_LIMIT)
+        offset = (int(qp.get("offset"))
+                  if qp.get("offset") not in (None, "") else 0)
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'limit' or 'offset' (expect integers)"},
+        )
+    if limit < 1 or limit > UPLOAD_MAX_LIMIT:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": f"invalid 'limit' (expect 1-{UPLOAD_MAX_LIMIT})"},
+        )
+    if offset < 0:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'offset' (expect >= 0)"},
+        )
+
+    conn = _connect()
+    try:
+        conds, args = [], []
+        if device_id:
+            conds.append("device_id=?")
+            args.append(device_id)
+        if trigger:
+            conds.append("trigger=?")
+            args.append(trigger)
+        where = (" WHERE " + " AND ".join(conds)) if conds else ""
+        total = conn.execute(
+            "SELECT COUNT(*) FROM uploads" + where, args
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM uploads" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            args + [limit, offset],
+        ).fetchall()
+    finally:
+        conn.close()
+    return JSONResponse(
+        status_code=200,
+        content={
+            "code": "OK", "ok": True,
+            "count": len(rows), "total": total,
+            "limit": limit, "offset": offset,
+            "device_id": device_id or None,
+            "trigger": trigger or None,
+            "uploads": [_upload_view(r) for r in rows],
+        },
+    )
+
+
+@app.get("/api/v1/uploads/{upload_id}")
+def get_upload(upload_id: str, request: Request):
+    """单批详情：元数据 + 该批样本点（按 seq 升序）。
+
+    ?limit=（可选，默认 2000，范围 1-5000）· ?offset=（可选，默认 0）
+    每个样本额外带 t_abs_ms = 批次起点 ts_ms + 批内偏移 t_ms：页面直接拿它当
+    绝对时间轴画波形，CSV 导出也用它，省得每个调用方各加一次。
+    upload_id 非法/不存在 → 404（与 /api/v1/photos/{id} 同口径）。
+    """
+    if not UPLOAD_ID_RE.match(upload_id or ""):
+        return JSONResponse(
+            status_code=404,
+            content={"code": "NOT_FOUND", "ok": False,
+                     "error": f"unknown upload id: {upload_id}"},
+        )
+    qp = request.query_params
+    try:
+        limit = (int(qp.get("limit"))
+                 if qp.get("limit") not in (None, "") else UPLOAD_SAMPLE_DEFAULT_LIMIT)
+        offset = (int(qp.get("offset"))
+                  if qp.get("offset") not in (None, "") else 0)
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'limit' or 'offset' (expect integers)"},
+        )
+    if limit < 1 or limit > UPLOAD_SAMPLE_MAX_LIMIT:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": f"invalid 'limit' (expect 1-{UPLOAD_SAMPLE_MAX_LIMIT})"},
+        )
+    if offset < 0:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'offset' (expect >= 0)"},
+        )
+
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM uploads WHERE id=?", (int(upload_id),)
+        ).fetchone()
+        if row is None:
+            return JSONResponse(
+                status_code=404,
+                content={"code": "NOT_FOUND", "ok": False,
+                         "error": f"unknown upload id: {upload_id}"},
+            )
+        up = _upload_view(row)
+        rows = conn.execute(
+            "SELECT seq, t_ms, ax, ay, az FROM samples"
+            " WHERE upload_id=? ORDER BY seq ASC LIMIT ? OFFSET ?",
+            (up["id"], limit, offset),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    base = up.get("ts_ms") or 0
+    samples = []
+    for r in rows:
+        s = dict(r)
+        s["t_abs_ms"] = base + (s.get("t_ms") or 0)
+        samples.append(s)
+    total = up.get("sample_count") or 0
+    return JSONResponse(
+        status_code=200,
+        content={
+            "code": "OK", "ok": True, "found": True,
+            "upload": up,
+            "sample_count": total,
+            "count": len(samples), "limit": limit, "offset": offset,
+            "truncated": (offset + len(samples)) < total,
+            "samples": samples,
+        },
+    )
+
+
 @app.get("/api/v1/window")
 def window(request: Request):
     """返回某设备最近 N 秒的**连续**样本序列，供监控页画实时波形。
@@ -3100,6 +4090,266 @@ def window(request: Request):
             "points": points,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# 板端语音（ESP32-S3-EYE 数字 I2S 麦克风）
+#
+# 与 IMU 数据的「板端周期上报」不同，这个方向是「用户说话 → 板子录一段 →
+# 上传 → 电脑本地离线识别 → 网页拿到文字后走同一条 Agent 链路」：
+#   * 音频存 server/data/voice/<request_id>.wav，库表 voice_notes 只存元数据；
+#   * 识别引擎在 voice_asr.py，缺 vosk/模型时降级为 asr_unavailable，
+#     音频照常保存，页面能看到失败原因；
+#   * request_id 唯一：板端网络抖动重试不会产生重复记录，也不会重复识别。
+# ---------------------------------------------------------------------------
+def _voice_note_view(row):
+    """voice_notes 行 → 对外结构（页面轮询与板端回执共用）。"""
+    audio_path = row["audio_path"]
+    return {
+        "note_id": row["id"],
+        "request_id": row["request_id"],
+        "device_id": row["device_id"],
+        "source": row["source"],
+        "sample_rate": row["sample_rate"],
+        "duration_ms": row["duration_ms"],
+        "bytes": row["bytes"],
+        "text": row["text"] or "",
+        "status": row["status"],
+        "engine": row["engine"],
+        "error": row["error"] or "",
+        "created_at": row["created_at"],
+        "created": _fmt_time(row["created_at"]),
+        "audio_url": (f"{VOICE_API_PATH}/{row['id']}/audio" if audio_path else None),
+    }
+
+
+def _voice_bad_request(message):
+    return JSONResponse(status_code=400, content={
+        "code": "INVALID", "ok": False, "error": message})
+
+
+@app.post(VOICE_API_PATH)
+async def upload_voice(request: Request):
+    """接收一段录音并做本地识别。
+
+    查询参数：
+        device_id    必填，与 IMU 接口同一套字符白名单
+        request_id   可选，板端生成；重试同一个 id 直接返回已有记录（幂等）
+        sample_rate  裸 PCM 的采样率，默认 16000（WAV 以文件头为准）
+        source       device（默认）/ upload（网页自测）
+    请求体：
+        WAV（``audio/wav``）或裸 PCM16LE 单声道（``application/octet-stream``）
+    """
+    if not _device_auth_ok(request):
+        return _unauthorized()
+    if voice_asr is None:
+        return JSONResponse(
+            status_code=503,
+            content={"code": "VOICE_UNAVAILABLE", "ok": False,
+                     "error": "语音识别模块未加载，请查看服务端启动日志"},
+        )
+
+    raw, too_large = await _read_body_limited(
+        request, MAX_VOICE_BYTES, "voice audio")
+    if too_large is not None:
+        return too_large
+
+    params = request.query_params
+    device_id = (params.get("device_id") or "").strip()
+    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN:
+        return _voice_bad_request("missing or empty 'device_id'")
+    if not _device_id_ok(device_id):
+        return _voice_bad_request(
+            "invalid 'device_id' (only letters, digits, '.', '-' and '_'"
+            " are accepted)")
+
+    request_id = (params.get("request_id") or "").strip()
+    if request_id and not REQUEST_ID_RE.match(request_id):
+        return _voice_bad_request(
+            "invalid 'request_id' (expect 6-64 chars of [A-Za-z0-9_-])")
+    if not request_id:
+        request_id = "voice-" + uuid.uuid4().hex[:20]
+
+    try:
+        sample_rate = int(params.get("sample_rate") or VOICE_DEFAULT_RATE)
+    except (TypeError, ValueError):
+        return _voice_bad_request("'sample_rate' must be an integer")
+
+    source = (params.get("source") or VOICE_SOURCE_DEVICE).strip().lower()
+    if source not in (VOICE_SOURCE_DEVICE, VOICE_SOURCE_UPLOAD):
+        source = VOICE_SOURCE_DEVICE
+
+    # 幂等：板端断网重试会带同一个 request_id，不重复识别、不重复落盘
+    conn = _connect()
+    try:
+        existing = conn.execute(
+            "SELECT * FROM voice_notes WHERE request_id=?", (request_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if existing is not None:
+        return JSONResponse(status_code=200, content={
+            "ok": True, "code": "DUPLICATE", "duplicate": True,
+            "request_id": request_id,
+            "text": existing["text"] or "",
+            "status": existing["status"],
+            "note": _voice_note_view(existing),
+        })
+
+    # 识别是 CPU 密集的同步调用（Vosk 解码），必须挪出事件循环，
+    # 否则识别那 1–2 秒里设备端的 /tasks/next 和页面轮询都会卡住。
+    try:
+        result = await run_in_threadpool(voice_asr.analyze, raw, sample_rate)
+    except voice_asr.BadAudio as exc:
+        return _voice_bad_request(str(exc))
+
+    os.makedirs(VOICE_DIR, exist_ok=True)
+    filename = re.sub(r"[^A-Za-z0-9_-]", "_", request_id) + ".wav"
+    try:
+        with open(os.path.join(VOICE_DIR, filename), "wb") as fh:
+            fh.write(result["wav"])
+    except OSError as exc:
+        return JSONResponse(status_code=500, content={
+            "code": "IO_ERROR", "ok": False,
+            "error": f"save audio failed: {exc}"})
+
+    now = time.time()
+    try:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO voice_notes"
+                " (request_id, device_id, source, sample_rate, duration_ms,"
+                "  bytes, text, status, engine, error, audio_path, ip,"
+                "  created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (request_id, device_id, source, result["sample_rate"],
+                 result["duration_ms"], len(result["wav"]), result["text"],
+                 result["status"], result["engine"], result["error"] or "",
+                 filename, request.client.host if request.client else None,
+                 now),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM voice_notes WHERE request_id=?", (request_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"store voice note failed: {exc}"})
+
+    ok = result["status"] == "ok"
+    return JSONResponse(status_code=200, content={
+        "ok": ok,
+        "code": "OK" if ok else str(result["status"]).upper(),
+        "duplicate": False,
+        "request_id": request_id,
+        "device_id": device_id,
+        "source": source,
+        "text": result["text"],
+        "status": result["status"],
+        "duration_ms": result["duration_ms"],
+        "sample_rate": result["sample_rate"],
+        "engine": result["engine"],
+        "error": result["error"],
+        "hint": result["hint"],
+        "note": _voice_note_view(row),
+    })
+
+
+@app.get(VOICE_API_PATH + "/latest")
+def voice_latest(request: Request):
+    """页面轮询：返回 id > after_id 的识别记录（按 id 升序，最多 50 条）。
+
+    页面用 ``last_id`` 做游标，只处理新记录，避免刷新后重复把旧语音再发一遍。
+    """
+    params = request.query_params
+    device_id = (params.get("device_id") or "").strip()
+    if device_id and not _device_id_ok(device_id):
+        return _voice_bad_request("invalid 'device_id'")
+
+    try:
+        after_id = int(params.get("after_id") or 0)
+    except (TypeError, ValueError):
+        return _voice_bad_request("'after_id' must be an integer")
+    if after_id < 0:
+        return _voice_bad_request("'after_id' must be >= 0")
+
+    try:
+        limit = int(params.get("limit") or 10)
+    except (TypeError, ValueError):
+        return _voice_bad_request("'limit' must be an integer")
+    limit = max(1, min(VOICE_MAX_LIMIT, limit))
+
+    sql = "SELECT * FROM voice_notes WHERE id > ?"
+    args = [after_id]
+    if device_id:
+        sql += " AND device_id = ?"
+        args.append(device_id)
+    sql += " ORDER BY id ASC LIMIT ?"
+    args.append(limit)
+
+    conn = _connect()
+    try:
+        rows = conn.execute(sql, args).fetchall()
+    finally:
+        conn.close()
+
+    notes = [_voice_note_view(r) for r in rows]
+    return JSONResponse(status_code=200, content={
+        "ok": True,
+        "notes": notes,
+        "last_id": rows[-1]["id"] if rows else after_id,
+    })
+
+
+@app.get(VOICE_API_PATH + "/status")
+def voice_status(request: Request):
+    """识别引擎状态 + 最近一条板端语音（页面打开时先拉一次）。"""
+    if voice_asr is None:
+        info = {"engine": "none", "ready": False,
+                "detail": "语音识别模块未加载，请查看服务端启动日志"}
+    else:
+        info = voice_asr.status()
+
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM voice_notes ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    payload = dict(info)
+    payload.update({
+        "ok": True,
+        "api": VOICE_API_PATH,
+        "last_note": _voice_note_view(row) if row is not None else None,
+    })
+    return JSONResponse(status_code=200, content=payload)
+
+
+@app.get(VOICE_API_PATH + "/{note_id}/audio")
+def voice_audio(note_id: int):
+    """回放某条录音（排障用：确认板端到底录到了什么）。"""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM voice_notes WHERE id=?", (note_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None or not row["audio_path"]:
+        return JSONResponse(status_code=404, content={
+            "code": "NOT_FOUND", "ok": False, "error": "voice note not found"})
+
+    path = os.path.join(VOICE_DIR, row["audio_path"])
+    if not os.path.isfile(path):
+        return JSONResponse(status_code=404, content={
+            "code": "NOT_FOUND", "ok": False, "error": "audio file missing"})
+    return FileResponse(path, media_type="audio/wav")
 
 
 def _fmt_epoch_ms(ts_ms):
