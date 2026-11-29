@@ -64,6 +64,11 @@ const VISION_ASK_ACTION_CN = { accept: '受理', cancel: '忽略', confirm: '确
 const OBS_HISTORY_LIMIT = 12;
 const SOURCE_STATE_ORDER = ['ok', 'stale', 'failed', 'never'];
 
+/* 第 11 周：交互上下文。同样必须靠上 —— 深链 #tab=context 时首轮 poll() 就会调
+   refreshContext()。冲突样例只取最近 10 条：留档接口本身能翻到 200 条，
+   页面不是排障终端，没必要一次画满。 */
+const CTX_CONFLICT_LIMIT = 10;
+
 const el = (id) => document.getElementById(id);
 const $ = {
   deviceSel: el('deviceSel'),
@@ -599,6 +604,11 @@ async function poll() {
       refreshSources();
     }
 
+    // 同理：深链直达「交互上下文」tab 时，设备到手后补刷一次。
+    if (activeTab === 'context' && state.current && contextState.device !== state.current) {
+      refreshContext();
+    }
+
     // 3') 摄像头实时画面：主轮询里也顺手试一次（内部有 LIVE_POLL_MIN_MS 最小
     //     间隔 + busy 保护，与下面的独立定时器重复调用无副作用，还顺带覆盖了
     //     切设备 / 点「刷新」后的即时反应）。真正的高频取图由文件末尾的
@@ -648,6 +658,10 @@ async function poll() {
     // 「多源状态」分区可见时跟一次四态（新批次/新观测自动反映）；不可见就不打接口。
     // 走节流而不是每轮：/sources 每源要查最近成功/失败证据，比 /devices 重得多。
     if (activeTab === 'sources' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshSources();
+
+    // 「交互上下文」同理走节流：/context 要跑惰性过期 + 六源证据 + 冲突检测，
+    // 比 /sources 还重，而且它会往 context_conflicts 写留档，绝不能每 800 ms 打一次。
+    if (activeTab === 'context' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshContext();
   } catch (e) {
     renderStatus('⚠ ' + e.message, 'error');
   } finally {
@@ -2392,6 +2406,363 @@ async function refreshSources() {
     obs = [];
   }
   renderObsHistory(obs);
+}
+
+/* ------------------------------------------------------------------ *
+ *  交互上下文（第 11 周）
+ *
+ *  三层对照（原始观测 / 派生状态 / 交互决策）+ 已知事实 + 待确认追问 +
+ *  证据冲突 + 豁免。数据来自 GET /api/v1/context（按需下钻，不进 800 ms
+ *  主轮询的常驻请求）与 GET /api/v1/context/conflicts（冲突样例留档）。
+ *  渲染一律 createElement + textContent：detail / note / question 里混着
+ *  板端上报的自由文本，拼 innerHTML 等于开一个存储型 XSS 入口。
+ * ------------------------------------------------------------------ */
+const contextState = { device: '', data: null };
+
+/** 一条列表项。kind 决定左边框颜色；data-item-id / data-rule 便于自动化定位。 */
+function ctxItem(o) {
+  const box = document.createElement('div');
+  box.className = 'ctx-item ' + (o.kind || '');
+  if (o.itemId) box.dataset.itemId = o.itemId;
+  if (o.rule) box.dataset.rule = o.rule;
+
+  const head = document.createElement('div');
+  head.className = 'ctx-head';
+  const title = document.createElement('span');
+  title.className = 'src-name';
+  title.textContent = o.title;
+  head.appendChild(title);
+  if (o.chip) {
+    const chip = document.createElement('span');
+    chip.className = 'src-chip ' + (o.chipCls || 'never');
+    chip.textContent = o.chip;
+    head.appendChild(chip);
+  }
+  box.appendChild(head);
+
+  const text = document.createElement('p');
+  text.className = 'ctx-text';
+  text.textContent = o.text || '—';
+  box.appendChild(text);
+
+  if (o.meta) {
+    const meta = document.createElement('p');
+    meta.className = 'ctx-meta';
+    meta.textContent = o.meta;
+    box.appendChild(meta);
+  }
+  if (o.refs && o.refs.length) {
+    const refs = document.createElement('p');
+    refs.className = 'ctx-refs';
+    refs.textContent = '证据：' + o.refs.join(' · ');
+    box.appendChild(refs);
+  }
+  return box;
+}
+
+function fillCtxList(boxId, items, emptyText) {
+  const box = el(boxId);
+  if (!box) return;
+  box.innerHTML = '';
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'photo-empty';
+    empty.textContent = emptyText;
+    box.appendChild(empty);
+    return;
+  }
+  items.forEach((it) => box.appendChild(it));
+}
+
+function renderCtxRules(data) {
+  const box = el('ctxRules');
+  const ver = el('ctxRuleVer');
+  if (ver) ver.textContent = (data && data.rule_version) || '—';
+  if (!box) return;
+  box.innerHTML = '';
+  const rules = (data && data.rules) || {};
+  Object.keys(rules).sort().forEach((rid) => {
+    const chip = document.createElement('span');
+    chip.className = 'src-count';
+    chip.dataset.rule = rid;
+    const b = document.createElement('b');
+    b.textContent = rid;
+    chip.appendChild(b);
+    chip.appendChild(document.createTextNode(' ' + rules[rid]));
+    box.appendChild(chip);
+  });
+}
+
+/** 三层对照表：一行一个源，横着看「原始证据 → 派生状态 → 交互决策」。 */
+function renderCtxLayers(data) {
+  const tb = el('ctxLayerBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  const derived = (data && data.derived) || [];
+  if (!derived.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（还没有上下文：请先选择设备）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  const decisions = (data && data.decisions) || [];
+  for (const d of derived) {
+    const tr = document.createElement('tr');
+    tr.dataset.source = d.source;
+    tr.dataset.state = d.state;
+
+    const name = document.createElement('td');
+    name.textContent = d.name_cn || d.source;
+    tr.appendChild(name);
+
+    const raw = document.createElement('td');
+    raw.className = 'ctx-refs';
+    raw.textContent = d.evidence_refs.length
+      ? d.evidence_refs.length + ' 条：' + d.evidence_refs.join(' · ')
+      : '—（没有任何原始证据）';
+    tr.appendChild(raw);
+
+    const st = document.createElement('td');
+    const chip = document.createElement('span');
+    chip.className = 'src-chip ' + d.state;
+    chip.textContent = d.state_cn || d.state;
+    st.appendChild(chip);
+    st.appendChild(document.createTextNode(
+      ' ' + (d.age_s == null ? '从未成功' : d.age_text)));
+    tr.appendChild(st);
+
+    const dec = document.createElement('td');
+    const mine = decisions.filter((x) => x.source === d.source);
+    dec.textContent = mine.length
+      ? mine.map((x) => x.kind_cn + '·' + x.status_cn).join('；')
+      : '—（无待办）';
+    tr.appendChild(dec);
+
+    const win = document.createElement('td');
+    win.textContent = d.window_s + ' s · ' +
+                      (d.within_window ? '窗口内' : '窗口外');
+    tr.appendChild(win);
+
+    const rule = document.createElement('td');
+    rule.textContent = d.rule_id;
+    tr.appendChild(rule);
+    tb.appendChild(tr);
+  }
+}
+
+function renderCtxFacts(list) {
+  const items = list.map((f) => ctxItem({
+    itemId: f.fact_id,
+    rule: f.rule_id,
+    title: f.fact_id,
+    chip: f.rule_id,
+    chipCls: f.within_window ? 'ok' : 'stale',
+    text: f.text,
+    meta: '更新于 ' + (f.updated_at_str || '—') + ' · 年龄 ' + f.age_text +
+          ' · 窗口 ' + f.window_s + ' s（' +
+          (f.within_window ? '窗口内' : '窗口外') + '） · ' + f.rule_version,
+    refs: f.evidence_refs,
+  }));
+  fillCtxList('ctxFacts', items, '—（还没有已知事实：该设备没有任何证据）');
+  const c = el('ctxFactsCount');
+  if (c) c.textContent = '· ' + list.length + ' 条';
+}
+
+function renderCtxPending(list) {
+  const items = list.map((p) => ctxItem({
+    kind: 'pending',
+    itemId: p.pending_id,
+    rule: p.rule_id,
+    title: p.pending_id,
+    chip: p.rule_id,
+    chipCls: 'never',
+    text: p.question,
+    meta: '为什么问：' + p.why + '\n可选回答：' + p.options.join(' / '),
+    refs: p.evidence_refs,
+  }));
+  fillCtxList('ctxPending', items,
+              '—（暂无待确认：所有源都有窗口内的证据，也没有互相矛盾的证据）');
+  const c = el('ctxPendingCount');
+  if (c) c.textContent = '· ' + list.length + ' 条';
+}
+
+function renderCtxConflicts(list) {
+  const items = list.map((x) => ctxItem({
+    kind: 'conflict',
+    itemId: x.rule_id,
+    rule: x.rule_id,
+    title: x.rule_id + ' ' + x.kind,
+    chip: '需判断',
+    chipCls: 'failed',
+    text: x.detail,
+    meta: '当前判据：' + x.resolution + ' · 涉及 ' + x.sources.join(' / '),
+    refs: x.evidence_refs,
+  }));
+  fillCtxList('ctxConflicts', items, '—（没有发现互相矛盾的证据）');
+  const c = el('ctxConflictsCount');
+  if (c) c.textContent = '· ' + list.length + ' 条';
+}
+
+function renderCtxExplained(list) {
+  const items = list.map((x) => ctxItem({
+    kind: 'explained',
+    itemId: x.rule_id + '#' + x.source,
+    rule: x.rule_id,
+    title: x.rule_id + ' 豁免',
+    chip: '不是故障',
+    chipCls: 'stale',
+    text: x.detail,
+    meta: x.resolution,
+    refs: x.evidence_refs,
+  }));
+  fillCtxList('ctxExplained', items,
+              '—（没有需要豁免的情况：陈旧都不是主动暂停造成的）');
+  const c = el('ctxExplainedCount');
+  if (c) c.textContent = '· ' + list.length + ' 条';
+}
+
+function renderCtxRaw(list) {
+  const tb = el('ctxRawBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.textContent = '—（该设备还没有任何原始观测）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const r of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.evidenceId = r.evidence_id;
+    tr.dataset.source = r.source;
+    const texts = [
+      r.evidence_id,
+      r.source,
+      null,                       // 第 3 列用 chip
+      r.text,
+      r.received_at_str || '—',
+      r.age_text + ' / ' + r.window_s + ' s ' +
+        (r.within_window ? '窗口内' : '窗口外'),
+      r.device_ts_ms == null ? '未带时刻'
+        : (r.device_ts_usable ? r.device_ts_str + '（可信）' : '未对时，不可用'),
+    ];
+    texts.forEach((txt, i) => {
+      const td = document.createElement('td');
+      if (i === 2) {
+        const chip = document.createElement('span');
+        chip.className = 'src-chip ' + (r.ok ? 'ok' : 'failed');
+        chip.textContent = r.ok ? '成功' : '失败';
+        td.appendChild(chip);
+      } else {
+        td.textContent = txt;
+      }
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+function renderCtxConflictHistory(list) {
+  const tb = el('ctxConflictHistoryBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.textContent = '—（还没有冲突样例：读取上下文时命中规则才会留档）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const x of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.rule = x.rule_id;
+    [
+      x.detected_at_str || '—',
+      x.rule_id,
+      x.rule_version,
+      x.kind,
+      x.detail,
+      x.resolution || '—',
+      (x.evidence_refs || []).join(' · ') || '—',
+    ].forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+/** 拉一次上下文 + 冲突留档。两块各自 try/catch：留档挂了不该把三层对照一起清空。 */
+async function refreshContext() {
+  const badge = el('contextBadge');
+  const info = el('contextInfo');
+  const reply = el('ctxReply');
+  if (!state.current) {
+    contextState.device = '';
+    contextState.data = null;
+    renderCtxRules(null);
+    renderCtxLayers(null);
+    renderCtxFacts([]);
+    renderCtxPending([]);
+    renderCtxConflicts([]);
+    renderCtxExplained([]);
+    renderCtxRaw([]);
+    renderCtxConflictHistory([]);
+    if (reply) reply.textContent = '—（请先选择设备）';
+    if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    if (info) info.textContent = '';
+    return;
+  }
+  let data;
+  try {
+    data = await apiGet('/api/v1/context?device_id=' + encodeURIComponent(state.current));
+  } catch (e) {
+    if (badge) { badge.className = 'badge off'; badge.textContent = '不可用'; }
+    if (reply) reply.textContent = '—（交互上下文查询失败：' + e.message + '）';
+    return;
+  }
+  contextState.device = state.current;
+  contextState.data = data;
+  renderCtxRules(data);
+  renderCtxLayers(data);
+  renderCtxFacts(data.known_facts || []);
+  renderCtxPending(data.pending || []);
+  renderCtxConflicts(data.conflicts || []);
+  renderCtxExplained(data.explained || []);
+  renderCtxRaw(data.raw || []);
+  if (reply) reply.textContent = data.reply || '—';
+
+  const nc = (data.conflicts || []).length;
+  const np = (data.pending || []).length;
+  if (badge) {
+    badge.className = 'badge ' + (nc ? 'err' : np ? 'warn' : 'ok');
+    badge.textContent = nc ? nc + ' 条证据冲突'
+      : np ? np + ' 条待确认' : '无需追问';
+  }
+  if (info) {
+    info.textContent = '· 规则 ' + (data.rule_version || '—') +
+                       ' · 生成于 ' + (data.generated_at_str || '—');
+  }
+
+  let hist = [];
+  try {
+    const h = await apiGet('/api/v1/context/conflicts?device_id=' +
+                           encodeURIComponent(state.current) +
+                           '&limit=' + CTX_CONFLICT_LIMIT);
+    hist = (h && h.conflicts) || [];
+  } catch (e) {
+    hist = [];
+  }
+  renderCtxConflictHistory(hist);
 }
 
 /** /api/v1/latest 现在带回 trigger / request_id，回填到数据卡片 */
@@ -4222,7 +4593,7 @@ initBoardVoice();
 /* ------------------------------------------------------------------ *
  *  功能分区（同一页面内切换，避免十几张卡片竖着堆成一长条）
  *
- *  9 个分区按钮 ↔ 9 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
+ *  10 个分区按钮 ↔ 10 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
  *  所有卡片/控件的元素 id 都没改，隐藏只是给面板加/去 .active；DOM 一直在，
  *  所以 800 ms 主轮询照常把数据写进"看不见"的卡片，切过去看到的就是最新的。
  *
@@ -4233,7 +4604,8 @@ initBoardVoice();
  *      同步代码只碰 DOM；所有刷新调用都发生在初始化之后或事件回调里。
  * ------------------------------------------------------------------ */
 
-const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event', 'sources'];
+const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event',
+              'sources', 'context'];
 const TAB_KEY = 'imu_web_tab';    // localStorage：记住上次停留的分区，下次打开还停在那页
 let activeTab = 'data';
 
@@ -4286,6 +4658,8 @@ function refreshTab(id) {
     refreshEvents(true);       // 闭环事件卡片 + 流水表
   } else if (id === 'sources') {
     refreshSources();          // 六源四态 + 板端观测流水（第 10 周）
+  } else if (id === 'context') {
+    refreshContext();          // 三层对照 + 已知事实 / 待确认 / 冲突（第 11 周）
   }
 }
 

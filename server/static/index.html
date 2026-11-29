@@ -167,7 +167,7 @@
   .live-meta b { color: var(--text); }
   .err-msg { color: var(--err); }
 
-  /* 功能分区：同一页面内切换，避免 9 张卡片竖着堆成一长条。
+  /* 功能分区：同一页面内切换，避免十几张卡片竖着堆成一长条。
      .tab-panel 默认隐藏，只有 .active 的那个显示（.hidden 仍用于卡片自身的空态） */
   .tabs {
     display: flex; gap: 6px; flex-wrap: wrap;
@@ -377,6 +377,33 @@
     margin: 5px 0 0; font-size: var(--fs-xs); color: var(--muted);
     line-height: 1.8; white-space: pre-line;
   }
+  /* ---------- 交互上下文（第 11 周） ----------
+     三层对照表 + 已知事实 / 待确认 / 冲突 / 豁免四块列表。
+     冲突用红左边框但不用红底：矛盾是「要人判断」，不是「系统坏了」。 */
+  .ctx-reply {
+    margin: 0 0 10px; padding: 9px 11px; background: #f6f8fa;
+    border: 1px solid var(--border); border-radius: 6px;
+    font-family: inherit;
+    font-size: var(--fs-xs); line-height: 1.85; white-space: pre-wrap;
+    max-height: 340px; overflow: auto;
+  }
+  #contextCard h3 { margin: 14px 0 6px; font-size: var(--fs-sm); }
+  .ctx-list { display: grid; gap: 8px; margin: 0 0 10px; }
+  .ctx-item {
+    border: 1px solid var(--border); border-left: 3px solid #8c959f;
+    border-radius: 6px; padding: 8px 11px; background: #fff;
+  }
+  .ctx-item.conflict { border-left-color: #cf222e; }
+  .ctx-item.explained { border-left-color: #d29922; }
+  .ctx-item.pending { border-left-color: #0969da; }
+  .ctx-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ctx-text { margin: 5px 0 0; font-size: var(--fs-xs); line-height: 1.75; }
+  .ctx-meta {
+    margin: 4px 0 0; font-size: var(--fs-xs); color: var(--muted);
+    line-height: 1.7; white-space: pre-line;
+  }
+  .ctx-refs { font-size: var(--fs-xs); color: var(--muted); word-break: break-all; }
+  .ctx-rules { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 </style>
 </head>
 <body>
@@ -393,7 +420,7 @@
   <span id="lastPoll">—</span>
 </section>
 
-<!-- 功能分区按钮：点哪个就显示哪一组卡片，避免 9 张卡片竖着堆成一长条。
+<!-- 功能分区按钮：点哪个就显示哪一组卡片，避免十几张卡片竖着堆成一长条。
      按钮顺序 = 用户看到的顺序；下面每个 .tab-panel 用 id 与按钮的 data-tab 对应，
      面板在文件里的先后（沿用原卡片顺序）不影响显示，同一时刻只显示 1 个面板。 -->
 <nav class="tabs" id="tabNav" role="tablist" aria-label="功能分区">
@@ -415,6 +442,8 @@
           aria-controls="panel-event" aria-selected="false">事件闭环</button>
   <button id="tab-sources" class="tab" type="button" role="tab" data-tab="sources"
           aria-controls="panel-sources" aria-selected="false">多源状态</button>
+  <button id="tab-context" class="tab" type="button" role="tab" data-tab="context"
+          aria-controls="panel-context" aria-selected="false">交互上下文</button>
 </nav>
 
 <div id="statusBar"></div>
@@ -861,6 +890,78 @@
       <tr><th>上报时间</th><th>源</th><th>结果</th><th>说明</th><th>板端时刻</th><th>对时</th></tr>
     </thead>
     <tbody id="obsHistoryBody"><tr><td colspan="6">—</td></tr></tbody>
+  </table>
+</section>
+
+</div>
+
+<!-- ===================== 分区：交互上下文（第 11 周） ===================== -->
+<div id="panel-context" class="tab-panel" role="tabpanel" aria-labelledby="tab-context">
+
+<section id="contextCard" class="card">
+  <h2>交互上下文（原始观测 / 派生状态 / 交互决策）<span id="contextBadge" class="badge off">—</span>
+      <span id="contextInfo" class="poll-hint"></span></h2>
+
+  <p class="hint">
+    「多源状态」页回答<b>每个源现在什么状态</b>；这一页回答<b>凭什么这么说、还有什么没确认</b>。
+    数据分三层：<b>原始观测</b>（L1，具体某条记录，带 <code>表名#主键</code>）、
+    <b>派生状态</b>（L2，六源四态，指回它引用的 L1 证据）、
+    <b>交互决策</b>（L3，还没收口的询问与还没执行完的任务）。
+    每层都带<b>证据来源、更新时间、时间窗和规则号</b>，规则版本 <code id="ctxRuleVer">—</code>
+    一起存进冲突记录，所以口径改了以后旧样例仍然解释得通。<br>
+    <b>不要求设备端同时采样</b>：每个源各有自己的有效时间窗（惯性 60s、照片 600s……），
+    只按「这条证据还在不在自己的窗口内」判断，不做跨源时间戳对齐 ——
+    板子没对时的时候 <code>ts_ms</code> 是 1970 起的开机秒数，拿来对齐只会算出假结论。<br>
+    回复分成<b>已知事实</b>和<b>待确认信息</b>两段：缺失（未尝试）只进待确认，不算故障；
+    两条证据互相矛盾时列进<b>冲突</b>并给出「哪条更晚」，不静默取一条当真相；
+    主动暂停导致的陈旧进<b>豁免</b>，明确写「不是故障」。<br>
+    接口：<code>GET /api/v1/context?device_id=…</code>（本卡片，按需下钻，不进 800 ms 轮询）、
+    <code>GET /api/v1/context/conflicts</code>（下表，冲突样例留档）。
+    AI 助手的 <code>query_context</code> 工具读的是同一份 <code>reply</code>，口径不会两处各写一套。
+  </p>
+
+  <div id="ctxRules" class="ctx-rules"></div>
+
+  <h3>可解释的上下文回复</h3>
+  <pre id="ctxReply" class="ctx-reply">—（正在组装交互上下文…）</pre>
+
+  <table>
+    <caption>三层数据对照（每个源：原始证据 → 派生状态 → 交互决策）</caption>
+    <thead>
+      <tr><th>源</th><th>L1 原始观测</th><th>L2 派生状态</th><th>L3 交互决策</th>
+          <th>有效时间窗</th><th>规则</th></tr>
+    </thead>
+    <tbody id="ctxLayerBody"><tr><td colspan="6">—</td></tr></tbody>
+  </table>
+
+  <h3>已知事实<span id="ctxFactsCount" class="poll-hint"></span></h3>
+  <div id="ctxFacts" class="ctx-list"><div class="photo-empty">—</div></div>
+
+  <h3>待确认信息（追问）<span id="ctxPendingCount" class="poll-hint"></span></h3>
+  <div id="ctxPending" class="ctx-list"><div class="photo-empty">—</div></div>
+
+  <h3>证据冲突<span id="ctxConflictsCount" class="poll-hint"></span></h3>
+  <div id="ctxConflicts" class="ctx-list"><div class="photo-empty">—</div></div>
+
+  <h3>看着像问题但有正当理由<span id="ctxExplainedCount" class="poll-hint"></span></h3>
+  <div id="ctxExplained" class="ctx-list"><div class="photo-empty">—</div></div>
+
+  <table>
+    <caption>原始观测明细（L1，每源最多 3 条：最近成功 / 最近失败 / 最近板端观测）</caption>
+    <thead>
+      <tr><th>证据 ID</th><th>源</th><th>结果</th><th>说明</th><th>服务端接收</th>
+          <th>年龄 / 窗口</th><th>板端时刻</th></tr>
+    </thead>
+    <tbody id="ctxRawBody"><tr><td colspan="7">—</td></tr></tbody>
+  </table>
+
+  <table>
+    <caption>冲突样例记录（按发现时间倒序，同规则同类型 300s 内只留一条）</caption>
+    <thead>
+      <tr><th>发现时间</th><th>规则</th><th>规则版本</th><th>类型</th><th>说明</th>
+          <th>当前判据</th><th>证据</th></tr>
+    </thead>
+    <tbody id="ctxConflictHistoryBody"><tr><td colspan="7">—</td></tr></tbody>
   </table>
 </section>
 
