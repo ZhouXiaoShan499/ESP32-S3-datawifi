@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -72,6 +73,10 @@ sys.path.insert(0, _HERE)
 BASE = "http://127.0.0.1:8012"
 DEV = "esp32s3-eye-ui"
 PROFILE = os.path.join(os.environ.get("TEMP", "."), "edge-e2e-ui-check")
+# profile 里上一轮的 HTTP 启发式缓存会在新鲜度窗口内直接喂旧 app.js（连复验都不发），
+# no-store 只约束新响应、管不到已缓存副本。启动时清一次缓存，保证本轮 DOM 出自本轮静态资源。
+for _sub in ("Default/Cache", "Default/Code Cache", "Default/GPUCache"):
+    shutil.rmtree(os.path.join(PROFILE, *_sub.split("/")), ignore_errors=True)
 
 PASSED = []
 
@@ -117,7 +122,9 @@ def post_jpeg(path, data):
     """POST 原始字节：/api/v1/photos 的 body 就是 JPEG 本身（不是 JSON）。"""
     req = urllib.request.Request(BASE + path, data=data, method="POST",
                                  headers={"Content-Type": "image/jpeg"})
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    # 与板端 PHOTO_HTTP_TIMEOUT_MS 同档：首张照片含 TorchScript 冷加载（实测 ~4 s，
+    # 慢机器/杀毒扫描时更久），5 s 会把冷启动误判成上传失败。
+    with urllib.request.urlopen(req, timeout=20) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
@@ -571,10 +578,41 @@ def main_run():
     # 断言只要求「这一行被渲染出来」，不要求某个具体标签。
     check("vision table lists the new photo", ("#%d" % photo_id) in vtable, vtable[:200])
 
-    # 18) 删除：DELETE 后画廊回到空态、计数归零（服务端同时删库行与磁盘文件）
+    # 17'') 失效历史：把这张照片倒推过硬上限 → 清理只删 JPEG，库行转墓碑。
+    #       画廊必须留灰色「已失效」占位卡片与「彻底删除」，而不是假装照片没存在过。
+    conn = sqlite3.connect(_DB)
+    try:
+        conn.execute("UPDATE photos SET received_at=? WHERE id=?",
+                     (time.time() - 40 * 86400, photo_id))
+        conn.commit()
+    finally:
+        conn.close()
+    st, body = post_json("/api/v1/photos/cleanup", {})
+    check("retention purges the aged photo",
+          st == 200 and body["deleted"] == 1 and body["files_deleted"] == 1,
+          str(body)[:140])
+    try:
+        st, body = get_json("/api/v1/photos/%d" % photo_id)
+    except urllib.error.HTTPError as e:      # 失效行取图就是 404，body 里有 PURGED
+        st, body = e.code, json.loads(e.read().decode("utf-8"))
+    check("purged photo bytes return 404 PURGED",
+          st == 404 and body["code"] == "PURGED", str(body)[:140])
+    domp = dump_dom(browser, BASE + "/ui/")
+    gridp = any_text(domp, "photoGrid")
+    check("gallery keeps tombstone card",
+          ('data-photo-id="%d"' % photo_id) in gridp and "已失效" in gridp,
+          gridp[:200])
+    check("tombstone card offers permanent delete", "彻底删除" in gridp, gridp[:200])
+    check("photo info reports purged history",
+          "1 张已失效" in field(domp, "photoInfo"), field(domp, "photoInfo"))
+    vtable_p = any_text(dump_dom(browser, BASE + "/ui/#tab=vision"), "visionTableWrap")
+    check("vision tab hides purged photo", ("#%d" % photo_id) not in vtable_p,
+          vtable_p[:200])
+
+    # 18) 彻底删除：DELETE 抹掉墓碑行后画廊回到空态、计数归零（JPEG 此前已被清理删掉）
     st, body = delete_json("/api/v1/photos/%d" % photo_id)
-    check("photo deleted via API",
-          st == 200 and body["deleted"] is True and body["file_deleted"] is True,
+    check("tombstone deleted via API",
+          st == 200 and body["deleted"] is True and body["file_deleted"] is False,
           str(body)[:140])
     st, body = get_json("/api/v1/photos?device_id=" + DEV)
     check("photo list empty after delete", body["total"] == 0, str(body)[:140])
