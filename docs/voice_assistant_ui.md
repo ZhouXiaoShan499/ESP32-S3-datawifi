@@ -91,7 +91,7 @@ python server/e2e_ui_check.py
 - `test_agent.py`：24 项断言通过，含强制 keyword 模式、安全意图回退、异常输入、多轮上下文、慢 NLU
   取消、真实在飞采集请求取消与设备任务取消落库。
 - `test_receive.py`、`test_photos.py`、`test_events.py`：全部通过。
-- `e2e_ui_check.py`：110 项 UI 断言通过；除静态控件外，`?autovoice=1` 实际执行一次
+- `e2e_ui_check.py`：121 项 UI 断言通过（含照片失效墓碑卡片渲染）；除静态控件外，`?autovoice=1` 实际执行一次
   “文字输入 → Agent → 解析模式/结果气泡/耗时日志”链路。
 - 无头 Edge 截图检查：1440×1200 下语音助手分区布局完整，无横向溢出。
 

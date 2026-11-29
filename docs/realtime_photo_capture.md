@@ -407,24 +407,34 @@ round2 结论：**拍照回来了**（未做兜底时的 100% 失败 → 0 失�
 
 | 项 | 默认 | 环境变量 | 行为 |
 |----|------|----------|------|
-| 保留天数 | 7 天 | `SENSOR_PHOTO_RETENTION_DAYS` | 超过则删除该照片的库行 + 磁盘 JPEG；`0` = 关闭自动清理 |
-| 设备保底 | 10 张 | `SENSOR_PHOTO_MIN_KEEP` | 每台设备**至少**保留最近 N 张，超期也不删（画廊不会被清空） |
+| 保留天数 | 7 天 | `SENSOR_PHOTO_RETENTION_DAYS` | 超过则失效：删磁盘 JPEG，库行转 `purged_at` 墓碑留历史；`0` = 关闭自动清理 |
+| 设备保底 | 10 张 | `SENSOR_PHOTO_MIN_KEEP` | 每台设备**至少**保留最近 N 张有效照片，超期也不删（画廊不会被清空） |
+| 硬上限 | 30 天 | `SENSOR_PHOTO_MAX_AGE_DAYS` | 超过无条件失效，保底豁免不适用；`0` = 关闭 |
+| 定时间隔 | 3600 秒 | `SENSOR_PHOTO_CLEANUP_INTERVAL_S` | 常驻线程周期清理，启动时先清一次 |
 
-**触发点**（惰性清理，和 `tasks` / `events` 的超时判定同一套模式，不开后台线程）：
+**触发点**（惰性清理 + 常驻定时线程，和 `tasks` / `events` 的超时判定同一套模式）：
 
 | 路径 | 说明 |
 |------|------|
-| `GET /api/v1/photos` | 先清理再统计，`total` 不会把刚过期的照片算进去；响应带 `retention` |
-| `GET /api/v1/photos/{id}` | 刚过期的照片返回 404（而不是「元数据在、文件丢失」的 410） |
-| `GET /api/v1/health` | 汇总前清理一次，返回 `photo_retention`（策略 + 最近一次清理计数） |
+| `GET /api/v1/photos` | 先清理再统计，`total` 只数有效照片；失效墓碑仍返回（`purged` 标记）并带 `purged_total`；响应带 `retention` |
+| `GET /api/v1/photos/{id}` | 已失效的照片返回 404 `PURGED`（而不是「元数据在、文件丢失」的 410） |
+| `GET /api/v1/health` | 汇总前清理一次，返回 `photo_retention`（策略 + 最近一次清理计数）；照片计数只算有效 |
 | `POST /api/v1/photos` | 板端每传一张就顺带清一次（没人打开页面也会清） |
-| `POST /api/v1/photos/cleanup` | 手动立刻清一次，返回 `deleted` / `files_deleted` / `cleanup` |
+| `POST /api/v1/photos/cleanup` | 手动立刻清一次，返回 `deleted`（失效行数）/ `files_deleted` / `cleanup` |
+| 常驻线程 | 每 `SENSOR_PHOTO_CLEANUP_INTERVAL_S` 秒清一次，服务不开页面也定时失效 |
 
-**顺序**：先删库行并 `commit`，再删磁盘文件 —— 与 `DELETE /api/v1/photos/{id}` 一致。
-事务回滚时绝不能把仍在库里的照片文件删掉；文件删不掉只算磁盘垃圾，不让整次清理失败。
+**顺序**：先提交失效 `UPDATE`（写 `purged_at`），再删磁盘文件 —— 与 `DELETE /api/v1/photos/{id}`
+一致。事务回滚时绝不能把仍有效的照片文件删掉；文件删不掉只算磁盘垃圾，不让整次清理失败。
+
+**失效历史的边界**：墓碑行保留 id / 设备 / 任务号 / 尺寸 / 接收与失效时间，画廊显示灰色
+「已失效」占位卡片；取图、视觉推理、人工反馈、health / 设备计数都不再认它，同一
+`request_id` 失效后允许重新上传。只有 `DELETE /api/v1/photos/{id}`（页面「彻底删除」）
+才把历史行抹掉。部分唯一索引 `idx_photos_request_uq` 的谓词排除失效行。
 
 **验收**：`python server/test_photos.py` 第 23 项把一批照片的 `received_at` 倒推到保留期之外，
-断言「最旧的 3 张连库行带文件一起消失、最近 10 张（含文件）仍在、health 暴露同一份策略」。
+断言「最旧的 3 张 JPEG 消失、取图 404、最近 10 张（含文件）仍在、health 暴露同一份策略」；
+23b 断言硬上限覆盖保底豁免；23c 断言墓碑留历史（列表 `purged` / `purged_total`、
+取图/推理/反馈 404、同任务号可重传、DELETE 彻底抹掉）。
 
 ---
 
@@ -436,7 +446,7 @@ round2 结论：**拍照回来了**（未做兜底时的 100% 失败 → 0 失�
 | 服务端单元 | `python server/test_photos.py` | 参数校验、413、落盘、取图、列表/limit、404/410、camera 任务收尾、幂等、设备不匹配、capture 任务不能被照片收尾、删除、health/devices 统计、**保留期自动清理（库行+文件）**、临时目录清理 |
 | 服务端回归 | `python server/test_receive.py` | 原有采集/任务/控制链路未被破坏（同一 `tasks` 表新增 `camera` 类型不改变既有行为） |
 | 真实 HTTP | `python server/e2e_server_check.py` | 真实 uvicorn 下的上传/任务/控制链路 |
-| 界面 | `python server/e2e_ui_check.py`（需本机 Edge/Chrome，无则 SKIP） | `/ui/?autophoto=1` 建 camera 任务 → 模拟板端领取并上传 JPEG → 任务详情带 photo、画廊渲染缩略图/尺寸/删除按钮、任务卡片显示照片 → DELETE 后画廊空态与计数归零 |
+| 界面 | `python server/e2e_ui_check.py`（需本机 Edge/Chrome，无则 SKIP） | `/ui/?autophoto=1` 建 camera 任务 → 模拟板端领取并上传 JPEG → 任务详情带 photo、画廊渲染缩略图/尺寸/删除按钮、任务卡片显示照片 → 倒推超硬上限后清理：画廊留灰色「已失效」卡片与「彻底删除」、视觉 tab 隐藏该行 → DELETE 后画廊空态与计数归零 |
 
 **真机验收步骤**（需要板子，自动化脚本 `e2e_device_check.py` 目前只覆盖 IMU/任务链路）：
 
