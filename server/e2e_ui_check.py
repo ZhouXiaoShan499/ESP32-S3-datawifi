@@ -33,10 +33,16 @@ Web 界面端到端自检（可选，需要本机已安装 Edge 或 Chrome 的�
     开始/停止录音、停止任务、停止播报、清空重输与 request_id 时序日志；
     ?autovoice=1 走一次真实文字→Agent→结果气泡/耗时日志链路（不伪造麦克风）。
 
-  * 多源状态（第 10 周，最后一次 dump）：用 HTTP 模拟固件 obs_report_task 上报
+  * 多源状态（第 10 周，独立一次 dump）：用 HTTP 模拟固件 obs_report_task 上报
     network(ok) / clock(失败) 两条观测 → #tab=sources 渲染六源四态卡片（每卡带
     data-source/data-state）、四态计数、失败归因文案与板端观测流水表；
     同时断言 /api/v1/devices 字段集合没变（800ms 轮询接口不能被拖重）。
+
+  * 交互上下文（第 11 周，最后一次 dump）：再造「刚入库照片 vs 板端报摄像头失败」
+    与「板端报未对时 vs 上传带可信 epoch」两条真冲突 → #tab=context 渲染三层对照表
+    （每源一行，带原始证据 ID / 派生四态 / 交互决策 / 时间窗 / 规则号）、已知事实、
+    待确认追问、冲突与豁免四块列表，以及冲突样例留档表；顺带断言重复读取不会把
+    同一条冲突重复留档，且 /api/v1/devices 字段集合依旧没变。
 
 运行：python server/e2e_ui_check.py
   未找到浏览器时打印 [SKIP] 并以 0 退出；可用 EDGE_PATH 指定浏览器可执行文件。
@@ -892,6 +898,127 @@ def main_run():
           obs_tb[:260])
     check("observation history marks unsynced clock",
           "未对时" in obs_tb, obs_tb[:260])
+
+    # 21) 交互上下文（第 11 周）：三层对照 + 已知事实 / 待确认 / 冲突样例。
+    #     制造两条真冲突：① 刚入库照片 vs 板端报摄像头失败（C1）；
+    #     ② 板端报未对时 vs 上传带着可信 epoch（C3，第 20 节已经埋好）。
+    #     冲突判据本身由 test_context.py 覆盖，这里只验真实 HTTP + 页面渲染。
+    payload = jpeg_bytes(384, 0x99)
+    st, body = post_jpeg(
+        "/api/v1/photos?device_id=%s&w=640&h=480&ts_ms=%d"
+        % (DEV, int(time.time() * 1000)), payload)
+    check("context seed photo accepted", st == 201, str(body)[:140])
+    st, body = post_json("/api/v1/observations", {
+        "device_id": DEV, "source": "camera", "ok": False,
+        "detail": "摄像头初始化失败（OV2640 未响应）",
+        "ts_ms": int(time.time() * 1000),
+    })
+    check("context seed camera failure observation", st == 201, str(body)[:200])
+
+    st, ctx = get_json("/api/v1/context?device_id=" + DEV)
+    check("context api returns three layers",
+          st == 200 and ctx["rule_version"] == "ctx-1"
+          and len(ctx["derived"]) == 6 and len(ctx["raw"]) > 0
+          and isinstance(ctx["decisions"], list), str(ctx)[:200])
+    check("raw layer points back at concrete rows",
+          all(r["layer"] == "raw" and "#" in r["evidence_id"]
+              and r["received_at_str"] for r in ctx["raw"]),
+          str(ctx["raw"][0])[:200])
+    check("derived layer carries refs window and rule",
+          all(d["layer"] == "derived" and d["window_s"] > 0
+              and d["rule_id"] in ("R1", "R2", "R4")
+              and d["rule_version"] == "ctx-1" for d in ctx["derived"]),
+          str(ctx["derived"][0])[:200])
+    check("imu derived state links its raw evidence",
+          any(d["source"] == "imu" and d["state"] == "ok"
+              and any(x.startswith("uploads#") for x in d["evidence_refs"])
+              for d in ctx["derived"]), str(ctx["derived"])[:200])
+    ctx_conf = {c["rule_id"]: c for c in ctx["conflicts"]}
+    check("context surfaces both seeded conflicts",
+          "C1" in ctx_conf and "C3" in ctx_conf, str(list(ctx_conf)))
+    check("conflict names the later evidence instead of hiding one",
+          "更晚" in ctx_conf["C1"]["resolution"]
+          and "R2" in ctx_conf["C1"]["resolution"]
+          and len(ctx_conf["C1"]["evidence_refs"]) == 2,
+          str(ctx_conf["C1"])[:220])
+    check("known facts cover six sources plus clock trust",
+          len(ctx["known_facts"]) >= 7
+          and any(f["fact_id"] == "clock#trust" for f in ctx["known_facts"]),
+          str(len(ctx["known_facts"])))
+    check("reply separates known facts from open questions",
+          "已知事实：" in ctx["reply"] and "待确认：" in ctx["reply"]
+          and "证据互相矛盾" in ctx["reply"], ctx["reply"][:200])
+    check("pending list turns each conflict into a question",
+          any(p["pending_id"] == "conflict#C1" and p["options"]
+              for p in ctx["pending"]), str(ctx["pending"])[:200])
+
+    st, hist = get_json("/api/v1/context/conflicts?device_id=" + DEV + "&limit=5")
+    check("conflict samples are archived with rule version",
+          st == 200 and hist["total"] >= 2
+          and all(x["rule_version"] == "ctx-1" and x["detected_at_str"]
+                  and isinstance(x["evidence_refs"], list)
+                  for x in hist["conflicts"]), str(hist)[:220])
+    total_before = hist["total"]
+    st, only_c1 = get_json("/api/v1/context/conflicts?device_id=" + DEV
+                           + "&rule_id=C1")
+    check("conflict history filters by rule",
+          st == 200 and only_c1["count"] >= 1
+          and all(x["rule_id"] == "C1" for x in only_c1["conflicts"]),
+          str(only_c1)[:200])
+    for _ in range(2):
+        get_json("/api/v1/context?device_id=" + DEV)
+    st, hist2 = get_json("/api/v1/context/conflicts?device_id=" + DEV)
+    check("repeated reads do not duplicate conflict samples",
+          hist2["total"] == total_before,
+          "%s -> %s" % (total_before, hist2["total"]))
+    st, body = get_json("/api/v1/devices")
+    row = next(d for d in body["devices"] if d["device_id"] == DEV)
+    check("devices endpoint unchanged after context reads",
+          set(row) == {"device_id", "uploads", "photos", "last_seen",
+                       "pending_tasks", "periodic_paused"}, str(row)[:200])
+
+    domc = dump_dom(browser, BASE + "/ui/#tab=context")
+    check("context tab is the active panel",
+          "tab-panel active" in elem_class(domc, "panel-context"),
+          elem_class(domc, "panel-context"))
+    check("context badge flags the conflicts",
+          "条证据冲突" in field(domc, "contextBadge"), field(domc, "contextBadge"))
+    check("context panel shows the rule version",
+          any_text(domc, "ctxRuleVer") == "ctx-1", any_text(domc, "ctxRuleVer"))
+    rules = any_text(domc, "ctxRules")
+    check("context panel lists all six rules",
+          all(("R%d" % i) in rules for i in range(1, 7)), rules[:200])
+    reply = any_text(domc, "ctxReply")
+    check("context reply renders known facts and questions",
+          "已知事实：" in reply and "待确认：" in reply, reply[:200])
+    layers = tbody_html(domc, "ctxLayerBody")
+    check("three-layer table has one row per source",
+          tbody_rows(domc, "ctxLayerBody") == 6
+          and 'data-source="camera"' in layers and 'data-source="imu"' in layers,
+          layers[:240])
+    check("three-layer table links raw evidence ids",
+          "uploads#" in layers and "photos#" in layers and "窗口" in layers,
+          layers[:240])
+    facts = any_text(domc, "ctxFacts")
+    check("known facts block renders with sources and timestamps",
+          "state#imu" in facts and "clock#trust" in facts and "更新于" in facts,
+          facts[:240])
+    pending = any_text(domc, "ctxPending")
+    check("pending block renders the follow-up question",
+          "conflict#C1" in pending and "以哪条证据为准" in pending
+          and "可选回答" in pending, pending[:240])
+    conf = any_text(domc, "ctxConflicts")
+    check("conflict block renders both seeded conflicts",
+          "C1" in conf and "C3" in conf and "需判断" in conf, conf[:240])
+    raw_tb = tbody_html(domc, "ctxRawBody")
+    check("raw evidence table marks unusable board clock",
+          "observations#" in raw_tb and "未对时，不可用" in raw_tb, raw_tb[:240])
+    hist_tb = tbody_html(domc, "ctxConflictHistoryBody")
+    check("conflict history table shows archived samples",
+          "C1" in hist_tb and "ctx-1" in hist_tb
+          and "摄像头初始化失败" in hist_tb, hist_tb[:260])
+    check("context hint states per-source windows not aligned sampling",
+          "不要求设备端同时采样" in domc and "有效时间窗" in domc, "hint")
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 

@@ -32,7 +32,7 @@ jobs:
           python -m compileall -q server
           node --check server/static/app.js
 
-      # 七个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
+      # 八个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
       # 互不干扰；任何一个失败都直接让 job 红。
       - name: 接收 / 校验 / 存储 / 查询（test_receive.py）
         run: python server/test_receive.py
@@ -57,6 +57,11 @@ jobs:
       # 不装 torch（照片用最小 JPEG、语音行直接写库），只钉状态判据的契约。
       - name: 多源状态区分（test_sources.py）
         run: python server/test_sources.py
+
+      # 交互上下文：三层对照（原始观测/派生状态/交互决策）+ 已知事实与追问 +
+      # 四条冲突规则 + 规则版本留档。同样不装 torch，只钉解释口径的契约。
+      - name: 多源证据交互上下文（test_context.py）
+        run: python server/test_context.py
 
       - name: 真实网络端到端（e2e_server_check.py，自起 uvicorn 子进程）
         run: python server/e2e_server_check.py
