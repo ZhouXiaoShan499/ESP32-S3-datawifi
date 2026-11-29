@@ -298,7 +298,7 @@ EVENT_ACTION_TO_STATUS = {
     "cancel": EVENT_STATUS_CANCELLED,
     "confirm": EVENT_STATUS_COMPLETED,
 }
-EVENT_DEFAULT_KIND = "alert"      # 触发语义：当前只有一种「呼叫/求助」型事件
+EVENT_DEFAULT_KIND = "alert"      # 板端按键触发的默认类型（视觉询问另有 vision_* 类型）
 EVENT_MAX_KIND_LEN = 32
 EVENT_MAX_NOTE_LEN = 200
 EVENT_DEFAULT_LIMIT = 20          # GET /api/v1/events 默认返回条数
@@ -306,6 +306,60 @@ EVENT_MAX_LIMIT = 200
 # 事件有效期：超过即惰性判为过期（板端掉电/断网后不会永远挂在「待处理」）。
 # 与 tasks 的惰性超时同一哲学，不引入后台线程。
 EVENT_DEFAULT_TTL_S = float(os.environ.get("SENSOR_EVENT_TTL_S", "300"))
+
+# ---------------------------------------------------------------------------
+# 第 9 周：视觉事件 → 主动询问
+#
+# 第 8 周把推理结果变成了「可理解反馈」，但反馈是被动的：人不打开视觉 tab 就
+# 永远不知道镜头被挡住了。这里让服务端在判出问题时**主动登记一条询问**，
+# 复用上面那条已经跑通的闭环（pending → confirm/cancel → 终态），不再造第二套
+# 状态机 —— 询问就是一条 kind=vision_* 的 event，因此 TTL 过期、幂等响应、
+# 板端/Web 共用 respond 接口这些性质全部自动继承。
+#
+#   确认（confirm）→ completed，并顺手建一条 kind=camera 重拍任务
+#   忽略（cancel） → cancelled，什么都不做
+#   无人处理       → 超过 TTL 惰性判 expired（与板端按键事件同一口径）
+#
+# 冷却与去重是必需的：镜头被挡住时板端每 30 s 拍一张，不做抑制就会每张照片
+# 刷一条询问。两道闸门（见 _ask_vision_inquiry）：
+#   1) 同设备同类型已有未终态询问 → 不再新建（人还没回答，别催）
+#   2) 距上一条同类型询问不足冷却秒数 → 不再新建（问题持续时按节拍重问）
+EVENT_KIND_CN = {
+    EVENT_DEFAULT_KIND: "按键呼叫",
+    "vision_blocked": "镜头被遮挡",
+    "vision_degraded": "画面不可用",
+    "vision_unknown": "画面未知",
+    "vision_low": "把握不足",
+}
+VISION_INQUIRY_PREFIX = "vision_"
+# 查询用精确 IN 列表而不是 LIKE 'vision_%'：LIKE 里的 '_' 是单字符通配符，
+# 用它做前缀匹配会顺带命中 visionX 之类将来可能出现的其它类型。
+VISION_INQUIRY_KINDS = tuple(k for k in EVENT_KIND_CN
+                             if k.startswith(VISION_INQUIRY_PREFIX))
+# 询问来源固定填 camera：events.source 语义是「数据源」，与 photos/live 同源，
+# 第 10 周的按来源状态视图也据此把询问归到摄像头这一源。
+VISION_INQUIRY_SOURCE = "camera"
+VISION_INQUIRY_COOLDOWN_S = float(
+    os.environ.get("SENSOR_VISION_INQUIRY_COOLDOWN_S", "120"))
+VISION_INQUIRY_ENABLED = os.environ.get("SENSOR_VISION_INQUIRY", "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+
+
+def _vision_inquiry_kind(label, decision):
+    """推理结论 → 询问类型；返回 None 表示这张照片不需要问人。
+
+    label 优先于 decision：内容判断（被遮挡）比把握档位更有行动意义，
+    所以「低分 + blocked」仍归 vision_blocked，而不是 vision_low。
+    推理失败（error 非空、label/decision 皆空）不在这里询问 —— 那是服务端
+    能力问题，让人「确认重拍」也修不好缺模型，它由 vision_results.error 承担。
+    """
+    if label in ("blocked", "degraded"):
+        return VISION_INQUIRY_PREFIX + label
+    if decision == "rejected" or not label:
+        return VISION_INQUIRY_PREFIX + "unknown"
+    if decision == "low":
+        return VISION_INQUIRY_PREFIX + "low"
+    return None
 
 
 @asynccontextmanager
@@ -538,6 +592,21 @@ def _migrate_tasks_columns(conn):
     )
 
 
+def _migrate_events_columns(conn):
+    """老库补列：events.photo_id（第 9 周视觉询问要指回具体照片）。
+
+    同 _migrate_tasks_columns：CREATE TABLE IF NOT EXISTS 不给已存在的表加字段。
+    历史按键事件 photo_id 为 NULL，渲染时按「无关联照片」处理。
+    """
+    cols = _table_columns(conn, "events")
+    if "photo_id" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN photo_id INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_device_kind"
+        " ON events (device_id, kind, created_at)"
+    )
+
+
 def _migrate_photos_index(conn):
     """把 photos.request_id 加固成「部分唯一索引」，与 uploads 侧对齐。
 
@@ -698,12 +767,16 @@ def init_db():
                     closed_at      REAL,               -- 进入终态的时刻(epoch s)
                     expires_at     REAL NOT NULL,      -- 超过即惰性判 expired
                     ip             TEXT,
-                    note           TEXT
+                    note           TEXT,
+                    photo_id       INTEGER             -- 视觉询问指向的照片（按键事件为 NULL）
                 );
                 CREATE INDEX IF NOT EXISTS idx_events_device_time
                     ON events (device_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_events_status
                     ON events (status, created_at);
+                -- 冷却/去重要按「同设备同类型最近一条」查，见 _ask_vision_inquiry。
+                CREATE INDEX IF NOT EXISTS idx_events_device_kind
+                    ON events (device_id, kind, created_at);
                 -- 板端语音：一行 = 一次上传。音频文件放 server/data/voice/，
                 -- 库里只存元数据 + 识别文字（同 photos：BLOB 会让备份/查询变重）。
                 -- request_id 唯一：板端重试上传同一段录音不会产生两行。
@@ -763,6 +836,7 @@ def init_db():
             )
             _migrate_uploads_columns(conn)
             _migrate_tasks_columns(conn)
+            _migrate_events_columns(conn)
             _migrate_photos_purged(conn)
             _migrate_photos_index(conn)
             conn.commit()
@@ -1537,6 +1611,11 @@ def _event_view(row):
     for key in ("created_at", "responded_at", "closed_at", "expires_at"):
         ev[f"{key}_str"] = _fmt_time(ev.get(key))
     ev["ttl_left_s"] = round(ev["expires_at"] - time.time(), 1)
+    # 第 9 周：视觉询问与板端按键事件共用这张表，页面靠这两个字段区分话术与按钮
+    ev["kind_cn"] = EVENT_KIND_CN.get(ev.get("kind"), ev.get("kind"))
+    ev["is_vision"] = str(ev.get("kind") or "").startswith(VISION_INQUIRY_PREFIX)
+    ev["photo_url"] = (f"/api/v1/photos/{ev['photo_id']}"
+                       if ev.get("photo_id") else None)
     return ev
 
 
@@ -2176,15 +2255,17 @@ def delete_photo(photo_id: str):
 
 
 # ---------------------------------------------------------------------------
-# 视觉推理路由（第 8 周：把视觉结果变成可理解、可纠正、可统计的反馈）
+# 视觉推理路由（第 8 周：把视觉结果变成可理解、可纠正、可统计的反馈；
+#               第 9 周：判出问题就主动登记询问，人确认后才重拍）
 #
 #   POST /api/v1/vision/analyze                        补跑推理（单张 / 某设备最新一张）
 #   GET  /api/v1/vision/status                         模型就绪状态与阈值
 #   GET  /api/v1/vision/results                        结果列表（按 decision/label 过滤）
-#   GET  /api/v1/vision/results/{photo_id}             单张结果 + 人工反馈
+#   GET  /api/v1/vision/results/{photo_id}             单张结果 + 人工反馈 + 询问
 #   POST /api/v1/vision/results/{photo_id}/feedback    人工纠正（幂等 UPSERT）
 #   POST /api/v1/vision/recapture                      低分/遮挡 → 建 camera 任务重拍
-#   GET  /api/v1/vision/summary                        四类计数 + 混淆矩阵 + 高分误判率
+#   GET  /api/v1/vision/inquiries                      主动询问队列（vision_* 事件 + 判定）
+#   GET  /api/v1/vision/summary                        四类计数 + 混淆矩阵 + 高分误判率 + 询问收口
 #
 # 设计口径（与 docs/vision_week8.md 一致）：
 #   · decision 只表示**置信档位**（ok/low/rejected），label 才是内容判断；
@@ -2252,6 +2333,25 @@ def _vision_view(row, feedback=None):
     return data
 
 
+def _inquiries_by_photo(conn, photo_ids):
+    """批量取每张照片最新一条主动询问，返回 {photo_id: 事件视图}。
+
+    与人工反馈同样一次查回来，避免列表页 N+1。同一张照片可能因冷却期已过被问过
+    多次，只留最新那条 —— 页面要回答的是「现在还有没有人在等答案」。
+    """
+    if not photo_ids:
+        return {}
+    marks = ",".join("?" * len(photo_ids))
+    kinds = ",".join("?" * len(VISION_INQUIRY_KINDS))
+    out = {}
+    for row in conn.execute(
+            "SELECT * FROM events WHERE photo_id IN (%s) AND kind IN (%s)"
+            " ORDER BY created_at DESC" % (marks, kinds),
+            list(photo_ids) + list(VISION_INQUIRY_KINDS)):
+        out.setdefault(row["photo_id"], _event_view(row))
+    return out
+
+
 def _vision_write_result(conn, photo_id, device_id, payload, error=None):
     """把一次推理（或一次失败）落到 vision_results。同一张照片只留最新结论。"""
     now = time.time()
@@ -2287,11 +2387,84 @@ def _vision_write_result(conn, photo_id, device_id, payload, error=None):
     )
 
 
+def _vision_inquiry_text(result, kind):
+    """询问正文：类型 + 模型那句人话 + 两个可选动作。前后端口径只此一份。"""
+    fb = None
+    if vision_describe is not None:
+        try:
+            fb = vision_describe(result["decision"] or "rejected",
+                                 result["label"], result["score"] or 0.0)
+        except Exception:                           # noqa: BLE001
+            fb = None
+    head = EVENT_KIND_CN.get(kind, kind)
+    body = (fb or {}).get("text") or "模型判出画面异常"
+    return f"{head}：{body}。确认并重拍，还是忽略？"[:EVENT_MAX_NOTE_LEN]
+
+
+def _ask_vision_inquiry(photo_id, device_id, result, device_ts_ms=None):
+    """判出不可用/未知/把握不足时主动登记一条询问；返回事件视图，被抑制则 None。
+
+    两道抑制闸门（见文件头「第 9 周」注释）：同类型已有未终态询问 → 不催；
+    距上一条同类型不足冷却秒数 → 不重问。先做惰性过期再判，否则一条早已
+    expired 的旧询问会被当成「还开着」，问题持续时就永远不再问第二次。
+
+    调用方负责吞异常：询问是推理之后的附加动作，绝不能让它把一次成功的
+    推理（乃至一次成功的照片上传）变成 500。
+    """
+    if not VISION_INQUIRY_ENABLED:
+        return None
+    # 推理本身失败（缺 torch / 模型缺失 / JPEG 解不开）不询问：那是服务端能力问题，
+    # 让人「确认重拍」也修不好，而且它会让**每一张**照片都变成 rejected，
+    # 一旦放行就会把询问队列刷爆。失败原因由 vision_results.error 承担。
+    if result["error"]:
+        return None
+    kind = _vision_inquiry_kind(result["label"], result["decision"])
+    if kind is None:
+        return None
+
+    now = time.time()
+    conn = _connect()
+    try:
+        _expire_stale_events(conn, device_id)
+        prev = conn.execute(
+            "SELECT status, created_at FROM events"
+            " WHERE device_id=? AND kind=? ORDER BY created_at DESC LIMIT 1",
+            (device_id, kind),
+        ).fetchone()
+        if prev is not None:
+            if prev["status"] not in EVENT_TERMINAL_STATES:
+                conn.commit()
+                return None
+            if now - prev["created_at"] < VISION_INQUIRY_COOLDOWN_S:
+                conn.commit()
+                return None
+        request_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO events (request_id, device_id, source, kind, status,"
+            " created_at, device_ts_ms, expires_at, ip, note, photo_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (request_id, device_id, VISION_INQUIRY_SOURCE, kind,
+             EVENT_STATUS_PENDING, now,
+             device_ts_ms if device_ts_ms and device_ts_ms >= EPOCH_SANE_MS else None,
+             now + EVENT_DEFAULT_TTL_S, None,
+             _vision_inquiry_text(result, kind), int(photo_id)),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM events WHERE request_id=?",
+                           (request_id,)).fetchone()
+    finally:
+        conn.close()
+    print(f"[sensor-server] vision: 主动询问 {kind} device={device_id} photo={photo_id}")
+    return _event_view(row)
+
+
 def analyze_photo(photo_id, jpeg=None):
     """对一张已入库照片跑推理并落库；返回结果视图（失败也返回，error 非空）。
 
     jpeg 为 None 时从磁盘读。调用方（store_photo）刚写完文件，直接传字节可以
     省一次读盘，也避免"文件刚 replace 完、读到的却是旧 inode"这类边角问题。
+
+    第 9 周：推理之后顺手判一次「要不要主动问人」，结果挂在视图的 inquiry 上。
     """
     conn = _connect()
     try:
@@ -2323,7 +2496,14 @@ def analyze_photo(photo_id, jpeg=None):
                           (int(photo_id),)).fetchone()
     finally:
         conn.close()
-    return _vision_view(row, fb)
+    view = _vision_view(row, fb)
+    try:
+        view["inquiry"] = _ask_vision_inquiry(int(photo_id), photo["device_id"],
+                                              row, photo["ts_ms"])
+    except Exception as e:                          # noqa: BLE001 - 询问失败不拖累推理
+        print(f"[sensor-server] vision: photo {photo_id} 询问登记跳过: {e}")
+        view["inquiry"] = None
+    return view
 
 
 @app.get("/api/v1/vision/status")
@@ -2440,19 +2620,25 @@ def vision_results(request: Request):
             "SELECT COUNT(*) FROM vision_results r JOIN photos p ON p.id = r.photo_id AND p.purged_at IS NULL"
             + sql_where, args).fetchone()[0]
         fbs = {}
+        inqs = {}
         if rows:
             ids = [r["photo_id"] for r in rows]
             for fb in conn.execute(
                     "SELECT * FROM vision_feedback WHERE photo_id IN (%s)"
                     % ",".join("?" * len(ids)), ids):
                 fbs[fb["photo_id"]] = fb
+            inqs = _inquiries_by_photo(conn, ids)
     finally:
         conn.close()
+    results = []
+    for r in rows:
+        view = _vision_view(r, fbs.get(r["photo_id"]))
+        view["inquiry"] = inqs.get(r["photo_id"])
+        results.append(view)
     return JSONResponse(status_code=200,
                         content={"code": "OK", "ok": True, "count": len(rows),
                                  "total": total, "policy": vision_policy(),
-                                 "results": [_vision_view(r, fbs.get(r["photo_id"]))
-                                             for r in rows]})
+                                 "results": results})
 
 
 @app.get("/api/v1/vision/results/{photo_id}")
@@ -2469,6 +2655,9 @@ def vision_result_detail(photo_id: str):
                           (int(photo_id),)).fetchone()
         ph = conn.execute("SELECT purged_at FROM photos WHERE id=?",
                           (int(photo_id),)).fetchone()
+        _expire_stale_events(conn)
+        conn.commit()
+        inq = _inquiries_by_photo(conn, [int(photo_id)]).get(int(photo_id))
     finally:
         conn.close()
     if row is None:
@@ -2479,9 +2668,10 @@ def vision_result_detail(photo_id: str):
         return JSONResponse(status_code=404,
                             content={"code": "PURGED", "ok": False,
                                      "error": f"photo {photo_id} 已失效，推理结果不再对外"})
+    view = _vision_view(row, fb)
+    view["inquiry"] = inq
     return JSONResponse(status_code=200,
-                        content={"code": "OK", "ok": True,
-                                 "result": _vision_view(row, fb)})
+                        content={"code": "OK", "ok": True, "result": view})
 
 
 @app.post("/api/v1/vision/results/{photo_id}/feedback")
@@ -2560,6 +2750,36 @@ async def vision_feedback(photo_id: str, request: Request):
                                  "result": _vision_view(row, fb)})
 
 
+def _create_recapture_task(device_id):
+    """建一条 kind=camera 重拍任务，返回 tasks 行；校验失败抛 ValueError。
+
+    两个入口共用：POST /vision/recapture（人点「重新采集」）与
+    POST /events/respond 的 confirm（人回答主动询问「确认并重拍」）。
+    走的是板端同一条拍照链路，所以重拍完会自动再跑一次推理。
+    """
+    ok, result = validate_task_request({"device_id": device_id, "kind": "camera"})
+    if not ok:
+        raise ValueError(result)
+    request_id = uuid.uuid4().hex
+    now = time.time()
+    conn = _connect()
+    try:
+        _expire_stale_tasks(conn, result["device_id"])
+        conn.execute(
+            "INSERT INTO tasks (request_id, device_id, source, unit, sample_rate_hz,"
+            " sample_count, trigger, kind, duration_s, status, created_at, expires_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (request_id, result["device_id"], result["source"], result["unit"],
+             result["sample_rate_hz"], result["sample_count"], "manual",
+             result["kind"], result["duration_s"], "submitted", now,
+             now + result["timeout_s"]))
+        conn.commit()
+        return conn.execute("SELECT * FROM tasks WHERE request_id=?",
+                            (request_id,)).fetchone()
+    finally:
+        conn.close()
+
+
 @app.post("/api/v1/vision/recapture")
 async def vision_recapture(request: Request):
     """对一张不理想的照片发起重拍：建 kind=camera 任务，走的是同一条拍照链路。"""
@@ -2593,34 +2813,87 @@ async def vision_recapture(request: Request):
                                      "error": f"photo {photo_id} was purged;"
                                               " recapture a new one instead"})
 
-    ok, result = validate_task_request({"device_id": photo["device_id"],
-                                        "kind": "camera"})
-    if not ok:
-        return JSONResponse(status_code=400,
-                            content={"code": "INVALID", "ok": False, "error": result})
-    request_id = uuid.uuid4().hex
-    now = time.time()
-    conn = _connect()
     try:
-        _expire_stale_tasks(conn, result["device_id"])
-        conn.execute(
-            "INSERT INTO tasks (request_id, device_id, source, unit, sample_rate_hz,"
-            " sample_count, trigger, kind, duration_s, status, created_at, expires_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (request_id, result["device_id"], result["source"], result["unit"],
-             result["sample_rate_hz"], result["sample_count"], "manual",
-             result["kind"], result["duration_s"], "submitted", now,
-             now + result["timeout_s"]))
-        conn.commit()
-        task = conn.execute("SELECT * FROM tasks WHERE request_id=?",
-                            (request_id,)).fetchone()
-    finally:
-        conn.close()
-    print(f"[sensor-server] vision: recapture for photo {photo_id} -> task {request_id}")
+        task = _create_recapture_task(photo["device_id"])
+    except ValueError as e:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False, "error": str(e)})
+    print(f"[sensor-server] vision: recapture for photo {photo_id}"
+          f" -> task {task['request_id']}")
     return JSONResponse(status_code=201,
                         content={"code": "OK", "ok": True,
                                  "photo_id": int(photo_id),
                                  "task": _task_view(task)})
+
+
+@app.get("/api/v1/vision/inquiries")
+def vision_inquiries(request: Request):
+    """主动询问队列（第 9 周）—— 视觉判出问题后服务端登记、等人确认/忽略。
+
+    ?device_id=…  只看某台设备；?active=1 只看未终态；?limit=n（1-200，默认 20）
+
+    每条询问都带回它指向的照片与当时的推理结论，页面不用再查一次 /vision/results。
+    询问本体就是 events 行，所以响应/过期/幂等全部走已有的 /events/respond 与惰性
+    过期，这里只负责「筛出 vision_* 并补上视觉上下文」。
+    """
+    device_id = (request.query_params.get("device_id") or "").strip()
+    try:
+        limit = int(request.query_params.get("limit", EVENT_DEFAULT_LIMIT))
+    except (TypeError, ValueError):
+        limit = EVENT_DEFAULT_LIMIT
+    limit = max(1, min(EVENT_MAX_LIMIT, limit))
+    only_active = (request.query_params.get("active") or "").strip() in ("1", "true", "yes")
+
+    sql = ("SELECT * FROM events WHERE kind IN (%s)"
+           % ",".join("?" * len(VISION_INQUIRY_KINDS)))
+    args = list(VISION_INQUIRY_KINDS)
+    if device_id:
+        sql += " AND device_id=?"
+        args.append(device_id)
+    if only_active:
+        sql += " AND status IN ('pending','ack')"
+    sql += " ORDER BY created_at DESC LIMIT ?"
+    args.append(limit)
+
+    conn = _connect()
+    try:
+        _expire_stale_events(conn, device_id or None)
+        conn.commit()
+        rows = conn.execute(sql, args).fetchall()
+        ctx = {}
+        if rows:
+            ids = [r["photo_id"] for r in rows if r["photo_id"]]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                for v in conn.execute(
+                        "SELECT r.photo_id, r.label, r.decision, r.score, r.error,"
+                        " p.purged_at FROM vision_results r"
+                        " JOIN photos p ON p.id=r.photo_id"
+                        " WHERE r.photo_id IN (%s)" % marks, ids):
+                    ctx[v["photo_id"]] = v
+    finally:
+        conn.close()
+
+    inquiries = []
+    for r in rows:
+        ev = _event_view(r)
+        v = ctx.get(r["photo_id"])
+        ev["label"] = v["label"] if v else None
+        ev["label_text"] = _vision_label_text(v["label"]) if v else None
+        ev["decision"] = v["decision"] if v else None
+        ev["score_pct"] = int(round((v["score"] or 0) * 100)) if v else None
+        ev["photo_purged"] = bool(v["purged_at"]) if v else None
+        inquiries.append(ev)
+    return JSONResponse(
+        status_code=200,
+        content={"code": "OK", "ok": True, "count": len(inquiries),
+                 "pending": sum(1 for e in inquiries
+                                if e["status"] == EVENT_STATUS_PENDING),
+                 "enabled": VISION_INQUIRY_ENABLED,
+                 "cooldown_s": VISION_INQUIRY_COOLDOWN_S,
+                 "ttl_s": EVENT_DEFAULT_TTL_S,
+                 "inquiries": inquiries},
+    )
 
 
 @app.get("/api/v1/vision/summary")
@@ -2651,6 +2924,17 @@ def vision_summary(request: Request):
             " f.corrected_label FROM vision_results r"
             " JOIN photos p ON p.id=r.photo_id AND p.purged_at IS NULL"
             " JOIN vision_feedback f ON f.photo_id=r.photo_id" + where, args).fetchall()
+
+        # 第 9 周：主动询问的收口情况（确认 / 忽略 / 无人处理各多少）。
+        # 先惰性过期再统计，否则口径会和 /vision/inquiries 打架。
+        _expire_stale_events(conn, device_id or None)
+        conn.commit()
+        inq_rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM events WHERE kind IN (%s)%s"
+            " GROUP BY status"
+            % (",".join("?" * len(VISION_INQUIRY_KINDS)),
+               " AND device_id=?" if device_id else ""),
+            list(VISION_INQUIRY_KINDS) + ([device_id] if device_id else [])).fetchall()
     finally:
         conn.close()
 
@@ -2679,6 +2963,7 @@ def vision_summary(request: Request):
         confusion.setdefault(pred, {})
         confusion[pred][truth] = confusion[pred].get(truth, 0) + 1
 
+    inq_by_status = {r["status"]: r["n"] for r in inq_rows}
     return JSONResponse(status_code=200, content={
         "code": "OK", "ok": True, "device_id": device_id or None,
         "policy": vision_policy(),
@@ -2693,6 +2978,16 @@ def vision_summary(request: Request):
             "wrong_rate": round(high_wrong / len(high), 4) if high else None,
         },
         "confusion": confusion,
+        "inquiries": {
+            "total": sum(inq_by_status.values()),
+            "by_status": {s: inq_by_status.get(s, 0) for s in EVENT_STATUSES},
+            "pending": inq_by_status.get(EVENT_STATUS_PENDING, 0),
+            "confirmed": inq_by_status.get(EVENT_STATUS_COMPLETED, 0),
+            "ignored": inq_by_status.get(EVENT_STATUS_CANCELLED, 0),
+            "unanswered": inq_by_status.get(EVENT_STATUS_EXPIRED, 0),
+            "enabled": VISION_INQUIRY_ENABLED,
+            "cooldown_s": VISION_INQUIRY_COOLDOWN_S,
+        },
     })
 
 
@@ -3663,10 +3958,22 @@ async def respond_event(request: Request):
     finally:
         conn.close()
 
+    # 第 9 周：回答主动询问「确认」= 确认并重拍。只有 vision_* 询问才附带建任务，
+    # 板端按键事件的 confirm 语义不变（仍只是「我这边结束了」）。
+    # 刻意放在 events 连接关闭之后：重拍任务自己开连接写库，不与本次响应抢写锁。
+    recapture = None
+    if (target == EVENT_STATUS_COMPLETED
+            and str(row["kind"] or "").startswith(VISION_INQUIRY_PREFIX)):
+        try:
+            recapture = _task_view(_create_recapture_task(row["device_id"]))
+        except (ValueError, sqlite3.Error) as e:
+            # 询问已收口，重拍建失败不该把响应变成 500：原因带回页面即可。
+            print(f"[sensor-server] vision: 询问 {request_id} 确认后建重拍任务失败: {e}")
+
     return JSONResponse(
         status_code=200,
         content={"code": "OK", "ok": True, "idempotent": False,
-                 "event": _event_view(row)},
+                 "event": _event_view(row), "recapture_task": recapture},
     )
 
 
@@ -3735,6 +4042,7 @@ def list_events(request: Request):
 
     ?device_id=…  只看某台设备；?limit=n（1-200，默认 20）
     ?active=1     只看未终态的（待处理/已回应），用于页面顶部「有事件待处理」提示
+    ?kind=…       只看某一类型（alert=板端按键，vision_*=视觉主动询问）
     """
     device_id = (request.query_params.get("device_id") or "").strip()
     try:
@@ -3744,12 +4052,16 @@ def list_events(request: Request):
     limit = max(1, min(EVENT_MAX_LIMIT, limit))
 
     only_active = (request.query_params.get("active") or "").strip() in ("1", "true", "yes")
+    kind = (request.query_params.get("kind") or "").strip()[:EVENT_MAX_KIND_LEN]
 
     sql = "SELECT * FROM events WHERE 1=1"
     args = []
     if device_id:
         sql += " AND device_id = ?"
         args.append(device_id)
+    if kind:
+        sql += " AND kind = ?"
+        args.append(kind)
     if only_active:
         sql += " AND status IN ('pending','ack')"
     sql += " ORDER BY created_at DESC LIMIT ?"

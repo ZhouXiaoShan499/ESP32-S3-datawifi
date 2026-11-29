@@ -292,6 +292,25 @@
   .vision-chip.low { background: #fff8c5; color: #9a6700; border-color: #eed888; }
   .vision-chip.rejected { background: #eaeef2; color: #57606a; border-color: #d0d7de; }
   .vision-chip.blocked { background: #ffebe9; color: #cf222e; border-color: #ffcecb; }
+  /* 第 9 周：主动询问队列。一条询问 = 缩略图 + 一句人话 + 确认/忽略两个动作 */
+  .vision-asks { display: flex; flex-direction: column; gap: 8px; }
+  .vision-ask {
+    display: flex; gap: 10px; align-items: flex-start;
+    border: 1px solid var(--border); border-left: 3px solid var(--warn);
+    border-radius: 6px; padding: 8px 10px;
+  }
+  .vision-ask.pending { border-left-color: var(--err); }
+  .vision-ask.closed { border-left-color: var(--muted); opacity: .72; }
+  .vision-ask img {
+    width: 72px; height: 54px; object-fit: cover; border-radius: 4px;
+    background: #eaeef2; cursor: pointer; flex: none;
+  }
+  .vision-ask-body { flex: 1 1 auto; min-width: 0; }
+  .vision-ask-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .vision-ask-text { margin: 4px 0 0; font-size: var(--fs-xs); color: var(--text); }
+  .vision-ask-meta { margin: 3px 0 0; font-size: var(--fs-xs); color: var(--muted); }
+  .vision-ask-actions { display: flex; gap: 6px; margin-top: 6px; }
+  .vision-ask-actions button { padding: 2px 10px; font-size: var(--fs-xs); }
   /* 画廊缩略图右上角的判定角标 */
   .photo-card { position: relative; }
   .photo-card .vision-badge {
@@ -472,7 +491,7 @@
 <div id="panel-event" class="tab-panel" role="tabpanel" aria-labelledby="tab-event">
 
 <section id="eventCard" class="card">
-  <h2>闭环事件（板端按键触发）<span id="eventBadge" class="badge off">无事件</span></h2>
+  <h2>闭环事件（板端按键 / 视觉主动询问）<span id="eventBadge" class="badge off">无事件</span></h2>
   <div class="grid">
     <div class="kv"><span class="k">最新 request_id</span><span class="v" id="eventRid">—</span></div>
     <div class="kv"><span class="k">事件状态</span><span class="v" id="eventStatus">—</span></div>
@@ -496,7 +515,11 @@
     接口：板端 <code>POST /api/v1/events/trigger</code>、
     <code>POST /api/v1/events/respond</code>、
     <code>GET /api/v1/events/status</code>；本页读 <code>GET /api/v1/events</code>。
-    <b>request_id 由板端生成</b>，所以本地反馈不等网络，重试也只会命中同一条事件。
+    <b>request_id 由板端生成</b>，所以本地反馈不等网络，重试也只会命中同一条事件。<br>
+    <b>第 9 周起这张表还装视觉主动询问</b>（<code>kind=vision_*</code>，由服务端登记、
+    request_id 服务端生成）。选中一条询问时下面三个按钮会变成
+    「受理 / 忽略 / 确认并重拍」，走的仍是同一条 <code>/events/respond</code>；
+    询问队列与照片上下文在「视觉」tab 的<b>主动询问</b>卡片里。
   </p>
   <table>
     <caption>最近 8 条事件流水（<code>/api/v1/events?limit=8</code>，按触发时间倒序）</caption>
@@ -671,6 +694,37 @@
 
 <!-- ===================== 分区：视觉结果（推理 → 可理解反馈） ===================== -->
 <div id="panel-vision" class="tab-panel" role="tabpanel" aria-labelledby="tab-vision">
+
+<!-- 第 9 周：视觉事件 → 主动询问。放在结果表之前，因为它是这个 tab 里唯一
+     「需要人立刻做决定」的部分；结果表是事后复核，优先级更低。 -->
+<section id="visionAskCard" class="card">
+  <h2>主动询问（视觉判出问题即登记）<span id="visionAskBadge" class="badge off">无询问</span></h2>
+  <div id="visionAskPolicy" class="vision-summary">—（正在读取询问策略…）</div>
+  <div id="visionAskList" class="vision-asks">
+    <div class="photo-empty">—（还没有主动询问）</div>
+  </div>
+  <p class="hint">
+    第 8 周的反馈是<b>被动</b>的：人不打开这个 tab 就不知道镜头被挡住了。第 9 周让服务端在
+    判出<b>遮挡 / 不可用 / 未知 / 把握不足</b>时主动登记一条询问，走的是与板端按键
+    <b>同一条闭环</b>（<code>events</code> 表，<code>kind=vision_*</code>）：<br>
+    <b>确认并重拍</b>（<code>confirm</code>）→ 询问收口为「已完成」，并顺手建一条
+    <code>kind=camera</code> 任务，板端拍完上传会自动再推理一次；
+    <b>忽略</b>（<code>cancel</code>）→ 收口为「已取消」，什么都不做；
+    <b>无人处理</b> → 超过有效期惰性判「已过期」。<br>
+    两道抑制闸门避免刷屏：同设备同类型<b>已有未终态询问就不再催</b>；
+    距上一条同类型不足<b>冷却秒数</b>就不重问（问题持续时按节拍重问）。
+    接口：<code>GET /api/v1/vision/inquiries</code>、
+    <code>POST /api/v1/events/respond</code>。<b>推理失败不询问</b>——那是服务端能力问题，
+    让人重拍也修不好缺模型。
+  </p>
+  <table>
+    <caption>最近 8 条询问流水（按登记时间倒序）</caption>
+    <thead>
+      <tr><th>登记时间</th><th>类型</th><th>照片</th><th>状态</th><th>回应</th><th>收口时间</th></tr>
+    </thead>
+    <tbody id="visionAskHistoryBody"><tr><td colspan="6">—</td></tr></tbody>
+  </table>
+</section>
 
 <section class="card">
   <h2>视觉推理结果<span id="visionBadge" class="badge off">未启用</span>

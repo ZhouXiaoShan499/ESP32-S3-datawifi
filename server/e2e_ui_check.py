@@ -21,6 +21,9 @@ Web 界面端到端自检（可选，需要本机已安装 Edge 或 Chrome 的�
     （第七/八/九次 dump）
   * 视觉推理：「视觉」tab 深链直达（/ui/#tab=vision）能渲染汇总条、四类样例按钮、
     模型/后端信息行，并把那条照片列进结果表（第十次 dump）
+  * 主动询问：同一 tab 里的询问卡片渲染待处理的 vision_blocked 询问（策略行给出冷却/
+    有效期、结果表多出「询问」列），Web 确认后服务端下发 camera 重拍任务、卡片转终态
+    但保留记录（第十一/十二次 dump）
 
   * 数据采集历史（第 12/13 次 dump）：#tab=history 列出 uploads 表每一批（批号 / 点数 /
     触发方式 / request_id / 来源），?upload=<批号> 深链展开该批的全部原始样本 + 波形 +
@@ -581,6 +584,67 @@ def main_run():
     # 这张是合成图，模型可能解不出内容而拒识 —— 拒识同样是合法结论，
     # 断言只要求「这一行被渲染出来」，不要求某个具体标签。
     check("vision table lists the new photo", ("#%d" % photo_id) in vtable, vtable[:200])
+
+    # 17''') 主动询问：视觉判出问题 → 服务端登记一条 vision_* 事件 → 页面给出
+    #        「确认并重拍 / 忽略」两个出口，确认后真的下发 camera 任务。
+    #        本机 e2e 环境没有 torch，推理必然失败，而**推理失败不询问**（那是服务端
+    #        能力问题，不是画面问题），所以这里直接把结果行改写成一条 blocked 判定并
+    #        登记询问：只验 UI 渲染与回应链路。登记/去重/冷却/过期由
+    #        test_vision_inquiry.py 用打桩推理覆盖，两边不重复。
+    ask_rid = uuid.uuid4().hex
+    conn = sqlite3.connect(_DB)
+    try:
+        conn.execute(
+            "UPDATE vision_results SET label='blocked', score=0.93, decision='ok',"
+            " scene_label=NULL, scene_score=NULL, probabilities=?, error=NULL"
+            " WHERE photo_id=?",
+            (json.dumps({"clear": 0.02, "blocked": 0.93, "degraded": 0.05}), photo_id))
+        conn.execute(
+            "INSERT INTO events (request_id, device_id, source, kind, status,"
+            " created_at, expires_at, note, photo_id)"
+            " VALUES (?,?,'camera','vision_blocked','pending',?,?,?,?)",
+            (ask_rid, DEV, time.time(), time.time() + 600,
+             "镜头被遮挡：模型判定「镜头被遮挡」（置信度 93%）。确认并重拍，还是忽略？",
+             photo_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    st, body = get_json("/api/v1/vision/inquiries?device_id=" + DEV)
+    check("inquiry api lists the pending ask",
+          st == 200 and body["pending"] == 1
+          and body["inquiries"][0]["request_id"] == ask_rid
+          and body["inquiries"][0]["photo_id"] == photo_id,
+          str(body)[:200])
+
+    doma = dump_dom(browser, BASE + "/ui/#tab=vision")
+    check("vision ask badge flags the pending inquiry",
+          "1 条待处理" in field(doma, "visionAskBadge"), field(doma, "visionAskBadge"))
+    ask_policy = any_text(doma, "visionAskPolicy")
+    check("vision ask policy states cooldown and ttl",
+          "冷却" in ask_policy and "有效期" in ask_policy and "待处理" in ask_policy,
+          ask_policy[:200])
+    asks = any_text(doma, "visionAskList")
+    check("vision ask card renders the blocked inquiry",
+          "镜头被遮挡" in asks and ("照片 #%d" % photo_id) in asks, asks[:220])
+    check("vision ask offers confirm and ignore",
+          "确认并重拍" in asks and "忽略" in asks, asks[:220])
+    check("vision ask history has a row",
+          ("#%d" % photo_id) in tbody_html(doma, "visionAskHistoryBody"),
+          tbody_html(doma, "visionAskHistoryBody")[:200])
+    check("vision result table marks the inquiry",
+          "待处理" in any_text(doma, "visionTableWrap"),
+          any_text(doma, "visionTableWrap")[:220])
+
+    st, body = post_json("/api/v1/events/respond",
+                         {"request_id": ask_rid, "action": "confirm", "by": "web"})
+    check("confirming the inquiry dispatches a recapture task",
+          st == 200 and body["event"]["status"] == "completed"
+          and body["recapture_task"]["kind"] == "camera"
+          and body["recapture_task"]["status"] == "submitted", str(body)[:220])
+    asks2 = any_text(dump_dom(browser, BASE + "/ui/#tab=vision"), "visionAskList")
+    check("closed inquiry keeps its record instead of vanishing",
+          "已完成" in asks2 and "确认并重拍" in asks2 and "收口" in asks2, asks2[:220])
 
     # 17'') 失效历史：把这张照片倒推过硬上限 → 清理只删 JPEG，库行转墓碑。
     #       画廊必须留灰色「已失效」占位卡片与「彻底删除」，而不是假装照片没存在过。

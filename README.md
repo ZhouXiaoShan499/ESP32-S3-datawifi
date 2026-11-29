@@ -54,12 +54,18 @@ data_capture_sim/
 │   │   ├── config.py           # 模型档 / 设备白名单 / 等待回执超时
 │   │   ├── prompt.py           # 系统提示词（意图与参数约束）
 │   │   └── tools/              # 10 个受限工具（查询 / 采集 / 拍照 / 控制）
+│   ├── vision/                 # 视觉推理引擎（懒加载 TorchScript）+ 三档口径
+│   ├── models/vision/          # 模型产物（v1.2.0，进仓库，clone 即可推理）
+│   ├── train/                  # 数据合成 + 训练（复跑用，运行时不需要）
 │   ├── test_receive.py         # 单元自测
 │   ├── test_agent.py           # AI Agent 自测（不需要 openai、不联网）
 │   ├── test_photos.py
 │   ├── test_events.py
+│   ├── test_vision.py          # 视觉推理 / 反馈 / 重拍（需要 torch）
+│   ├── test_vision_inquiry.py  # 视觉主动询问闭环（打桩推理，不需要 torch）
 │   ├── e2e_server_check.py     # 端到端自检
 │   ├── e2e_ui_check.py
+│   ├── e2e_full_task.py        # 中期完整任务链路（原始记录 + 归因清单）
 │   ├── e2e_device_check.py
 │   ├── e2e_live_check.py
 │   ├── photos/                 # 照片目录（gitignore）
@@ -197,6 +203,20 @@ python server\main.py
 
 没装 torch 也能启动服务：`GET /api/v1/vision/status` 返回 `ready=false` 并说明缺什么，
 照片照常入库，其它功能不受影响。详见 [`docs/vision_week8.md`](docs/vision_week8.md)。
+
+### 视觉事件 → 主动询问（第 9 周）
+
+判出**遮挡 / 不可用 / 未知 / 把握不足**时，服务端在入库那一刻主动登记一条询问
+（`kind=vision_*` 的闭环事件），「视觉」tab 最上面就是待处理队列：
+
+- **确认并重拍** → 事件收口，同时下发 `kind=camera` 任务，板端领到即重拍；
+- **忽略** → 事件收口，不建任何任务；
+- **无人处理** → 超过有效期（默认 300 s）自动判过期。
+
+两道抑制闸门避免刷屏：同类型已有未终态询问不再催；距上一条同类型不足冷却秒数
+（默认 120 s）不重问。**推理失败不询问** —— 缺模型是服务端能力问题，不是画面问题。
+详见 [`docs/vision_week9.md`](docs/vision_week9.md)；中期完整任务测试的原始记录与
+归因清单见 [`docs/midterm_full_task_test.md`](docs/midterm_full_task_test.md)。
 
 ---
 
@@ -383,7 +403,7 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 | `SENSOR_VOICE_DIR` | `server/data/voice` | 板端语音音频目录（`<request_id>.wav`） |
 | `VOICE_MODEL_DIR` | `server/models/vosk-model-small-cn-0.22` | 离线识别模型目录，换模型时指这里 |
 
-数据库共 7 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件）、`voice_notes`（板端语音识别记录）。
+数据库共 9 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）。
 
 ---
 
@@ -392,11 +412,14 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 ```bash
 python server/test_receive.py      # 单元自测（校验/入库/查询/任务全流程）
 python server/test_photos.py       # 拍照链路自测
-python server/test_events.py       # 闭环事件自测（23 项）
+python server/test_events.py       # 闭环事件自测（27 项）
 python server/test_agent.py        # AI Agent 自测（24 项；不需要 openai、不联网）
 python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克风，合成音频 + mock 识别）
+python server/test_vision_inquiry.py  # 视觉主动询问闭环（15 项；打桩推理，不需要 torch）
+python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（可选；无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（130 项；可选，无浏览器则 SKIP）
+python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
 ```
@@ -416,4 +439,6 @@ python server/e2e_live_check.py    # 直播自检
 - **语音任务助手（入口 · 状态 · 取消 · 验收）** → `docs/voice_assistant_ui.md`
 - **无 API Key 语音流程与麦克风权限排查** → `docs/local_no_key_voice.md`
 - **视觉推理与反馈闭环（第 8 周：遮挡/可用性判别 · 拒识 · 人工纠正 · 高分误判）** → `docs/vision_week8.md`
+- **视觉事件 → 主动询问（第 9 周：登记 · 去重 · 冷却 · 确认重拍 · 忽略）** → `docs/vision_week9.md`
+- **中期完整任务测试（原始记录 53 条 + 归因清单）** → `docs/midterm_full_task_test.md`
 - **崩溃修复、上传修复等工作记录** → `docs/`
