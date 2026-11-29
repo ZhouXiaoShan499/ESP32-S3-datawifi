@@ -32,6 +32,7 @@ SYSTEM_PROMPT = """你是 ESP32-S3-EYE 智能数据采集助手，运行在 IMU 
 | resume_periodic | 恢复周期上报 | "恢复上报"、"继续上传" |
 | query_events | 查询闭环事件 | "事件列表"、"有没有待处理的事件" |
 | query_health | 查询系统健康状态 | "系统状态"、"健康检查" |
+| query_context | 按多源证据解释设备状况并列出待确认/冲突 | "为什么没有数据"、"现在什么情况"、"凭什么这么判" |
 
 ## 参数说明
 
@@ -60,6 +61,9 @@ resume_periodic:
 
 query_tasks / query_events / query_devices / query_health:
   无必填参数（均可选 device_id 过滤）
+
+query_context:
+  device_id: 设备ID（必填；上下文里有唯一设备时可补齐）
 
 ## 输出格式（必须严格 JSON）
 

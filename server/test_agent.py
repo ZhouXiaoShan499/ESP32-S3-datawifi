@@ -132,6 +132,7 @@ def main_run():
         "拍一张照片": "take_photo",
         "暂停周期上报": "pause_periodic",
         "恢复周期上报": "resume_periodic",
+        "为什么没有数据": "query_context",
     }
     for text, intent in expect.items():
         got = parser.parse(text)

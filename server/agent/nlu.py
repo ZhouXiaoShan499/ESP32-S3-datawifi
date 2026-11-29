@@ -128,7 +128,8 @@ class NLUParser:
         if any(w in t for w in followups):
             last_intent = context.get("last_intent")
             if last_intent in ("query_history", "query_latest", "query_devices",
-                               "query_health", "query_tasks", "query_events"):
+                               "query_health", "query_tasks", "query_events",
+                               "query_context"):
                 return out(last_intent, 0.88)
             return out(
                 "", 0.3, ambiguous=True,
@@ -142,6 +143,13 @@ class NLUParser:
                 message="这条输入包含否定或取消含义，我没有执行设备动作。",
                 options=["查看任务状态", "查看最新数据"])
 
+        # 第 11 周：解释类问法必须排在下面「数据/最新」兜底之前，
+        # 否则「为什么没有数据」会被 query_latest 吞掉，答成一个数而不是一份上下文。
+        if any(w in t for w in ("为什么没有数据", "为什么没数据", "怎么没有数据",
+                                  "没有数据", "没数据", "上下文", "证据",
+                                  "凭什么", "解释一下", "冲突", "矛盾",
+                                  "什么情况", "怎么回事")):
+            return out("query_context", 0.88)
         if (any(w in t for w in ("历史", "多少批", "几条记录", "采集记录")) or
                 ("采集" in t and any(w in t for w in ("多少", "几次", "几批")))):
             return out("query_history", 0.86)

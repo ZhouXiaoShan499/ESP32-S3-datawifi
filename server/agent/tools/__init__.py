@@ -15,6 +15,7 @@ from .capture import StartCaptureTool
 from .photo import TakePhotoTool
 from .task import QueryTasksTool, PausePeriodicTool, ResumePeriodicTool
 from .events import QueryEventsTool
+from .context import QueryContextTool
 
 __all__ = [
     "BaseTool",
@@ -30,4 +31,5 @@ __all__ = [
     "PausePeriodicTool",
     "ResumePeriodicTool",
     "QueryEventsTool",
+    "QueryContextTool",
 ]

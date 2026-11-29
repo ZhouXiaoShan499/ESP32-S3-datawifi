@@ -10,6 +10,7 @@ from .tools.capture import StartCaptureTool
 from .tools.photo import TakePhotoTool
 from .tools.task import QueryTasksTool, PausePeriodicTool, ResumePeriodicTool
 from .tools.events import QueryEventsTool
+from .tools.context import QueryContextTool
 
 logger = logging.getLogger("agent.router")
 
@@ -25,6 +26,7 @@ INTENT_TOOL_MAP: Dict[str, Any] = {
     "pause_periodic": PausePeriodicTool,
     "resume_periodic": ResumePeriodicTool,
     "query_events": QueryEventsTool,
+    "query_context": QueryContextTool,
 }
 
 MUTATING_INTENTS = {
