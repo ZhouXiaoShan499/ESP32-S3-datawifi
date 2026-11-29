@@ -203,7 +203,11 @@ def dump_dom(browser, url):
         "--no-default-browser-check", "--user-data-dir=" + PROFILE,
         "--virtual-time-budget=9000", "--dump-dom", url,
     ]
-    out = subprocess.run(cmd, capture_output=True, timeout=180)
+    # Qoder 桌面会话会给子进程注入 __COMPAT_LAYER=DetectorsAppHealth，
+    # Edge 158 headless 在该兼容层下静默退出（dump 0 B）。启动前摘掉。
+    env = dict(os.environ)
+    env.pop("__COMPAT_LAYER", None)
+    out = subprocess.run(cmd, capture_output=True, timeout=180, env=env)
     # --dump-dom 输出是 UTF-8；不能用 text=True（Windows 默认 GBK 会解码失败）
     return (out.stdout or b"").decode("utf-8", "replace")
 
