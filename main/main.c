@@ -609,6 +609,9 @@ static volatile int64_t s_link_up_us;       /* 本次关联的时刻，用于判
 static int s_dhcp_restart_count;            /* 同一条链路下已重启 DHCP 客户端的次数 */
 static int s_dhcp_giveup_count;             /* 已判定「DHCP 没发租约」并强制重关联的次数 */
 static bool s_static_ip_armed;              /* DHCP 已判定没救：改用固定地址（Kconfig 开关） */
+/* 现场诊断用：关联连续失败后，让 housekeeping 任务扫一次环境 AP 列表并打到串口。
+ * 只在每次开机触发一次，恢复后自动清掉（见 wifi_scan_probe_dump()）。 */
+static volatile bool s_scan_probe_pending;
 #if STATIC_IP_FALLBACK_ENABLED
 static bool s_static_ip_warned;             /* Kconfig 里的静态地址非法时只报错一次 */
 #endif
@@ -1107,6 +1110,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             /* 超过上限也绝不放弃：这里只降噪 + 解除启动阶段的等待，
              * 之后由 sampler_task 里的 wifi_health_check() 每 5 s 继续重连。
              * （旧实现在这里直接停手，一次几秒的抖动就变成永久离线，只能重启板子。） */
+            if (s_retry_num == EXAMPLE_ESP_MAXIMUM_RETRY + 1) {
+                /* 放弃"秒级重连"的那一刻，顺手把「周围到底有哪些 AP」记下来：
+                 * reason=201(NO_AP_FOUND) 时这是唯一能区分"热点没了"和"本机天线坏了"的证据。 */
+                s_scan_probe_pending = true;
+            }
             if (s_retry_num == EXAMPLE_ESP_MAXIMUM_RETRY + 1 || (s_retry_num % 10) == 0) {
                 ESP_LOGW(TAG, "WiFi still down after %d attempts (reason=%d) - background retry every 5 s",
                          s_retry_num, disc ? disc->reason : -1);
@@ -5680,18 +5688,91 @@ static bool apply_static_ip_fallback(void)
 #endif
 }
 
+/* ------------------------------------------------------------------
+ *  现场诊断（可整段删除）：把当前能扫到的 AP 打到串口
+ *
+ *  为什么要它：串口里 "Retrying WiFi connection... reason=201" 只能说明
+ *  「扫不到这个 SSID」，但到底是热点关了 / 改名了 / 2.4G 关了 / 只开了 5G /
+ *  天线没接，日志上完全分不出来。扫一次、把 SSID+RSSI+信道+authmode 列出来，
+ *  一眼就能判断：
+ *    - 列表里没有同名 AP，但有别的 AP（rssi 正常）→ 热点不在或改名了
+ *    - 列表里出现 "<hidden>" 且 rssi 很强 → 热点把 SSID 藏起来了
+ *    - 列表里一个 AP 都没有 → 2.4G 射频/天线/距离问题，跟密码无关
+ *    - 列表里能看到同名 AP，但连不上（reason 15/204/205）→ 密码 / WPA3 / 黑名单
+ *
+ *  只能在任务上下文调用（阻塞扫描，并且会打断正在进行的连接尝试）。
+ * ------------------------------------------------------------------ */
+static void wifi_scan_probe_dump(void)
+{
+    wifi_scan_config_t scan_cfg = {
+        .ssid = NULL,
+        .bssid = NULL,
+        .channel = 0,
+        .show_hidden = true,        /* 隐藏 SSID 也要出现在结果里（显示为 <hidden>） */
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+    };
+
+    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "[scan] start failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    uint16_t num = 0;
+    esp_wifi_scan_get_ap_num(&num);
+    if (num == 0) {
+        ESP_LOGW(TAG, "[scan] 0 AP visible -> 2.4 GHz radio / antenna / distance problem, "
+                      "NOT a password problem");
+        return;
+    }
+    if (num > 32) {
+        num = 32;
+    }
+
+    wifi_ap_record_t *recs = calloc(num, sizeof(wifi_ap_record_t));
+    if (recs == NULL) {
+        ESP_LOGW(TAG, "[scan] %u AP(s) visible but no memory to list them", num);
+        return;
+    }
+
+    uint16_t got = num;
+    err = esp_wifi_scan_get_ap_records(&got, recs);
+    if (err == ESP_OK) {
+        ESP_LOGW(TAG, "[scan] %u AP(s) visible:", got);
+        for (uint16_t i = 0; i < got; i++) {
+            ESP_LOGW(TAG, "[scan]   %2u) %-24s rssi=%4d ch=%2u auth=%d",
+                     (unsigned)(i + 1),
+                     recs[i].ssid[0] ? (const char *)recs[i].ssid : "<hidden>",
+                     (int)recs[i].rssi, (unsigned)recs[i].primary, (int)recs[i].authmode);
+        }
+        ESP_LOGW(TAG, "[scan] looking for SSID \"%s\" (auth threshold WPA2_PSK, 2.4 GHz only)",
+                 WIFI_SSID);
+    } else {
+        ESP_LOGW(TAG, "[scan] get_ap_records failed: %s", esp_err_to_name(err));
+    }
+    free(recs);
+}
+
 static void wifi_health_check(void)
 {
     if (s_wifi_connected) {
         s_dhcp_restart_count = 0;
         s_dhcp_giveup_count = 0;
         s_link_up_us = 0;
+        s_scan_probe_pending = false;
         return;
     }
 
     int64_t now_us = esp_timer_get_time();
 
     if (!s_wifi_link_up) {
+        if (s_scan_probe_pending) {
+            s_scan_probe_pending = false;
+            /* 扫描要求驱动空闲：先撤掉可能还在进行的连接尝试，扫完再重新连。 */
+            esp_wifi_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(100));
+            wifi_scan_probe_dump();
+        }
         ESP_LOGW(TAG, "WiFi offline - reconnecting (never gives up)");
         esp_wifi_connect();
         return;
