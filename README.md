@@ -541,4 +541,5 @@ python server/e2e_live_check.py    # 直播自检
 - **多源状态区分（第 10 周：未尝试 · 失败 · 成功 · 陈旧 · 数据年龄 · 板端观测）** → `docs/multi_source_week10.md`
 - **多源证据交互上下文（第 11 周：三层对照 · 已知事实与追问 · 冲突规则 · 规则版本留档）** → `docs/evidence_context_week11.md`
 - **让用户纠错影响后续提醒（第 12 周：显式偏好 · 五种反馈 · 配置回退 · 前后对照）** → `docs/user_feedback_week12.md`
+- **第 9–12 周工作台账（分支 · 提交清单 · 验证条数 · 已知限制 · 待决事项）** → `docs/weeks9_to_12_work_log.md`
 - **崩溃修复、上传修复等工作记录** → `docs/`
