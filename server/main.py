@@ -446,6 +446,58 @@ def _source_state(last_ok_at, last_fail_at, stale_after_s, now):
     return SOURCE_STATE_OK
 
 
+# ---------------------------------------------------------------------------
+# 第 11 周：根据多源证据组织交互上下文 —— 原始观测 / 派生状态 / 交互决策
+#
+# 第 10 周算清了「每个源现在好不好」，但那仍是一张状态表：人看到 imu=陈旧，
+# 还得自己翻 uploads、翻观测、翻任务才能拼出「为什么」。这里把拼的过程固化成
+# 有限规则，输出「已知事实 + 待确认信息」，每条都带证据来源、更新时间与规则版本；
+# 互相矛盾或缺失的输入不静默取一条，而是显式列进 conflicts / pending。
+#
+# 三层关系（下层是上层的唯一依据，不跳层）：
+#   raw      原始观测 —— 一条条具体记录（uploads / photos / voice_notes /
+#            observations / 内存帧 / events），带表名 + id 可反查
+#   derived  派生状态 —— 六源四态，由 raw 按规则算出，evidence_refs 指回 raw
+#   decision 交互决策 —— 询问 / 待办任务 / 追问，由 derived + raw 推出
+#
+# 刻意不要求设备端同时采样：各源节拍天生不同（IMU 每秒一批、照片按需、观测每
+# 60 s），关联靠**各源自己的有效时间窗**而不是时间戳对齐。窗口内的证据算「当前」，
+# 窗口外的只作历史参考并标 within_window=false —— 这样「照片是 3 分钟前拍的、
+# 网络观测是 10 秒前报的」也能放进同一份上下文，不必等它们凑到同一秒。
+CONTEXT_RULE_VERSION = "ctx-1"      # 规则口径变更时递增；旧冲突记录靠它保持可解释
+CONTEXT_LAYER_RAW = "raw"
+CONTEXT_LAYER_DERIVED = "derived"
+CONTEXT_LAYER_DECISION = "decision"
+CONTEXT_LAYER_CN = {
+    CONTEXT_LAYER_RAW: "原始观测",
+    CONTEXT_LAYER_DERIVED: "派生状态",
+    CONTEXT_LAYER_DECISION: "交互决策",
+}
+CONTEXT_MAX_PENDING = 10
+# 冲突样例留档：重复检出同一条不打新行（否则页面每刷新一次就刷一条历史），
+# 但超过保留期的老样例会清掉，避免这张审计表无限长。
+CONTEXT_CONFLICT_DEDUP_S = float(
+    os.environ.get("SENSOR_CONTEXT_CONFLICT_DEDUP_S", "300"))
+CONTEXT_CONFLICT_RETENTION_S = float(
+    os.environ.get("SENSOR_CONTEXT_CONFLICT_RETENTION_S", "604800"))
+
+# 有限规则集：每条事实/冲突都标 rule_id，页面与文档据此解释「凭什么这么说」。
+CONTEXT_RULES = {
+    "R1": "源新鲜度：距最近一次成功证据超过该源 stale_after_s 即判陈旧",
+    "R2": "证据先后：成功与失败取较晚者定状态，同一时刻判失败",
+    "R3": "时钟可信：ts_ms 达到 EPOCH_SANE_MS 才当 epoch 用，否则只用服务端接收时刻",
+    "R4": "缺失不等于失败：没有任何证据判未尝试，只进待确认，不算故障",
+    "R5": "冲突显式化：两条证据互相矛盾时列进 conflicts，不静默取一条",
+    "R6": "可解释优先：主动暂停导致的陈旧进 explained，不算冲突",
+}
+CONTEXT_CONFLICT_CN = {
+    "C1": "板端报摄像头失败，但窗口内有新照片",
+    "C2": "网络观测正常，但惯性数据没有更新",
+    "C3": "板端报未对时，但上传带着可信 epoch",
+    "C4": "视觉询问还没收口，但该源已经恢复正常",
+}
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     """ASGI 启动钩子：建表。
@@ -936,6 +988,25 @@ def init_db():
                 -- 判据要按「同设备同源最近一条」查，保留策略也按这个索引删。
                 CREATE INDEX IF NOT EXISTS idx_obs_device_source
                     ON observations (device_id, source, received_at);
+                -- 冲突样例留档（第 11 周）：一行 = 一次「两条证据互相矛盾」的检出。
+                -- 为什么要落库而不是只算给页面看：交付要求「冲突样例记录」，
+                -- 而冲突往往是偶发的（板端刚重连、照片刚入库），刷新一次就没了。
+                -- rule_version 随行存：规则口径以后改了，旧样例仍能按当时的规则解释。
+                CREATE TABLE IF NOT EXISTS context_conflicts (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id    TEXT NOT NULL,
+                    rule_id      TEXT NOT NULL,      -- C1/C2/C3/C4
+                    rule_version TEXT NOT NULL,      -- 检出时的 CONTEXT_RULE_VERSION
+                    kind         TEXT NOT NULL,
+                    sources      TEXT NOT NULL,      -- 逗号分隔的涉事源
+                    detail       TEXT NOT NULL,      -- 矛盾在哪
+                    resolution   TEXT,               -- 按哪条规则取的谁
+                    evidence     TEXT,               -- JSON：evidence_refs，可反查原始行
+                    detected_at  REAL NOT NULL
+                );
+                -- 去重按「同设备同规则同类型最近一条」查，与视觉询问冷却同一形状。
+                CREATE INDEX IF NOT EXISTS idx_ctx_conflict_device
+                    ON context_conflicts (device_id, rule_id, kind, detected_at);
                 """
             )
             _migrate_uploads_columns(conn)
@@ -4727,6 +4798,539 @@ def list_observations(request: Request):
         "code": "OK", "ok": True, "count": len(rows), "total": total,
         "retention_s": OBS_RETENTION_S,
         "observations": [_observation_view(r) for r in rows],
+    })
+
+
+# ---------------------------------------------------------------------------
+# 第 11 周：三层上下文组装。规则口径见文件头 CONTEXT_RULES / CONTEXT_CONFLICT_CN。
+# 全部只读派生，唯一的写动作是把检出的冲突留档（_record_context_conflicts）。
+# ---------------------------------------------------------------------------
+def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
+                  device_ts_ms=None):
+    """一条原始观测。板端时刻只在可信时才当 epoch 展示（R3）。"""
+    usable = device_ts_ms is not None and device_ts_ms >= EPOCH_SANE_MS
+    age = round(now - received_at, 3) if received_at is not None else None
+    return {
+        "evidence_id": f"{table}#{ref}",
+        "layer": CONTEXT_LAYER_RAW,
+        "source": source,
+        "table": table,
+        "ref": str(ref),
+        "ok": bool(ok),
+        "text": text,
+        "device_ts_ms": device_ts_ms,
+        "device_ts_usable": usable,
+        "device_ts_str": _fmt_epoch_ms(device_ts_ms) if usable else None,
+        "received_at": received_at,
+        "received_at_str": _fmt_time(received_at),
+        "age_s": age,
+        "age_text": _fmt_age(age),
+        "window_s": window_s,
+        "within_window": bool(age is not None and age <= window_s),
+        "rule_id": "R3",
+        "rule_version": CONTEXT_RULE_VERSION,
+    }
+
+
+def _ctx_raw_evidence(conn, device_id, now):
+    """L1：每源最近一条成功 + 最近一条失败，外加该源最近一条板端观测。
+
+    条数有上限（每源 <= 3），因此这个接口的代价与历史总量无关，只与源数有关。
+    """
+    out = []
+
+    def win(src):
+        return SOURCE_SPECS[src]["stale_after_s"]
+
+    r = conn.execute(
+        "SELECT id, ts_ms, received_at, sample_count, trigger FROM uploads"
+        " WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
+        (device_id,)).fetchone()
+    if r is not None:
+        how = "按需采集" if r["trigger"] == "manual" else "周期上报"
+        out.append(_ctx_raw_item(
+            "imu", "uploads", r["id"], True,
+            f"第 {r['id']} 批 {r['sample_count']} 点（{how}）",
+            r["received_at"], now, win("imu"), r["ts_ms"]))
+
+    p = conn.execute(
+        "SELECT id, ts_ms, received_at, width, height FROM photos"
+        " WHERE device_id=? AND purged_at IS NULL"
+        " ORDER BY received_at DESC LIMIT 1", (device_id,)).fetchone()
+    if p is not None:
+        out.append(_ctx_raw_item(
+            "camera", "photos", p["id"], True,
+            f"照片 #{p['id']}（{p['width']}×{p['height']}）",
+            p["received_at"], now, win("camera"), p["ts_ms"]))
+
+    for src, kind in (("imu", "capture"), ("camera", "camera")):
+        t = conn.execute(
+            "SELECT request_id, status, error, completed_at, created_at FROM tasks"
+            " WHERE device_id=? AND kind=? AND status IN ('failed','timeout')"
+            " ORDER BY COALESCE(completed_at, created_at) DESC LIMIT 1",
+            (device_id, kind)).fetchone()
+        if t is not None:
+            out.append(_ctx_raw_item(
+                src, "tasks", t["request_id"], False,
+                f"{kind} 任务 {t['status']}：{t['error'] or '未给出原因'}",
+                t["completed_at"] or t["created_at"], now, win(src)))
+
+    for ok_flag, cond in ((True, "status='ok'"), (False, "status<>'ok'")):
+        v = conn.execute(
+            "SELECT id, status, text, error, created_at FROM voice_notes"
+            f" WHERE device_id=? AND {cond} ORDER BY created_at DESC LIMIT 1",
+            (device_id,)).fetchone()
+        if v is not None:
+            text = (f"识别到「{v['text']}」" if ok_flag else
+                    f"识别失败 {v['status']}：{v['error'] or '未给出原因'}")
+            out.append(_ctx_raw_item("voice", "voice_notes", v["id"], ok_flag,
+                                     text, v["created_at"], now, win("voice")))
+
+    # 直播读路径同样不淘汰（与 /live、/sources 一致）：停推后仍承认最后一帧。
+    with _live_lock:
+        entry = _live_frames.get(device_id)
+        live = dict(entry) if entry else None
+    if live is not None:
+        out.append(_ctx_raw_item(
+            "live", "memory", live["seq"], True,
+            f"最新一帧 {live['width']}×{live['height']}（seq {live['seq']}）",
+            float(live["received_at"]), now, win("live"), live.get("ts_ms")))
+
+    for src in SOURCE_ORDER:
+        o = _obs_latest(conn, device_id, src)
+        if o is not None:
+            out.append(_ctx_raw_item(
+                src, "observations", o["id"], bool(o["ok"]),
+                o["detail"] or ("板端自检通过" if o["ok"] else "板端自检失败"),
+                o["received_at"], now, win(src), o["ts_ms"]))
+    return out
+
+
+def _ctx_derived(sources, raw):
+    """L2：六源四态 + 指回 L1 的 evidence_refs。状态本身复用 _device_sources。"""
+    refs = {}
+    for r in raw:
+        refs.setdefault(r["source"], []).append(r["evidence_id"])
+    out = []
+    for s in sources:
+        d = dict(s)
+        state = s["state"]
+        d["layer"] = CONTEXT_LAYER_DERIVED
+        d["evidence_refs"] = refs.get(s["source"], [])
+        d["window_s"] = s["stale_after_s"]
+        d["within_window"] = bool(s["age_s"] is not None
+                                  and s["age_s"] <= s["stale_after_s"])
+        d["rule_id"] = ("R4" if state == SOURCE_STATE_NEVER else
+                        "R2" if state == SOURCE_STATE_FAILED else "R1")
+        d["rule_version"] = CONTEXT_RULE_VERSION
+        out.append(d)
+    return out
+
+
+def _ctx_decisions(conn, device_id, now):
+    """L3：还没收口的询问与还没执行完的任务 —— 「系统正在等人/等板子做什么」。"""
+    out = []
+    rows = conn.execute(
+        "SELECT * FROM events WHERE device_id=? AND status IN ('pending','ack')"
+        " ORDER BY created_at DESC LIMIT ?",
+        (device_id, CONTEXT_MAX_PENDING)).fetchall()
+    for r in rows:
+        refs = []
+        if r["photo_id"] is not None:
+            refs.append(f"photos#{r['photo_id']}")
+        if r["source"] in SOURCE_SPECS:
+            refs.append(f"derived#{r['source']}")
+        age = round(now - r["created_at"], 3)
+        out.append({
+            "decision_id": f"events#{r['request_id']}",
+            "layer": CONTEXT_LAYER_DECISION,
+            "kind": r["kind"],
+            "kind_cn": EVENT_KIND_CN.get(r["kind"], r["kind"]),
+            "source": r["source"],
+            "status": r["status"],
+            "status_cn": EVENT_STATUS_CN.get(r["status"], r["status"]),
+            "text": r["note"] or EVENT_KIND_CN.get(r["kind"], r["kind"]),
+            "actions": ["accept", "cancel", "confirm"],
+            "created_at": r["created_at"],
+            "created_at_str": _fmt_time(r["created_at"]),
+            "age_s": age,
+            "age_text": _fmt_age(age),
+            "evidence_refs": refs,
+            "rule_id": "R5",
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    tasks = conn.execute(
+        "SELECT * FROM tasks WHERE device_id=?"
+        " AND status NOT IN ('completed','failed','timeout')"
+        " ORDER BY created_at DESC LIMIT ?",
+        (device_id, CONTEXT_MAX_PENDING)).fetchall()
+    for t in tasks:
+        src = {"capture": "imu", "camera": "camera"}.get(t["kind"], "imu")
+        age = round(now - t["created_at"], 3)
+        out.append({
+            "decision_id": f"tasks#{t['request_id']}",
+            "layer": CONTEXT_LAYER_DECISION,
+            "kind": t["kind"],
+            "kind_cn": f"{t['kind']} 任务",
+            "source": src,
+            "status": t["status"],
+            "status_cn": TASK_STATUS_CN.get(t["status"], t["status"]),
+            "text": f"等待板端执行（{t['kind']}），已等 {_fmt_age(age)}",
+            "actions": [],
+            "created_at": t["created_at"],
+            "created_at_str": _fmt_time(t["created_at"]),
+            "age_s": age,
+            "age_text": _fmt_age(age),
+            "evidence_refs": [f"derived#{src}"],
+            "rule_id": "R5",
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    return out
+
+
+def _ctx_conflict(rule_id, sources, detail, resolution, refs):
+    return {
+        "rule_id": rule_id,
+        "rule_version": CONTEXT_RULE_VERSION,
+        "kind": CONTEXT_CONFLICT_CN[rule_id],
+        "sources": list(sources),
+        "detail": detail,
+        "resolution": resolution,
+        "evidence_refs": list(refs),
+    }
+
+
+def _ctx_conflicts(derived, raw, decisions):
+    """R5：固定的四条矛盾检测。命中就摆出来，绝不静默取一条当真相。"""
+    by = {d["source"]: d for d in derived}
+
+    def find(src, table, ok):
+        for r in raw:
+            if r["source"] == src and r["table"] == table and r["ok"] is ok:
+                return r
+        return None
+
+    out = []
+    cam_obs, cam_ph = find("camera", "observations", False), find("camera", "photos", True)
+    if cam_obs is not None and cam_ph is not None and cam_ph["within_window"]:
+        newer = "照片" if cam_ph["received_at"] >= cam_obs["received_at"] else "观测"
+        out.append(_ctx_conflict(
+            "C1", ("camera",),
+            f"板端观测说摄像头失败（{cam_obs['age_text']}前：{cam_obs['text']}），"
+            f"但 {cam_ph['age_text']}前刚入库照片 #{cam_ph['ref']}。",
+            f"按 R2 取较晚的证据：{newer}更晚，以它为准；另一条只作历史参考。",
+            (cam_obs["evidence_id"], cam_ph["evidence_id"])))
+
+    net = find("network", "observations", True)
+    imu = by.get("imu")
+    if (net is not None and net["within_window"] and imu is not None
+            and imu["state"] in (SOURCE_STATE_STALE, SOURCE_STATE_NEVER)):
+        out.append(_ctx_conflict(
+            "C2", ("network", "imu"),
+            f"网络观测 {net['age_text']}前还是好的，但惯性数据是"
+            f"「{imu['state_cn']}」（{imu['age_text']}）。",
+            "链路通不等于在采：按 R1/R4 保留 imu 自己的状态，"
+            "先确认是否主动暂停或采集任务没下发，不要据此判网络故障。",
+            (net["evidence_id"], f"derived#imu")))
+
+    clk = find("clock", "observations", False)
+    sane = next((r for r in raw if r["device_ts_usable"]), None)
+    if clk is not None and clk["within_window"] and sane is not None:
+        out.append(_ctx_conflict(
+            "C3", ("clock", sane["source"]),
+            f"板端报未对时（{clk['age_text']}前），但 {sane['evidence_id']} "
+            f"带着可信 epoch {sane['device_ts_str']}。",
+            "按 R3 两条都留：新鲜度一律只用服务端接收时刻，"
+            "板端时刻仅作参考；对时状态以较晚的观测为准。",
+            (clk["evidence_id"], sane["evidence_id"])))
+
+    cam = by.get("camera")
+    open_vision = [d for d in decisions
+                   if d["layer"] == CONTEXT_LAYER_DECISION
+                   and str(d["kind"]).startswith(VISION_INQUIRY_PREFIX)]
+    if cam is not None and cam["state"] == SOURCE_STATE_OK and open_vision:
+        d = open_vision[0]
+        out.append(_ctx_conflict(
+            "C4", ("camera",),
+            f"「{d['kind_cn']}」询问还挂着（{d['age_text']}前登记），"
+            f"但摄像头源现在判成功（{cam['age_text']}前刚更新）。",
+            "询问可能已过时：按 R2 以较晚的成功证据为准，"
+            "人可以直接忽略这条询问，不必再重拍。",
+            (d["decision_id"], "derived#camera")))
+    return out
+
+
+def _ctx_explained(derived):
+    """R6：看着像故障、其实有正当理由的情况，单独列出来免得被当成冲突。"""
+    out = []
+    for d in derived:
+        if (d["source"] == "imu" and d["state"] == SOURCE_STATE_STALE
+                and d["extra"].get("periodic_paused")):
+            out.append({
+                "rule_id": "R6",
+                "rule_version": CONTEXT_RULE_VERSION,
+                "source": "imu",
+                "detail": f"惯性数据陈旧（{d['age_text']}），但周期上报正被主动暂停。",
+                "resolution": "陈旧是预期行为，不是故障；恢复周期上报后会自动转成功。",
+                "evidence_refs": list(d["evidence_refs"]) + ["derived#imu"],
+            })
+    return out
+
+
+def _ctx_facts(derived, raw):
+    """已知事实：每条都带来源、更新时间、时间窗与规则号，页面可直接照着解释。"""
+    out = []
+    for d in derived:
+        out.append({
+            "fact_id": f"state#{d['source']}",
+            "text": f"{d['name_cn']}：{d['state_cn']}。{d['note']}",
+            "layer": CONTEXT_LAYER_DERIVED,
+            "source": d["source"],
+            "evidence_refs": list(d["evidence_refs"]),
+            "updated_at": d["last_ok_at"] or d["last_fail_at"],
+            "updated_at_str": d["last_ok_at_str"] or d["last_fail_at_str"],
+            "age_s": d["age_s"],
+            "age_text": d["age_text"],
+            "window_s": d["window_s"],
+            "within_window": d["within_window"],
+            "rule_id": d["rule_id"],
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    sane = [r for r in raw if r["device_ts_ms"] is not None]
+    if sane:
+        usable = [r for r in sane if r["device_ts_usable"]]
+        out.append({
+            "fact_id": "clock#trust",
+            "text": (f"板端时刻可信（{len(usable)}/{len(sane)} 条证据带合理 epoch），"
+                     "新鲜度仍以服务端接收时刻为准。" if usable else
+                     "板端未对时：所有 ts_ms 都是 1970 起的开机秒数，"
+                     "不能当时刻用，新鲜度只认服务端接收时刻。"),
+            "layer": CONTEXT_LAYER_RAW,
+            "source": "clock",
+            "evidence_refs": [r["evidence_id"] for r in sane],
+            "updated_at": max(r["received_at"] for r in sane),
+            "updated_at_str": _fmt_time(max(r["received_at"] for r in sane)),
+            "age_s": None, "age_text": "未知",
+            "window_s": SOURCE_SPECS["clock"]["stale_after_s"],
+            "within_window": bool(usable),
+            "rule_id": "R3",
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    return out
+
+
+def _ctx_pending(derived, decisions, conflicts):
+    """待确认信息：缺失/失败/矛盾都变成一句可以直接问人的话 + 可选回答。"""
+    out = []
+    for d in derived:
+        if d["state"] == SOURCE_STATE_NEVER:
+            out.append({
+                "pending_id": f"src#{d['source']}",
+                "source": d["source"],
+                "question": f"{d['name_cn']}还没有任何证据，是没启用还是没成功过？",
+                "why": d["note"],
+                "options": ["这个源本来就没启用", "让板端补报一次自检", "建一个任务试一次"],
+                "evidence_refs": list(d["evidence_refs"]),
+                "rule_id": "R4",
+                "rule_version": CONTEXT_RULE_VERSION,
+            })
+        elif d["state"] == SOURCE_STATE_FAILED:
+            out.append({
+                "pending_id": f"src#{d['source']}",
+                "source": d["source"],
+                "question": f"{d['name_cn']}最近一次是失败，原因是否已经排除？",
+                "why": d["note"],
+                "options": ["已排除，重试一次", "还没排除，先别重试", "这不是故障，忽略"],
+                "evidence_refs": list(d["evidence_refs"]),
+                "rule_id": "R2",
+                "rule_version": CONTEXT_RULE_VERSION,
+            })
+    for c in conflicts:
+        out.append({
+            "pending_id": f"conflict#{c['rule_id']}",
+            "source": c["sources"][0],
+            "question": f"{c['kind']} —— 以哪条证据为准？",
+            "why": c["detail"],
+            "options": [c["resolution"], "两条都不对，我来纠正"],
+            "evidence_refs": list(c["evidence_refs"]),
+            "rule_id": c["rule_id"],
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
+    for d in decisions:
+        if d["actions"]:
+            out.append({
+                "pending_id": d["decision_id"],
+                "source": d["source"],
+                "question": d["text"],
+                "why": f"{d['kind_cn']} · {d['status_cn']} · {d['age_text']}前登记",
+                "options": ["确认并重拍", "忽略", "先受理，稍后决定"],
+                "evidence_refs": list(d["evidence_refs"]),
+                "rule_id": "R5",
+                "rule_version": CONTEXT_RULE_VERSION,
+            })
+    return out[:CONTEXT_MAX_PENDING]
+
+
+def _ctx_reply(facts, pending, conflicts, explained):
+    """把三层拼成一段人话：先说已知，再说待确认，矛盾与豁免单独点出来。"""
+    lines = ["已知事实："]
+    lines += [f"· {f['text']}" for f in facts]
+    if explained:
+        lines.append("看着像问题但有正当理由：")
+        lines += [f"· {e['detail']}{e['resolution']}" for e in explained]
+    if conflicts:
+        lines.append("证据互相矛盾（需要判断）：")
+        lines += [f"· {c['detail']} {c['resolution']}" for c in conflicts]
+    if pending:
+        lines.append("待确认：")
+        lines += [f"· {p['question']}" for p in pending]
+    else:
+        lines.append("待确认：暂无，所有源都有窗口内的证据。")
+    return "\n".join(lines)
+
+
+def _record_context_conflicts(conn, device_id, conflicts, now):
+    """冲突留档：同设备同规则同类型在去重窗内只留一条，超保留期的清掉。
+
+    放在读路径上写库与 _expire_stale_tasks 同一哲学（惰性、无后台线程）：
+    冲突是偶发的，只有人来看的那一刻才知道它发生过，不落库就永远留不下样例。
+    """
+    if CONTEXT_CONFLICT_RETENTION_S > 0:
+        conn.execute(
+            "DELETE FROM context_conflicts WHERE device_id=? AND detected_at < ?",
+            (device_id, now - CONTEXT_CONFLICT_RETENTION_S))
+    for c in conflicts:
+        prev = conn.execute(
+            "SELECT id FROM context_conflicts"
+            " WHERE device_id=? AND rule_id=? AND kind=? AND detected_at >= ?"
+            " LIMIT 1",
+            (device_id, c["rule_id"], c["kind"],
+             now - CONTEXT_CONFLICT_DEDUP_S)).fetchone()
+        if prev is not None:
+            continue
+        conn.execute(
+            "INSERT INTO context_conflicts (device_id, rule_id, rule_version,"
+            " kind, sources, detail, resolution, evidence, detected_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (device_id, c["rule_id"], c["rule_version"], c["kind"],
+             ",".join(c["sources"]), c["detail"], c["resolution"],
+             json.dumps(c["evidence_refs"], ensure_ascii=False), now))
+
+
+def _device_context(conn, device_id, now=None):
+    """一台设备的完整交互上下文（三层 + 已知事实 + 待确认 + 冲突 + 豁免）。
+
+    先跑惰性过期再组装：否则早已 timeout 的任务会被算成「正在等板子」，
+    与 /sources、/tasks 的口径互相矛盾。
+    """
+    now = time.time() if now is None else now
+    _expire_stale_tasks(conn, device_id)
+    _expire_stale_events(conn, device_id)
+    sources = _device_sources(conn, device_id, now)
+    raw = _ctx_raw_evidence(conn, device_id, now)
+    derived = _ctx_derived(sources, raw)
+    decisions = _ctx_decisions(conn, device_id, now)
+    conflicts = _ctx_conflicts(derived, raw, decisions)
+    explained = _ctx_explained(derived)
+    facts = _ctx_facts(derived, raw)
+    pending = _ctx_pending(derived, decisions, conflicts)
+    _record_context_conflicts(conn, device_id, conflicts, now)
+    conn.commit()
+    return {
+        "device_id": device_id,
+        "rule_version": CONTEXT_RULE_VERSION,
+        "rules": dict(CONTEXT_RULES),
+        "generated_at": now,
+        "generated_at_str": _fmt_time(now),
+        "layer_cn": dict(CONTEXT_LAYER_CN),
+        "raw": raw,
+        "derived": derived,
+        "decisions": decisions,
+        "known_facts": facts,
+        "pending": pending,
+        "conflicts": conflicts,
+        "explained": explained,
+        "reply": _ctx_reply(facts, pending, conflicts, explained),
+    }
+
+
+def _ctx_device_arg(request):
+    """device_id 必填且合法 —— 与 /sources 同口径（不做全设备下钻）。"""
+    device_id = (request.query_params.get("device_id") or "").strip()
+    if not device_id:
+        return None, JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing 'device_id'"})
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return None, JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    return device_id, None
+
+
+@app.get("/api/v1/context")
+def get_context(request: Request):
+    """交互上下文：原始观测 / 派生状态 / 交互决策三层对照 + 已知事实 + 待确认。
+
+    ?device_id=… 必填。reply 是拼好的一段人话（Agent 与页面共用同一份，
+    避免两处各写一套解释口径）。conflicts 会顺手留档，见 /context/conflicts。
+    """
+    device_id, bad = _ctx_device_arg(request)
+    if bad is not None:
+        return bad
+    conn = _connect()
+    try:
+        ctx = _device_context(conn, device_id)
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200,
+                        content={"code": "OK", "ok": True, **ctx})
+
+
+@app.get("/api/v1/context/conflicts")
+def list_context_conflicts(request: Request):
+    """冲突样例记录（下钻排障）：?device_id=…&rule_id=C1&limit=n（1-200，默认 20）。"""
+    device_id, bad = _ctx_device_arg(request)
+    if bad is not None:
+        return bad
+    rule_id = (request.query_params.get("rule_id") or "").strip().upper()
+    if rule_id and rule_id not in CONTEXT_CONFLICT_CN:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": f"unknown rule_id '{rule_id}'"})
+    try:
+        limit = int(request.query_params.get("limit", 20))
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(200, limit))
+    where, args = ["device_id=?"], [device_id]
+    if rule_id:
+        where.append("rule_id=?")
+        args.append(rule_id)
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM context_conflicts WHERE " + " AND ".join(where)
+            + " ORDER BY detected_at DESC, id DESC LIMIT ?",
+            args + [limit]).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) AS n FROM context_conflicts WHERE "
+            + " AND ".join(where), args).fetchone()["n"]
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["evidence_refs"] = json.loads(d.pop("evidence") or "[]")
+        except (ValueError, TypeError):
+            d["evidence_refs"] = []
+        d["sources"] = [s for s in str(d["sources"]).split(",") if s]
+        d["detected_at_str"] = _fmt_time(d["detected_at"])
+        out.append(d)
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "count": len(out), "total": total,
+        "rule_version": CONTEXT_RULE_VERSION,
+        "retention_s": CONTEXT_CONFLICT_RETENTION_S,
+        "conflicts": out,
     })
 
 
