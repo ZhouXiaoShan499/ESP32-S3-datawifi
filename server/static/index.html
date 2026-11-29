@@ -404,6 +404,17 @@
   }
   .ctx-refs { font-size: var(--fs-xs); color: var(--muted); word-break: break-all; }
   .ctx-rules { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  /* ---------- 主动提醒与用户纠错（第 12 周） ----------
+     偏好表单沿用顶栏 controls 的排布语言；五个反馈按钮并排一行，
+     「纠正」多一个标签下拉，因为纠正必须说清楚「实际是什么」。 */
+  .rm-form {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    margin: 0 0 10px; font-size: var(--fs-xs);
+  }
+  .rm-form input[type="number"] { width: 92px; }
+  .rm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .rm-actions select { font-size: var(--fs-xs); }
+  .rm-diff { font-size: var(--fs-xs); color: var(--muted); white-space: pre-line; }
 </style>
 </head>
 <body>
@@ -444,6 +455,8 @@
           aria-controls="panel-sources" aria-selected="false">多源状态</button>
   <button id="tab-context" class="tab" type="button" role="tab" data-tab="context"
           aria-controls="panel-context" aria-selected="false">交互上下文</button>
+  <button id="tab-reminders" class="tab" type="button" role="tab" data-tab="reminders"
+          aria-controls="panel-reminders" aria-selected="false">提醒与纠错</button>
 </nav>
 
 <div id="statusBar"></div>
@@ -962,6 +975,91 @@
           <th>当前判据</th><th>证据</th></tr>
     </thead>
     <tbody id="ctxConflictHistoryBody"><tr><td colspan="7">—</td></tr></tbody>
+  </table>
+</section>
+
+</div>
+
+<!-- ===================== 分区：主动提醒与用户纠错（第 12 周） ===================== -->
+<div id="panel-reminders" class="tab-panel" role="tabpanel" aria-labelledby="tab-reminders">
+
+<section id="remindersCard" class="card">
+  <h2>主动提醒与用户纠错<span id="remindersBadge" class="badge off">—</span>
+      <span id="remindersInfo" class="poll-hint"></span></h2>
+
+  <p class="hint">
+    第 9 周让系统会主动问人，第 11 周让它说清楚凭什么问。但用户回答完之后，
+    下一次提醒<b>照旧</b> —— 同一个误判会一直催。这一页把「用户说的话」变成
+    <b>后续提醒真的不一样</b>。<br>
+    <b>触发</b>：视觉判出被遮挡 / 不可用 / 拒识 / 把握不足时登记一条提醒（就是
+    <code>kind=vision_*</code> 的事件）。<b>去重</b>：同类型已有未收口的提醒就不再催。
+    <b>冷却</b>：距上一条同类型不足冷却秒数不重问。<b>显式偏好</b>：每台设备一份
+    可改、可查、<b>可回退</b>的配置，不再只有环境变量级的全局开关。<br>
+    五道闸门顺序固定：<b>关闭 &gt; 稍后 &gt; 纠正抑制 &gt; 同类型未收口 &gt; 冷却</b>，
+    被挡下时服务端日志会写明是哪一道。<br>
+    配置每改一次追加一个版本，<b>回退 = 用旧配置写一个新版本，历史一行不删</b> ——
+    删掉版本号会让「上周为什么没提醒」永远查不清。
+    接口：<code>/api/v1/reminders/prefs</code>（含 <code>versions</code> / <code>rollback</code>）、
+    <code>/api/v1/reminders/feedback</code>、<code>/api/v1/reminders/compare</code>。
+  </p>
+
+  <table>
+    <caption>五种有限反馈规则（写死，不是模型现场发挥）</caption>
+    <thead><tr><th>动作</th><th>这条提醒本身</th><th>对后续提醒的影响</th></tr></thead>
+    <tbody>
+      <tr><td>确认</td><td>收口为已完成</td><td>下发一次重拍；偏好不变</td></tr>
+      <tr><td>纠正</td><td>收口为已完成</td><td>写人工纠正，该类型静默 600 s</td></tr>
+      <tr><td>忽略</td><td>收口为已取消</td><td>该设备冷却翻倍（封顶 3600 s）</td></tr>
+      <tr><td>稍后</td><td>转「已受理」，不收口</td><td>全局静默指定秒数，有效期顺延</td></tr>
+      <tr><td>恢复默认</td><td>不动任何提醒</td><td>偏好整体回默认（清静默与稍后）</td></tr>
+    </tbody>
+  </table>
+
+  <h3>显式偏好（第 <span id="rmVersion">0</span> 版）</h3>
+  <div class="rm-form">
+    <label><input type="checkbox" id="rmEnabled"> 开启主动提醒</label>
+    <label for="rmCooldown">冷却 (s)</label>
+    <input type="number" id="rmCooldown" min="5" max="3600" step="1" value="120">
+    <label for="rmTtl">有效期 (s)</label>
+    <input type="number" id="rmTtl" min="30" max="86400" step="1" value="300">
+    <button id="rmSaveBtn" type="button">保存偏好</button>
+    <button id="rmResetBtn" type="button">恢复默认</button>
+  </div>
+  <div id="rmSuppress" class="src-counts"></div>
+  <p id="rmPrefsMeta" class="hint">—</p>
+
+  <h3>待回应的提醒<span id="rmQueueCount" class="poll-hint"></span></h3>
+  <div id="rmQueue" class="ctx-list"><div class="photo-empty">—</div></div>
+
+  <table>
+    <caption>配置变化与回退记录（新的在前）</caption>
+    <thead>
+      <tr><th>版本</th><th>时间</th><th>来源</th><th>原因</th><th>改了什么</th><th>回退</th></tr>
+    </thead>
+    <tbody id="rmVersionsBody"><tr><td colspan="6">—</td></tr></tbody>
+  </table>
+
+  <table>
+    <caption>用户反馈记录（新的在前）</caption>
+    <thead>
+      <tr><th>时间</th><th>动作</th><th>提醒类型</th><th>对后续提醒做了什么</th><th>配置版本</th></tr>
+    </thead>
+    <tbody id="rmFeedbackBody"><tr><td colspan="5">—</td></tr></tbody>
+  </table>
+
+  <h3>修改前后对照<span id="rmCompareInfo" class="poll-hint"></span></h3>
+  <pre id="rmCompareReply" class="ctx-reply">—（还没有配置变更，改一次偏好或给一次反馈就能对照）</pre>
+
+  <table>
+    <caption>提醒与任务结果（以某版生效时刻切分，前后<b>等长</b>窗口）</caption>
+    <thead><tr><th>指标</th><th>修改前</th><th>修改后</th><th>增量</th></tr></thead>
+    <tbody id="rmCompareBody"><tr><td colspan="4">—</td></tr></tbody>
+  </table>
+
+  <table>
+    <caption>多源交互增量（各源在窗口内新增的证据条数）</caption>
+    <thead><tr><th>源</th><th>修改前</th><th>修改后</th><th>增量</th><th>说明</th></tr></thead>
+    <tbody id="rmSourceBody"><tr><td colspan="5">—</td></tr></tbody>
   </table>
 </section>
 

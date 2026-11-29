@@ -69,6 +69,16 @@ const SOURCE_STATE_ORDER = ['ok', 'stale', 'failed', 'never'];
    页面不是排障终端，没必要一次画满。 */
 const CTX_CONFLICT_LIMIT = 10;
 
+/* 第 12 周：主动提醒与用户纠错。同样必须靠上 —— 深链 #tab=reminders 时首轮 poll()
+   就会调 refreshReminders()。四个动作按钮的话术刻意写短（表格里已有完整规则），
+   完整中文由接口的 actions / action_cn 给，避免两处文案各说一套。 */
+const RM_QUEUE_LIMIT = 8;
+const RM_VERSION_LIMIT = 10;
+const RM_FEEDBACK_LIMIT = 10;
+const RM_QUEUE_ACTIONS = ['confirm', 'correct', 'ignore', 'later'];
+const RM_BTN_CN = { confirm: '确认', correct: '纠正', ignore: '忽略', later: '稍后' };
+const RM_LABEL_CN = { clear: '画面可用', blocked: '镜头被遮挡', degraded: '画面不可用' };
+
 const el = (id) => document.getElementById(id);
 const $ = {
   deviceSel: el('deviceSel'),
@@ -609,6 +619,12 @@ async function poll() {
       refreshContext();
     }
 
+    // 同理：深链直达「提醒与纠错」tab 时，设备到手后补刷一次并回填偏好表单。
+    if (activeTab === 'reminders' && state.current
+        && remindersState.device !== state.current) {
+      refreshReminders({ syncForm: true });
+    }
+
     // 3') 摄像头实时画面：主轮询里也顺手试一次（内部有 LIVE_POLL_MIN_MS 最小
     //     间隔 + busy 保护，与下面的独立定时器重复调用无副作用，还顺带覆盖了
     //     切设备 / 点「刷新」后的即时反应）。真正的高频取图由文件末尾的
@@ -662,6 +678,10 @@ async function poll() {
     // 「交互上下文」同理走节流：/context 要跑惰性过期 + 六源证据 + 冲突检测，
     // 比 /sources 还重，而且它会往 context_conflicts 写留档，绝不能每 800 ms 打一次。
     if (activeTab === 'context' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshContext();
+
+    // 「提醒与纠错」同理走节流，且不传 syncForm：五个接口一起打已经很重，
+    // 更不能在用户正往冷却/有效期输入框里打字时把值覆盖掉。
+    if (activeTab === 'reminders' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshReminders();
   } catch (e) {
     renderStatus('⚠ ' + e.message, 'error');
   } finally {
@@ -2765,6 +2785,487 @@ async function refreshContext() {
   renderCtxConflictHistory(hist);
 }
 
+/* ------------------------------------------------------------------ *
+ *  主动提醒与用户纠错（第 12 周）
+ *
+ *  提醒就是一条 kind=vision_* 的事件。这一页补的是「用户说完之后，下一次
+ *  真的不一样」：显式偏好（可改、可查、可回退）+ 五种有限反馈 + 配置逐版留档
+ *  + 前后等长窗口对照。数据来自 /api/v1/reminders/{prefs,versions,feedback,
+ *  compare} 与 /api/v1/events?active=1，都是下钻接口，不进 800 ms 常驻请求。
+ *  渲染一律 createElement + textContent：note / detail / reason 里混着板端与
+ *  用户输入的自由文本，拼 innerHTML 等于开一个存储型 XSS 入口。
+ * ------------------------------------------------------------------ */
+const remindersState = { device: '', prefs: null };
+
+/** 配置差异里的值：布尔说开关，抑制窗说时刻，其余原样。 */
+function rmDiffValue(field, v) {
+  if (v === null || v === undefined) return '无';
+  if (typeof v === 'boolean') return v ? '开' : '关';
+  if (field === 'snooze_until' || field.startsWith('quiet_until.')) {
+    return v ? fmtTsMs(v * 1000) : '无';
+  }
+  return String(v);
+}
+
+function rmDeltaText(n) {
+  if (n === null || n === undefined) return '—';
+  return (n > 0 ? '+' : '') + n;
+}
+
+/** 偏好视图 + 五道闸门此刻的状态。syncForm 为真才回填输入框，见 refreshReminders。 */
+function renderRmPrefs(data, syncForm) {
+  const ver = el('rmVersion');
+  const box = el('rmSuppress');
+  const meta = el('rmPrefsMeta');
+  const cfg = (data && data.config) || null;
+  if (ver) ver.textContent = data ? String(data.version) : '0';
+  if (box) {
+    box.innerHTML = '';
+    if (!cfg) {
+      box.textContent = '—（偏好未知）';
+    } else {
+      const chips = [
+        ['开关', cfg.enabled ? '开' : '关'],
+        ['冷却', cfg.cooldown_s + ' s'],
+        ['有效期', cfg.ttl_s + ' s'],
+        ['稍后', cfg.snoozed ? '静默中，剩 ' + cfg.snooze_left_text : '无'],
+        ['纠正抑制', cfg.quiet_active.length
+          ? cfg.quiet_active.join(' / ') : '无'],
+      ];
+      for (const [k, v] of chips) {
+        const chip = document.createElement('span');
+        chip.className = 'src-count';
+        chip.dataset.pref = k;
+        const b = document.createElement('b');
+        b.textContent = k;
+        chip.appendChild(b);
+        chip.appendChild(document.createTextNode(' ' + v));
+        box.appendChild(chip);
+      }
+    }
+  }
+  if (meta) {
+    if (!data) {
+      meta.textContent = '—';
+    } else if (data.is_default) {
+      const d = data.defaults || {};
+      meta.textContent = '默认口径（还没改过）：冷却 ' + d.cooldown_s + ' s · 有效期 ' +
+                         d.ttl_s + ' s · 开关 ' + (d.enabled ? '开' : '关') +
+                         '。改一次就会留下第 1 版。';
+    } else {
+      meta.textContent = '第 ' + data.version + ' 版 · 来源 ' + (data.updated_by || '—') +
+                         ' · 更新于 ' + (data.updated_at_str || '—') +
+                         ' · 原因：' + (data.reason || '—') +
+                         ' · 共 ' + data.versions + ' 个版本';
+    }
+  }
+  if (syncForm && cfg) {
+    if (el('rmEnabled')) el('rmEnabled').checked = !!cfg.enabled;
+    if (el('rmCooldown')) el('rmCooldown').value = String(cfg.cooldown_s);
+    if (el('rmTtl')) el('rmTtl').value = String(cfg.ttl_s);
+  }
+}
+
+/** 待回应的提醒：每条挂四个动作按钮，「纠正」额外带一个标签下拉。 */
+function renderRmQueue(list) {
+  const items = list.map((ev) => {
+    const box = ctxItem({
+      kind: 'pending',
+      itemId: ev.request_id,
+      title: ev.kind_cn + ' · ' + shortRid(ev.request_id),
+      chip: ev.status_cn,
+      chipCls: ev.status === 'pending' ? 'never' : 'stale',
+      text: ev.note || '—',
+      meta: '登记于 ' + (ev.created_at_str || '—') + ' · 剩余有效期 ' +
+            Math.max(0, Math.round(ev.ttl_left_s)) + ' s' +
+            (ev.photo_id ? ' · 照片 #' + ev.photo_id : ''),
+    });
+    const acts = document.createElement('div');
+    acts.className = 'rm-actions';
+    for (const a of RM_QUEUE_ACTIONS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = RM_BTN_CN[a];
+      btn.dataset.action = a;
+      btn.dataset.requestId = ev.request_id;
+      btn.addEventListener('click', () => sendReminderFeedback(ev, a, acts));
+      acts.appendChild(btn);
+      if (a === 'correct') {
+        const sel = document.createElement('select');
+        sel.dataset.role = 'corrected';
+        sel.title = '纠正必须说清楚「实际是什么」，否则抑制窗没有依据';
+        for (const key of Object.keys(RM_LABEL_CN)) {
+          const op = document.createElement('option');
+          op.value = key;
+          op.textContent = RM_LABEL_CN[key];
+          sel.appendChild(op);
+        }
+        acts.appendChild(sel);
+      }
+    }
+    box.appendChild(acts);
+    return box;
+  });
+  fillCtxList('rmQueue', items,
+              '—（没有待回应的提醒：问题已收口，或新询问被五道闸门挡下了）');
+  const c = el('rmQueueCount');
+  if (c) c.textContent = '· ' + list.length + ' 条';
+}
+
+function renderRmVersions(list, currentVersion) {
+  const tb = el('rmVersionsBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（还没有配置变更：改一次偏好或给一次反馈就会留下第 1 版）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const v of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.version = String(v.version);
+    const isCurrent = v.version === currentVersion;
+
+    const num = document.createElement('td');
+    num.textContent = 'v' + v.version + (isCurrent ? '（当前）' : '');
+    tr.appendChild(num);
+
+    for (const txt of [v.changed_at_str || '—',
+                       v.action_cn + ' · ' + (v.changed_by || '—'),
+                       v.reason || '—']) {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    }
+
+    const diff = document.createElement('td');
+    const lines = (v.diff || []).map((d) =>
+      d.field + '：' + rmDiffValue(d.field, d.before) + ' → ' +
+      rmDiffValue(d.field, d.after));
+    const pre = document.createElement('div');
+    pre.className = 'rm-diff';
+    pre.textContent = lines.length ? lines.join('\n') : '—（与上一版内容相同）';
+    diff.appendChild(pre);
+    tr.appendChild(diff);
+
+    const act = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '回退到此版';
+    btn.dataset.rollback = String(v.version);
+    btn.disabled = isCurrent;
+    btn.addEventListener('click', () => rollbackReminderPrefs(v.version));
+    act.appendChild(btn);
+    tr.appendChild(act);
+    tb.appendChild(tr);
+  }
+}
+
+function renderRmFeedback(list) {
+  const tb = el('rmFeedbackBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.textContent = '—（还没有用户反馈）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const f of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.action = f.action;
+    const c = f.correction || {};
+    const extra = [];
+    if (c.corrected_label) {
+      extra.push('纠正为「' + (RM_LABEL_CN[c.corrected_label] || c.corrected_label) + '」');
+    }
+    if (c.snooze_s) extra.push('静默 ' + c.snooze_s + ' s');
+    if (c.recapture_request_id) extra.push('重拍任务 ' + shortRid(c.recapture_request_id));
+    if (c.vision_note) extra.push(c.vision_note);
+    const texts = [
+      f.created_at_str || '—',
+      f.action_cn + ' · ' + (EVENT_BY_CN[f.by] || f.by || '—'),
+      f.kind ? f.kind_cn : '—（不涉及具体提醒）',
+      (f.detail || '—') + (extra.length ? '\n' + extra.join(' · ') : ''),
+      f.version_before === f.version_after
+        ? 'v' + f.version_after + '（未变）'
+        : 'v' + f.version_before + ' → v' + f.version_after,
+    ];
+    texts.forEach((txt) => {
+      const td = document.createElement('td');
+      td.className = 'rm-diff';
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+/** 前后对照：两张表共用一个 window_s，不等长的对照会把「时间更久」说成「效果更好」。 */
+function renderRmCompare(cmp) {
+  const reply = el('rmCompareReply');
+  const info = el('rmCompareInfo');
+  const tb = el('rmCompareBody');
+  const sb = el('rmSourceBody');
+  if (reply) {
+    reply.textContent = cmp ? cmp.reply
+      : '—（还没有配置变更，改一次偏好或给一次反馈就能对照）';
+  }
+  if (info) {
+    info.textContent = cmp
+      ? '· 第 ' + cmp.split_version + ' 版（' + (cmp.split_at_str || '—') +
+        '）· 前后各 ' + cmp.window_s + ' s'
+      : '';
+  }
+  if (tb) {
+    tb.innerHTML = '';
+    if (!cmp) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      td.textContent = '—';
+      tr.appendChild(td);
+      tb.appendChild(tr);
+    } else {
+      const b = cmp.before, a = cmp.after, d = cmp.delta;
+      const rows = [
+        ['提醒条数', b.reminders, a.reminders, d.reminders],
+        ['其中重复提醒（同类型第二次起）', b.repeat_reminders, a.repeat_reminders,
+         d.repeat_reminders],
+        ['无人处理而超时', b.unanswered, a.unanswered, d.unanswered],
+        ['用户反馈次数', b.feedback_total, a.feedback_total, d.feedback_total],
+        ['确认后的重拍任务', b.recapture_tasks.total, a.recapture_tasks.total,
+         d.recapture_total],
+        ['其中已完成', b.recapture_tasks.by_status.completed || 0,
+         a.recapture_tasks.by_status.completed || 0, d.recapture_completed],
+        ['证据冲突留档', b.conflicts, a.conflicts, d.conflicts],
+      ];
+      for (const [label, bv, av, dv] of rows) {
+        const tr = document.createElement('tr');
+        tr.dataset.metric = label;
+        [label, String(bv), String(av), rmDeltaText(dv)].forEach((txt) => {
+          const td = document.createElement('td');
+          td.textContent = txt;
+          tr.appendChild(td);
+        });
+        tb.appendChild(tr);
+      }
+    }
+  }
+  if (sb) {
+    sb.innerHTML = '';
+    const list = (cmp && cmp.by_source) || [];
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.textContent = '—';
+      tr.appendChild(td);
+      sb.appendChild(tr);
+    } else {
+      for (const s of list) {
+        const tr = document.createElement('tr');
+        tr.dataset.source = s.source;
+        const na = (v) => (v === null || v === undefined ? '查不到' : String(v));
+        [s.name_cn, na(s.before_evidence), na(s.after_evidence),
+         rmDeltaText(s.delta),
+         s.note || ('窗口内提醒 ' + s.before_reminders + ' → ' +
+                    s.after_reminders + ' 条')].forEach((txt) => {
+          const td = document.createElement('td');
+          td.textContent = txt;
+          tr.appendChild(td);
+        });
+        sb.appendChild(tr);
+      }
+    }
+  }
+}
+
+/** 拉一次偏好 / 待回应 / 版本 / 反馈 / 对照。各块独立 try/catch，一块挂了不清空其余。
+ *  opts.syncForm 只在「换设备」和「刚提交过」时为真：轮询回填会把用户正在输入的
+ *  数字覆盖掉，所以节流刷新刻意不动表单。 */
+async function refreshReminders(opts) {
+  const badge = el('remindersBadge');
+  const info = el('remindersInfo');
+  if (!state.current) {
+    remindersState.device = '';
+    remindersState.prefs = null;
+    renderRmPrefs(null, true);
+    renderRmQueue([]);
+    renderRmVersions([], 0);
+    renderRmFeedback([]);
+    renderRmCompare(null);
+    if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    if (info) info.textContent = '';
+    return;
+  }
+  const dev = encodeURIComponent(state.current);
+  let prefs;
+  try {
+    prefs = await apiGet('/api/v1/reminders/prefs?device_id=' + dev);
+  } catch (e) {
+    if (badge) { badge.className = 'badge off'; badge.textContent = '不可用'; }
+    if (info) info.textContent = '· 偏好查询失败：' + e.message;
+    return;
+  }
+  const changedDevice = remindersState.device !== state.current;
+  remindersState.device = state.current;
+  remindersState.prefs = prefs;
+  renderRmPrefs(prefs, !!(opts && opts.syncForm) || changedDevice);
+
+  let queue = [];
+  try {
+    const evs = await apiGet('/api/v1/events?device_id=' + dev +
+                             '&active=1&limit=' + RM_QUEUE_LIMIT);
+    queue = ((evs && evs.events) || []).filter((x) => x.is_vision);
+  } catch (e) {
+    queue = [];
+  }
+  renderRmQueue(queue);
+
+  const cfg = prefs.config;
+  if (badge) {
+    if (!cfg.enabled) {
+      badge.className = 'badge off';
+      badge.textContent = '已关闭主动提醒';
+    } else if (cfg.snoozed) {
+      badge.className = 'badge warn';
+      badge.textContent = '稍后静默中';
+    } else if (queue.length) {
+      badge.className = 'badge warn';
+      badge.textContent = queue.length + ' 条待回应';
+    } else {
+      badge.className = 'badge ok';
+      badge.textContent = '提醒开启';
+    }
+  }
+  if (info) {
+    info.textContent = '· 第 ' + prefs.version + ' 版 · 闸门顺序：关闭 > 稍后 > ' +
+                       '纠正抑制 > 同类型未收口 > 冷却';
+  }
+
+  let vers = null;
+  try {
+    vers = await apiGet('/api/v1/reminders/versions?device_id=' + dev +
+                        '&limit=' + RM_VERSION_LIMIT);
+  } catch (e) {
+    vers = null;
+  }
+  renderRmVersions((vers && vers.versions) || [], prefs.version);
+
+  let fb = null;
+  try {
+    fb = await apiGet('/api/v1/reminders/feedback?device_id=' + dev +
+                      '&limit=' + RM_FEEDBACK_LIMIT);
+  } catch (e) {
+    fb = null;
+  }
+  renderRmFeedback((fb && fb.feedback) || []);
+
+  // 没有任何版本时 /compare 返回 400，那是正常状态而不是故障，所以先看版本数
+  if (vers && vers.total > 0) {
+    try {
+      renderRmCompare(await apiGet('/api/v1/reminders/compare?device_id=' + dev));
+    } catch (e) {
+      renderRmCompare(null);
+    }
+  } else {
+    renderRmCompare(null);
+  }
+}
+
+async function sendReminderFeedback(ev, action, acts) {
+  if (!state.current) return;
+  const body = { device_id: state.current, action: action,
+                 request_id: ev.request_id, by: 'web' };
+  if (action === 'correct') {
+    const sel = acts.querySelector('select[data-role="corrected"]');
+    body.corrected_label = sel ? sel.value : 'clear';
+  }
+  try {
+    const res = await apiPost('/api/v1/reminders/feedback', body);
+    let msg = '已记录「' + res.action_cn + '」：' + res.detail;
+    if (res.recapture_task) msg += ' 重拍任务 ' + shortRid(res.recapture_task.request_id);
+    if (res.recapture_error) msg += ' ⚠ 重拍任务下发失败：' + res.recapture_error;
+    renderStatus(msg, res.recapture_error ? 'error' : 'info');
+    if (res.recapture_task) watchTask(res.recapture_task.request_id);
+    await refreshReminders({ syncForm: true });
+  } catch (e) {
+    renderStatus('⚠ 提交反馈失败：' + e.message, 'error');
+  }
+}
+
+async function saveReminderPrefs() {
+  if (!state.current) {
+    renderStatus('⚠ 请先选择设备', 'error');
+    return;
+  }
+  const patch = {
+    enabled: el('rmEnabled').checked,
+    cooldown_s: Number(el('rmCooldown').value),
+    ttl_s: Number(el('rmTtl').value),
+  };
+  try {
+    const res = await apiPost('/api/v1/reminders/prefs', {
+      device_id: state.current, patch: patch, reason: '网页显式修改偏好',
+    });
+    const n = (res.diff || []).length;
+    renderStatus('偏好已保存：第 ' + res.version_before + ' → ' + res.version_after +
+                 ' 版，改了 ' + n + ' 个字段' +
+                 (n ? '' : '（内容与上一版相同，仍留一版便于追溯）'), 'info');
+    await refreshReminders({ syncForm: true });
+  } catch (e) {
+    renderStatus('⚠ 保存偏好失败：' + e.message, 'error');
+  }
+}
+
+/** 恢复默认走反馈动作而不是直接写 patch：这样「谁在什么时候要求回默认」也进反馈流水。 */
+async function resetReminderPrefs() {
+  if (!state.current) {
+    renderStatus('⚠ 请先选择设备', 'error');
+    return;
+  }
+  if (!window.confirm('把该设备的提醒偏好整体恢复默认？\n' +
+                      '会清掉纠正抑制与稍后静默，冷却与有效期回环境变量口径。\n' +
+                      '历史版本一行不删，仍可回退。')) return;
+  try {
+    const res = await apiPost('/api/v1/reminders/feedback', {
+      device_id: state.current, action: 'reset_default', by: 'web',
+    });
+    renderStatus('已恢复默认：第 ' + res.version_before + ' → ' + res.version_after +
+                 ' 版。' + res.detail, 'info');
+    await refreshReminders({ syncForm: true });
+  } catch (e) {
+    renderStatus('⚠ 恢复默认失败：' + e.message, 'error');
+  }
+}
+
+/** 回退 = 用旧配置写一个**新版本**，历史一行不删（同 git revert 的语义）。 */
+async function rollbackReminderPrefs(version) {
+  if (!state.current) return;
+  if (!window.confirm('回退到第 ' + version + ' 版偏好？\n' +
+                      '会用它的内容新写一版，现有历史全部保留。')) return;
+  try {
+    const res = await apiPost('/api/v1/reminders/rollback', {
+      device_id: state.current, version: version,
+    });
+    renderStatus(res.code === 'DUPLICATE'
+      ? '当前就是第 ' + version + ' 版，无需回退'
+      : '已回退到第 ' + res.rolled_back_to + ' 版的内容，新版本号 v' +
+        res.version_after, 'info');
+    await refreshReminders({ syncForm: true });
+  } catch (e) {
+    renderStatus('⚠ 回退失败：' + e.message, 'error');
+  }
+}
+
 /** /api/v1/latest 现在带回 trigger / request_id，回填到数据卡片 */
 function renderTrace(latest) {
   const up = (latest && latest.upload) || {};
@@ -2797,6 +3298,15 @@ if (el('visionModal')) {
   el('visionModal').addEventListener('click', (ev) => {
     if (ev.target === el('visionModal')) closeVisionFeedback();
   });
+}
+
+// 提醒偏好：保存与恢复默认。两个按钮在 index.html 里是常驻 DOM，一次性绑定即可；
+// 每条提醒的四个动作按钮和版本表的回退按钮随行重建，绑定在各自的渲染函数里。
+if (el('rmSaveBtn')) {
+  el('rmSaveBtn').addEventListener('click', () => saveReminderPrefs());
+}
+if (el('rmResetBtn')) {
+  el('rmResetBtn').addEventListener('click', () => resetReminderPrefs());
 }
 
 // 切换设备后回填该设备最近的任务、任务历史与对照区（等待 poll() 完成设备切换）
@@ -4593,7 +5103,7 @@ initBoardVoice();
 /* ------------------------------------------------------------------ *
  *  功能分区（同一页面内切换，避免十几张卡片竖着堆成一长条）
  *
- *  10 个分区按钮 ↔ 10 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
+ *  11 个分区按钮 ↔ 11 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
  *  所有卡片/控件的元素 id 都没改，隐藏只是给面板加/去 .active；DOM 一直在，
  *  所以 800 ms 主轮询照常把数据写进"看不见"的卡片，切过去看到的就是最新的。
  *
@@ -4605,7 +5115,7 @@ initBoardVoice();
  * ------------------------------------------------------------------ */
 
 const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event',
-              'sources', 'context'];
+              'sources', 'context', 'reminders'];
 const TAB_KEY = 'imu_web_tab';    // localStorage：记住上次停留的分区，下次打开还停在那页
 let activeTab = 'data';
 
@@ -4660,6 +5170,8 @@ function refreshTab(id) {
     refreshSources();          // 六源四态 + 板端观测流水（第 10 周）
   } else if (id === 'context') {
     refreshContext();          // 三层对照 + 已知事实 / 待确认 / 冲突（第 11 周）
+  } else if (id === 'reminders') {
+    refreshReminders({ syncForm: true });   // 偏好 / 反馈 / 版本 / 前后对照（第 12 周）
   }
 }
 
