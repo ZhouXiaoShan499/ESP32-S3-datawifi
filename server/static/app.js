@@ -1532,9 +1532,15 @@ async function refreshGallery() {
     const ret = data && data.retention;
     if (ret && ret.enabled) {
       info += ' · 保留 ' + ret.retention_days + ' 天（每台设备至少留最近 ' +
-        ret.min_keep_per_device + ' 张，超期自动删除）';
+        ret.min_keep_per_device + ' 张，超期自动失效）';
+      if (ret.max_age_days > 0) {
+        info += ' · 超 ' + ret.max_age_days + ' 天无条件失效';
+      }
     } else if (ret && !ret.enabled) {
       info += ' · 自动清理已关闭';
+    }
+    if (data.purged_total > 0) {
+      info += ' · ' + data.purged_total + ' 张已失效（仅留历史）';
     }
     $.photoInfo.textContent = info;
   }
@@ -1552,19 +1558,29 @@ async function refreshGallery() {
   grid.appendChild(frag);
 }
 
-/** 单张照片卡片：缩略图（点击看原图）+ 元数据 + 原图/删除按钮；可选视觉角标 */
+/** 单张照片卡片：缩略图（点击看原图）+ 元数据 + 原图/删除按钮；可选视觉角标。
+ *  失效墓碑（p.purged）没有字节可显示：灰色占位 + 「彻底删除」抹掉历史行。 */
 function photoCard(p, vision) {
   const url = p.url || ('/api/v1/photos/' + p.id);
   const wrap = document.createElement('div');
   wrap.className = 'photo-card';
   wrap.dataset.photoId = p.id;
 
-  const img = document.createElement('img');
-  // 服务端已带 Cache-Control: no-store；加时间戳兜底，避免删后重建同 id 时命中浏览器缓存
-  img.src = url + '?t=' + Date.now();
-  img.alt = 'photo #' + p.id;
-  img.title = '点击查看原图';
-  img.addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+  let img = null;
+  if (p.purged) {
+    const dead = document.createElement('div');
+    dead.className = 'photo-purged';
+    dead.textContent = '已失效';
+    dead.title = '保留策略已删除 JPEG 字节，仅留元数据历史';
+    wrap.appendChild(dead);
+  } else {
+    img = document.createElement('img');
+    // 服务端已带 Cache-Control: no-store；加时间戳兜底，避免删后重建同 id 时命中浏览器缓存
+    img.src = url + '?t=' + Date.now();
+    img.alt = 'photo #' + p.id;
+    img.title = '点击查看原图';
+    img.addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+  }
 
   if (vision) {
     const badge = document.createElement('div');
@@ -1580,6 +1596,7 @@ function photoCard(p, vision) {
     '<b>#' + p.id + '</b> · ' + (p.size_kb ?? '—') + ' KB · ' +
     (p.width ?? '?') + '×' + (p.height ?? '?') + '<br>' +
     '接收 ' + (p.received_at_str || '—') + '<br>' +
+    (p.purged ? '失效 ' + (p.purged_at_str || '—') + '<br>' : '') +
     (p.request_id ? '任务 ' + shortRid(p.request_id) : '来源：直接上传（无任务号）');
   // note 是**上报方可控的自由文本**（板端 / 任意能访问服务端的客户端都能写入），
   // 不能拼进 innerHTML —— 一个 "备注" 里塞 <img onerror=…> 就能在页面上执行脚本。
@@ -1592,28 +1609,33 @@ function photoCard(p, vision) {
 
   const actions = document.createElement('div');
   actions.className = 'photo-actions';
-  const openBtn = document.createElement('button');
-  openBtn.type = 'button';
-  openBtn.textContent = '原图';
-  openBtn.addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+  if (img) {
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.textContent = '原图';
+    openBtn.addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+    actions.appendChild(openBtn);
+  }
   const delBtn = document.createElement('button');
   delBtn.type = 'button';
-  delBtn.textContent = '删除';
-  delBtn.title = 'DELETE /api/v1/photos/' + p.id + '（同时删除数据库记录与磁盘 JPEG）';
-  delBtn.addEventListener('click', () => deletePhoto(p.id));
-  actions.appendChild(openBtn);
+  delBtn.textContent = p.purged ? '彻底删除' : '删除';
+  delBtn.title = 'DELETE /api/v1/photos/' + p.id +
+    (p.purged ? '（抹掉失效历史行）' : '（同时删除数据库记录与磁盘 JPEG）');
+  delBtn.addEventListener('click', () => deletePhoto(p.id, p.purged));
   actions.appendChild(delBtn);
 
-  wrap.appendChild(img);
+  if (img) wrap.appendChild(img);
   wrap.appendChild(meta);
   wrap.appendChild(actions);
   return wrap;
 }
 
 /** 删除一张照片：确认 → DELETE → 重新拉画廊（无论成功失败都重拉，避免界面与库不一致） */
-async function deletePhoto(photoId) {
-  const ok = window.confirm('确定删除照片 #' + photoId +
-                            '？服务端会同时删除数据库记录与磁盘 JPEG 文件，不可恢复。');
+async function deletePhoto(photoId, purged) {
+  const ok = window.confirm(purged
+    ? '确定彻底删除失效记录 #' + photoId + '？元数据历史也将抹掉，不可恢复。'
+    : '确定删除照片 #' + photoId +
+      '？服务端会同时删除数据库记录与磁盘 JPEG 文件，不可恢复。');
   if (!ok) return;
   try {
     const res = await apiDelete('/api/v1/photos/' + photoId);

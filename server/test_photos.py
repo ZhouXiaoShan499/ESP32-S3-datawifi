@@ -422,7 +422,7 @@ def main_run():
     assert r.status_code == 413 and r.json()["code"] == "TOO_LARGE", r.text
     print("[PASS] 直播单帧超限 413 TOO_LARGE（上限 %s B）" % main.LIVE_MAX_FRAME_BYTES)
 
-    # 23) 隐私保留（照片自动清理）：超过保留期的照片被惰性删除，
+    # 23) 隐私保留（照片自动清理）：超过保留期的照片被惰性失效（JPEG 删、库行留历史），
     #     但每台设备至少保留最近 PHOTO_RETENTION_MIN_KEEP 张（画廊不会被清空）。
     RET_DEV = "esp32s3-eye-retention"
     ret_ids = []
@@ -451,7 +451,7 @@ def main_run():
     assert body["cleanup"]["last_run"] is not None, body
     kept = client.get("/api/v1/photos", params={"device_id": RET_DEV}).json()
     assert kept["total"] == main.PHOTO_RETENTION_MIN_KEEP, kept["total"]
-    # 被删的是最旧的 3 张：库行 404，磁盘文件也不在了
+    # 被失效的是最旧的 3 张：取图 404 PURGED，磁盘文件也不在了
     for pid in ret_ids[:3]:
         assert client.get("/api/v1/photos/%d" % pid).status_code == 404, pid
         assert not os.path.isfile(photo_abs_path(RET_DEV, pid)), pid
@@ -462,8 +462,98 @@ def main_run():
     h = client.get("/api/v1/health").json()
     assert h["photo_retention"]["enabled"] is True, h["photo_retention"]
     assert h["photo_retention"]["retention_days"] == main.PHOTO_RETENTION_DAYS, h
-    print("[PASS] 隐私保留：超期照片自动删除（库行+磁盘文件），"
+    print("[PASS] 隐私保留：超期照片自动失效（JPEG 删、元数据留历史），"
           "每台设备至少保留最近 %d 张" % main.PHOTO_RETENTION_MIN_KEEP)
+
+    # 23b) 硬上限：超 PHOTO_MAX_AGE_DAYS 天的照片无条件删，哪怕设备总张数
+    #      还在最少保留豁免线内；硬上限设 0 时退回豁免口径。
+    HARD_DEV = "esp32s3-eye-hardcap"
+    hard_ids = []
+    for _ in range(2):
+        r = post_photo(HARD_DEV)
+        assert r.status_code == 201, r.text
+        hard_ids.append(r.json()["photo_id"])
+    old_at = time.time() - main.PHOTO_MAX_AGE_DAYS * 86400 - 86400
+    conn = main._connect()
+    try:
+        conn.execute("UPDATE photos SET received_at=? WHERE id=?",
+                     (old_at, hard_ids[0]))
+        conn.commit()
+    finally:
+        conn.close()
+    body = client.post("/api/v1/photos/cleanup").json()
+    assert body["deleted"] == 1, body
+    assert client.get("/api/v1/photos/%d" % hard_ids[0]).status_code == 404
+    assert not os.path.isfile(photo_abs_path(HARD_DEV, hard_ids[0]))
+    assert os.path.isfile(photo_abs_path(HARD_DEV, hard_ids[1]))
+    saved_max = main.PHOTO_MAX_AGE_DAYS
+    main.PHOTO_MAX_AGE_DAYS = 0.0
+    try:
+        old2 = time.time() - main.PHOTO_RETENTION_DAYS * 86400 - 86400
+        conn = main._connect()
+        try:
+            conn.execute("UPDATE photos SET received_at=? WHERE id=?",
+                         (old2, hard_ids[1]))
+            conn.commit()
+        finally:
+            conn.close()
+        body = client.post("/api/v1/photos/cleanup").json()
+        assert body["deleted"] == 0, body
+    finally:
+        main.PHOTO_MAX_AGE_DAYS = saved_max
+    print("[PASS] 硬上限：超 %g 天无条件删（覆盖最少保留豁免）；设 0 退回豁免"
+          % saved_max)
+
+    # 23c) 失效历史（墓碑）：清理只删 JPEG，库行转 purged 仍出现在列表里；
+    #      取图/推理/反馈对失效行 404；DELETE 才彻底抹掉历史行；
+    #      失效后同 request_id 不再占唯一性，可以重新上传入库。
+    kept = client.get("/api/v1/photos", params={"device_id": RET_DEV}).json()
+    assert kept["purged_total"] == 3, kept
+    by_id = {p["id"]: p for p in kept["photos"]}
+    for pid in ret_ids[:3]:
+        assert by_id[pid]["purged"] is True, by_id[pid]
+        assert by_id[pid]["purged_at_str"], by_id[pid]
+        r = client.get("/api/v1/photos/%d" % pid)
+        assert r.status_code == 404 and r.json()["code"] == "PURGED", r.text
+    for pid in ret_ids[3:]:
+        assert by_id[pid]["purged"] is False, by_id[pid]
+    r = client.post("/api/v1/vision/analyze", json={"photo_id": ret_ids[0]})
+    assert r.status_code == 404, r.text
+    r = client.post("/api/v1/vision/results/%d/feedback" % ret_ids[0],
+                    json={"verdict": "correct"})
+    assert r.status_code == 404 and r.json()["code"] == "PURGED", r.text
+    # DELETE 彻底抹掉墓碑行：历史计数减一，取图回到普通 404
+    r = client.delete("/api/v1/photos/%d" % ret_ids[0])
+    assert r.status_code == 200, r.text
+    kept = client.get("/api/v1/photos", params={"device_id": RET_DEV}).json()
+    assert kept["purged_total"] == 2, kept
+    r = client.get("/api/v1/photos/%d" % ret_ids[0])
+    assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND", r.text
+    # 失效行不占 request_id 唯一性：同任务号重传应落新行，而不是幂等回失效 id
+    TOMB_DEV = "esp32s3-eye-tombstone"
+    r = create_task(TOMB_DEV, kind="camera")
+    assert r.status_code == 201, r.text
+    rid = r.json()["task"]["request_id"]
+    r = post_photo(TOMB_DEV, request_id=rid)
+    assert r.status_code == 201, r.text
+    first_id = r.json()["photo_id"]
+    conn = main._connect()
+    try:
+        conn.execute("UPDATE photos SET received_at=? WHERE id=?",
+                     (time.time() - main.PHOTO_MAX_AGE_DAYS * 86400 - 86400,
+                      first_id))
+        conn.commit()
+    finally:
+        conn.close()
+    assert client.post("/api/v1/photos/cleanup").json()["deleted"] == 1
+    r = post_photo(TOMB_DEV, request_id=rid)
+    assert r.status_code == 201, r.text
+    second_id = r.json()["photo_id"]
+    assert second_id != first_id, (first_id, second_id)
+    tomb = client.get("/api/v1/photos", params={"device_id": TOMB_DEV}).json()
+    assert tomb["purged_total"] == 1 and tomb["total"] == 1, tomb
+    print("[PASS] 失效历史：JPEG 删、库行留 purged 墓碑可查；取图/推理/反馈 404；"
+          "同 request_id 失效后可重传；DELETE 彻底抹掉历史")
 
     # 24) 清理临时库与临时照片目录（正式库/正式 photos 目录从未被写入）
     shutil.rmtree(_TEST_PHOTO_DIR, ignore_errors=True)
