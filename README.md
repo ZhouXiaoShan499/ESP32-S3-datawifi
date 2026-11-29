@@ -65,6 +65,7 @@ data_capture_sim/
 │   ├── test_vision_inquiry.py  # 视觉主动询问闭环（打桩推理，不需要 torch）
 │   ├── test_sources.py         # 多源四态判据 + 板端观测（不需要 torch）
 │   ├── test_context.py         # 三层交互上下文 + 冲突规则（不需要 torch）
+│   ├── test_reminders.py       # 主动提醒偏好 + 五种用户反馈 + 回退（不需要 torch）
 │   ├── e2e_server_check.py     # 端到端自检
 │   ├── e2e_ui_check.py
 │   ├── e2e_full_task.py        # 中期完整任务链路（原始记录 + 归因清单）
@@ -262,7 +263,7 @@ network（RSSI / IP / 关联状态）、clock（SNTP 是否同步）、imu（是
 对齐 —— 板子没对时时 `ts_ms` 是 1970 起的开机秒数，拿来对齐只会算出假结论。
 
 回复分成**已知事实**与**待确认信息**两段，每条都带证据来源、更新时间、时间窗与
-规则号（六条规则 `R1`–`R6`，版本 `ctx-1`）。缺失（未尝试）只进待确认，不算故障；
+规则号（七条规则 `R1`–`R7`，版本 `ctx-2`）。缺失（未尝试）只进待确认，不算故障；
 四条冲突规则（摄像头失败但有新照片 / 网络通但没在采 / 报未对时但带可信 epoch /
 询问未收口但源已恢复）命中就摆出来并说明「哪条更晚」，不静默取一条；主动暂停造成
 的陈旧进「豁免」，明确写不是故障。冲突样例落 `context_conflicts` 表留档，逐行存
@@ -271,6 +272,31 @@ network（RSSI / IP / 关联状态）、clock（SNTP 是否同步）、imu（是
 AI 助手的 `query_context` 工具（问「为什么没有数据」「凭什么」「有没有矛盾」）读的是
 同一份 `reply`，页面与助手不会各说一套。`/api/v1/devices` 依旧**一字未改**。详见
 [`docs/evidence_context_week11.md`](docs/evidence_context_week11.md)。
+
+### 让用户纠错影响后续提醒（第 12 周）
+
+第 9 周让系统会主动问人，第 11 周让它说清楚凭什么问，但用户回答完之后**下一次照旧**
+—— 同一个误判会一直催。第 11 个分区**「提醒与纠错」**把用户说的话变成后续提醒真的
+不一样：
+
+| 动作 | 这条提醒本身 | 对后续提醒的影响 |
+|---|---|---|
+| 确认 | 收口已完成 | 下发一次重拍；**偏好不变** |
+| 纠正 | 收口已完成 | 写人工纠正 + 该类型静默 600 s |
+| 忽略 | 收口已取消 | 该设备冷却翻倍（封顶 3600 s） |
+| 稍后 | 转「已受理」，**不收口** | 全局静默指定秒数，有效期顺延 |
+| 恢复默认 | 不动任何提醒 | 偏好整体回默认（清静默与稍后） |
+
+提醒触发要过**五道闸门**，顺序写死：关闭 > 稍后 > 纠正抑制 > 同类型未收口 > 冷却，
+被挡下时日志写明是哪一道。偏好从环境变量搬进 `reminder_prefs`（一台设备一份，
+可改、可查、**可回退**）；每次变更追加一版，**回退 = 用旧配置写新版本，历史一行不删**
+—— 删掉版本号会让「上周为什么没提醒」永远查不清。
+
+`GET /api/v1/reminders/compare` 以某版生效时刻切分、前后取**等长**窗口，比较提醒数、
+**重复提醒数**、无人处理数、确认后的重拍任务结果与六源证据增量；变更前窗口内本来
+就没有提醒时会明说「这次对照说明不了抑制效果」。偏好与抑制窗同时作为 `R7` 事实进
+第 11 周的同一份 `reply`，静默窗内不再追问。`/api/v1/devices` 依旧**一字未改**。详见
+[`docs/user_feedback_week12.md`](docs/user_feedback_week12.md)。
 
 ---
 
@@ -332,6 +358,7 @@ stand,1767123456789,0.02,-0.15,9.81
 | 闭环事件 | 板端按钮 C 触发 → 页面显示「待处理」→ 可回应 / 取消 / 确认完成 |
 | 多源状态 | 点顶部分区「多源状态」→ 六张源卡片各自的四态徽标 + 数据年龄 + 一句话归因，下面是板端观测历史（网络 RSSI / 对时 / 惯性自检） |
 | 交互上下文 | 点顶部分区「交互上下文」→ 可解释回复（已知事实 / 待确认追问）+ 三层数据对照表（原始证据 ID → 派生四态 → 交互决策）+ 证据冲突与豁免 + 冲突样例留档 |
+| 提醒与纠错 | 点顶部分区「提醒与纠错」→ 改提醒偏好（开关 / 冷却 / 有效期）+ 每条提醒四个动作（确认 / 纠正 / 忽略 / 稍后）+ 配置逐版 diff 与一键回退 + 修改前后等长窗口对照 |
 
 ---
 
@@ -360,6 +387,11 @@ stand,1767123456789,0.02,-0.15,9.81
 | `GET` | `/api/v1/observations?device_id=…&source=…` | 板端观测历史（下钻排障） |
 | `GET` | `/api/v1/context?device_id=…` | 交互上下文：三层对照 + 已知事实 + 待确认 + 冲突 + 豁免 + `reply`；`device_id` 必填 |
 | `GET` | `/api/v1/context/conflicts?device_id=…&rule_id=C1&limit=20` | 冲突样例留档（带规则版本；`limit` 1–200） |
+| `GET` `POST` | `/api/v1/reminders/prefs?device_id=…` | 提醒偏好：读当前版 + 默认值；写只认 `enabled`/`cooldown_s`/`ttl_s` |
+| `GET` | `/api/v1/reminders/versions?device_id=…&limit=20` | 配置变化与回退记录，逐版带 `diff` |
+| `POST` | `/api/v1/reminders/rollback` | 回退到某版（写**新版本**，历史不删；同版 `DUPLICATE`） |
+| `GET` `POST` | `/api/v1/reminders/feedback?device_id=…&action=…` | 五种有限反馈：确认 / 纠正 / 忽略 / 稍后 / 恢复默认 |
+| `GET` | `/api/v1/reminders/compare?device_id=…&version=N&window_s=…` | 前后**等长**窗口对照 + 多源证据增量 |
 | `GET` | `/ui/` | 监控面板 |
 
 > 完整接口文档（含闭环事件、直播推流、控制状态等）见 `PROJECT_STRUCTURE.md`。
@@ -465,7 +497,7 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 | `SENSOR_VOICE_DIR` | `server/data/voice` | 板端语音音频目录（`<request_id>.wav`） |
 | `VOICE_MODEL_DIR` | `server/models/vosk-model-small-cn-0.22` | 离线识别模型目录，换模型时指这里 |
 
-数据库共 11 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（板端多源观测：网络/时钟/惯性自检）、`context_conflicts`（证据冲突样例留档，带规则版本）。
+数据库共 14 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（板端多源观测：网络/时钟/惯性自检）、`context_conflicts`（证据冲突样例留档，带规则版本）、`reminder_prefs`（每台设备当前生效的提醒偏好）、`reminder_pref_versions`（配置逐版留档，只追加）、`reminder_feedback`（用户反馈流水，带版本变化）。
 
 ---
 
@@ -481,8 +513,9 @@ python server/test_vision_inquiry.py  # 视觉主动询问闭环（15 项；打�
 python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
 python server/test_sources.py      # 多源状态区分（18 项；四态判据 + 板端观测，不需要 torch）
 python server/test_context.py      # 交互上下文（18 项；三层对照 + 冲突规则 + 留档，不需要 torch）
+python server/test_reminders.py    # 提醒与纠错（18 项；偏好 + 五种反馈 + 回退 + 前后对照，不需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（172 项；可选，无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（211 项；可选，无浏览器则 SKIP）
 python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
@@ -507,4 +540,5 @@ python server/e2e_live_check.py    # 直播自检
 - **中期完整任务测试（原始记录 53 条 + 归因清单）** → `docs/midterm_full_task_test.md`
 - **多源状态区分（第 10 周：未尝试 · 失败 · 成功 · 陈旧 · 数据年龄 · 板端观测）** → `docs/multi_source_week10.md`
 - **多源证据交互上下文（第 11 周：三层对照 · 已知事实与追问 · 冲突规则 · 规则版本留档）** → `docs/evidence_context_week11.md`
+- **让用户纠错影响后续提醒（第 12 周：显式偏好 · 五种反馈 · 配置回退 · 前后对照）** → `docs/user_feedback_week12.md`
 - **崩溃修复、上传修复等工作记录** → `docs/`
