@@ -820,6 +820,19 @@ def main_run():
     # 20) 多源状态（第 10 周）：板端观测上报 → 六源四态 → 页面卡片 + 观测流水。
     #     这里用 HTTP 模拟固件的 obs_report_task（每 60s 报 network/clock/imu），
     #     因此不依赖真板子也能验完整条链路。四态判据本身由 test_sources.py 覆盖。
+    #
+    #     先把 imu 的证据钉死：第 12 节故意留了一个「领取却不回执」的任务，它会在
+    #     TASK_DEFAULT_TIMEOUT_S（60 s）后惰性判 timeout，成为 imu 的一条失败证据，
+    #     而 completed_at 记的是**判定那一刻**而不是 expires_at。整轮 UI 断言耗时
+    #     不定，所以先读一次 /sources 触发惰性超时，再补一批更晚的周期上报把 imu
+    #     钉回 ok。顺序反过来的话，超时判定可能落在上传之后，断言就随运行快慢时红时绿。
+    #     这一步顺带在真实 HTTP 上验了「观测与数据证据谁晚谁说话」。
+    get_json("/api/v1/sources?device_id=" + DEV)
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+        "ts_ms": int(time.time() * 1000), "samples": make_samples(3)})
+    check("fresh periodic upload pins imu evidence", st == 201, str(body)[:120])
+
     st, body = post_json("/api/v1/observations", {
         "device_id": DEV, "source": "network", "ok": True,
         "detail": "WiFi 已连接 RSSI=-58dBm IP=192.0.2.31",

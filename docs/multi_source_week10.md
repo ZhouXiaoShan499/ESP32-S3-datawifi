@@ -247,10 +247,13 @@ python server/test_sources.py
 #   因此本脚本只钉状态判据：四态互斥 / 数据年龄 / 暂停≠故障 / 归因不被盖掉 /
 #   观测校验 / 保留策略 / 设备隔离 / 鉴权 / 阈值可配置 / devices 不变重。
 
-# 2) UI 端到端（需要本机 Edge/Chrome 无头模式）
+# 2) UI 端到端（需要本机 Edge/Chrome 无头模式，144 项）
 python server/e2e_ui_check.py
 #   最后一组断言：HTTP 模拟固件上报 network(ok)/clock(失败) → #tab=sources 渲染
 #   六源卡片、四态计数、失败归因、观测流水；同时断言 /devices 字段集合没变。
+#   这组开头先读一次 /sources 触发惰性超时、再补一批周期上报：第 12 节故意留了
+#   「领取却不回执」的任务，它 60 s 后判 timeout 且 completed_at 记的是判定那一刻，
+#   会成为 imu 的失败证据。整轮耗时不定，不按这个顺序钉住证据，imu 断言会时红时绿。
 
 # 3) 板端固件编译（需要 ESP-IDF；本机 v5.4.3）
 build_idf.bat          # 结果写进 build_log.txt，看 BUILD_EXIT=0
@@ -290,7 +293,7 @@ python server/main.py
 | `server/static/index.html` | 第 9 个分区按钮 + `panel-sources`（四态计数条 / 六卡网格 / 说明 / 观测流水表）+ `.src-*` CSS |
 | `server/static/app.js` | `OBS_HISTORY_LIMIT`/`SOURCE_STATE_ORDER`（TDZ 安全位）、`sourcesState`、`renderSourceCounts`/`renderSources`/`renderObsHistory`/`refreshSources`；`TABS` 与 `refreshTab` 接入；主轮询的设备变化补刷与节流跟刷 |
 | `server/test_sources.py` | 新增，18 项断言，不需要 torch |
-| `server/e2e_ui_check.py` | 新增第 20 组：观测上报 → 四态卡片 → 观测流水 → `/devices` 不变重 |
+| `server/e2e_ui_check.py` | 新增第 20 组：观测上报 → 四态卡片 → 观测流水 → `/devices` 不变重（144 项）；开头先触发惰性超时再补一批上报，避免第 12 节遗留任务的 60 s 超时让 imu 断言时红时绿 |
 | `.github/workflows/ci.yml` | `server-tests` job 增加 `test_sources.py` 步骤（六个自测脚本 → 七个） |
 | `README.md` / `PROJECT_STRUCTURE.md` | 同步目录树、接口表、测试表、库表数（九张 → 十张）、分区数（8 → 9） |
 

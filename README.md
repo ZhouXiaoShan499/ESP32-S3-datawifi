@@ -450,7 +450,7 @@ python server/test_vision_inquiry.py  # 视觉主动询问闭环（15 项；打�
 python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
 python server/test_sources.py      # 多源状态区分（18 项；四态判据 + 板端观测，不需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（143 项；可选，无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（144 项；可选，无浏览器则 SKIP）
 python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
