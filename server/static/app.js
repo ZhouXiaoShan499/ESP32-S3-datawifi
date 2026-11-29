@@ -59,6 +59,11 @@ const EVENT_BY_CN = { device: '板端按键', web: '网页' };
 const VISION_ASK_LIMIT = 8;
 const VISION_ASK_ACTION_CN = { accept: '受理', cancel: '忽略', confirm: '确认并重拍' };
 
+/* 第 10 周：多源状态。同样必须放在文件靠上处 —— 深链直达「多源状态」tab 时
+   首轮 poll() 就会调 refreshSources()，常量留在后面会命中 TDZ。 */
+const OBS_HISTORY_LIMIT = 12;
+const SOURCE_STATE_ORDER = ['ok', 'stale', 'failed', 'never'];
+
 const el = (id) => document.getElementById(id);
 const $ = {
   deviceSel: el('deviceSel'),
@@ -589,6 +594,11 @@ async function poll() {
       refreshVision();
     }
 
+    // 同理：深链直达「多源状态」tab 时，设备到手后补刷一次（只在设备变化时触发）。
+    if (activeTab === 'sources' && state.current && sourcesState.device !== state.current) {
+      refreshSources();
+    }
+
     // 3') 摄像头实时画面：主轮询里也顺手试一次（内部有 LIVE_POLL_MIN_MS 最小
     //     间隔 + busy 保护，与下面的独立定时器重复调用无副作用，还顺带覆盖了
     //     切设备 / 点「刷新」后的即时反应）。真正的高频取图由文件末尾的
@@ -634,6 +644,10 @@ async function poll() {
     // 「历史记录」分区可见时顺手跟一次列表（新批次自动出现）；不可见就不打这个接口。
     // activeTab 定义在本文件末尾，但这行在 await 之后才执行，脚本求值早已结束，不会命中 TDZ。
     if (activeTab === 'history' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshHistory();
+
+    // 「多源状态」分区可见时跟一次四态（新批次/新观测自动反映）；不可见就不打接口。
+    // 走节流而不是每轮：/sources 每源要查最近成功/失败证据，比 /devices 重得多。
+    if (activeTab === 'sources' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshSources();
   } catch (e) {
     renderStatus('⚠ ' + e.message, 'error');
   } finally {
@@ -2200,6 +2214,184 @@ async function saveVisionFeedback() {
   } catch (e) {
     renderStatus('⚠ 保存人工反馈失败：' + e.message, 'error');
   }
+}
+
+/* ------------------------------------------------------------------ *
+ *  多源状态区分（第 10 周）
+ *
+ *  六个源各自一张四态卡片 + 一张板端观测流水表。数据来自 GET /api/v1/sources
+ *  （下钻接口，不进 800 ms 主轮询的常驻请求；/devices 保持原样不动）。
+ *  渲染一律 createElement + textContent：detail / note 是板端上报的自由文本，
+ *  拼 innerHTML 等于把存储型 XSS 的入口开给任何能 POST 观测的客户端。
+ * ------------------------------------------------------------------ */
+const sourcesState = { device: '', data: null };
+
+function renderSourceCounts(data) {
+  const box = el('sourcesCounts');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!data) {
+    box.textContent = '—（四态计数未知）';
+    return;
+  }
+  const cn = data.state_cn || {};
+  for (const k of SOURCE_STATE_ORDER) {
+    const chip = document.createElement('span');
+    chip.className = 'src-count';
+    const b = document.createElement('b');
+    b.textContent = String((data.states && data.states[k]) || 0);
+    chip.appendChild(b);
+    chip.appendChild(document.createTextNode(' 个' + (cn[k] || k)));
+    box.appendChild(chip);
+  }
+}
+
+function renderSources(data) {
+  const grid = el('sourcesGrid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  const list = (data && data.sources) || [];
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'photo-empty';
+    empty.textContent = '—（还没有多源状态：请先选择设备）';
+    grid.appendChild(empty);
+    return;
+  }
+  for (const s of list) {
+    const card = document.createElement('div');
+    card.className = 'src-card ' + s.state;
+    card.dataset.source = s.source;      // 便于自动化断言按源定位
+    card.dataset.state = s.state;
+
+    const head = document.createElement('div');
+    head.className = 'src-head';
+    const name = document.createElement('span');
+    name.className = 'src-name';
+    name.textContent = s.name_cn || s.source;
+    head.appendChild(name);
+    const chip = document.createElement('span');
+    chip.className = 'src-chip ' + s.state;
+    chip.textContent = s.state_cn || s.state;
+    head.appendChild(chip);
+    const age = document.createElement('span');
+    age.className = 'src-age';
+    age.textContent = s.age_s == null ? '从未成功' : '数据年龄 ' + s.age_text;
+    head.appendChild(age);
+    card.appendChild(head);
+
+    const note = document.createElement('p');
+    note.className = 'src-note';
+    note.textContent = s.note || '—';
+    card.appendChild(note);
+
+    const meta = document.createElement('p');
+    meta.className = 'src-meta';
+    let m = '证据 ' + s.evidence + ' · 成功 ' + s.ok_count + ' 次 · 失败 ' +
+            s.fail_count + ' 次 · 陈旧阈值 ' + s.stale_after_s + ' s';
+    m += '\n最近成功 ' + (s.last_ok_at_str || '—') +
+         ' · 最近失败 ' + (s.last_fail_at_str || '—');
+    if (s.observation) {
+      m += '\n板端观测 ' + (s.observation.received_at_str || '—') + '：' +
+           (s.observation.detail || (s.observation.ok ? '正常' : '失败'));
+    }
+    meta.textContent = m;
+    card.appendChild(meta);
+    grid.appendChild(card);
+  }
+}
+
+function renderObsHistory(list) {
+  const tb = el('obsHistoryBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（板端还没上报过观测：固件每 60 s 报一次 network / clock / imu）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const o of list) {
+    const tr = document.createElement('tr');
+    const texts = [
+      o.received_at_str || '—',
+      o.source_cn || o.source,
+      null,                       // 第 3 列用 chip 渲染，见下
+      o.detail || '—',
+      o.ts_ms_str || '—',
+      o.ts_ms == null ? '未带时刻' : (o.clock_synced ? '可信' : '未对时'),
+    ];
+    texts.forEach((txt, i) => {
+      const td = document.createElement('td');
+      if (i === 2) {
+        const chip = document.createElement('span');
+        chip.className = 'src-chip ' + (o.ok ? 'ok' : 'failed');
+        chip.textContent = o.ok ? '成功' : '失败';
+        td.appendChild(chip);
+      } else {
+        td.textContent = txt;
+      }
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+/** 拉一次多源状态 + 观测流水。两块各自 try/catch：流水挂了不该把卡片一起清空。 */
+async function refreshSources() {
+  const badge = el('sourcesBadge');
+  const info = el('sourcesInfo');
+  if (!state.current) {
+    sourcesState.device = '';
+    sourcesState.data = null;
+    renderSourceCounts(null);
+    renderSources(null);
+    renderObsHistory([]);
+    if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    if (info) info.textContent = '';
+    return;
+  }
+  let data;
+  try {
+    data = await apiGet('/api/v1/sources?device_id=' + encodeURIComponent(state.current));
+  } catch (e) {
+    if (badge) { badge.className = 'badge off'; badge.textContent = '不可用'; }
+    const grid = el('sourcesGrid');
+    if (grid) {
+      grid.innerHTML = '';
+      const box = document.createElement('div');
+      box.className = 'photo-empty';
+      box.textContent = '—（多源状态查询失败：' + e.message + '）';
+      grid.appendChild(box);
+    }
+    return;
+  }
+  sourcesState.device = state.current;
+  sourcesState.data = data;
+  renderSourceCounts(data);
+  renderSources(data);
+  const st = data.states || {};
+  if (badge) {
+    badge.className = 'badge ' + (st.failed ? 'err' : st.stale ? 'warn' : st.ok ? 'ok' : 'off');
+    badge.textContent = st.failed ? st.failed + ' 个源失败'
+      : st.stale ? st.stale + ' 个源陈旧'
+      : st.ok ? st.ok + ' 个源在更新' : '全部未尝试';
+  }
+  if (info) info.textContent = '· 生成于 ' + (data.generated_at_str || '—');
+
+  let obs = [];
+  try {
+    const o = await apiGet('/api/v1/observations?device_id=' +
+                           encodeURIComponent(state.current) +
+                           '&limit=' + OBS_HISTORY_LIMIT);
+    obs = (o && o.observations) || [];
+  } catch (e) {
+    obs = [];
+  }
+  renderObsHistory(obs);
 }
 
 /** /api/v1/latest 现在带回 trigger / request_id，回填到数据卡片 */
@@ -4028,9 +4220,9 @@ function initBoardVoice() {
 initBoardVoice();
 
 /* ------------------------------------------------------------------ *
- *  功能分区（同一页面内切换，避免 9 张卡片竖着堆成一长条）
+ *  功能分区（同一页面内切换，避免十几张卡片竖着堆成一长条）
  *
- *  6 个分区按钮 ↔ 6 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
+ *  9 个分区按钮 ↔ 9 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
  *  所有卡片/控件的元素 id 都没改，隐藏只是给面板加/去 .active；DOM 一直在，
  *  所以 800 ms 主轮询照常把数据写进"看不见"的卡片，切过去看到的就是最新的。
  *
@@ -4041,7 +4233,7 @@ initBoardVoice();
  *      同步代码只碰 DOM；所有刷新调用都发生在初始化之后或事件回调里。
  * ------------------------------------------------------------------ */
 
-const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event'];
+const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event', 'sources'];
 const TAB_KEY = 'imu_web_tab';    // localStorage：记住上次停留的分区，下次打开还停在那页
 let activeTab = 'data';
 
@@ -4092,6 +4284,8 @@ function refreshTab(id) {
     refreshVision();           // 推理结果 + 四类样例 + 汇总
   } else if (id === 'event') {
     refreshEvents(true);       // 闭环事件卡片 + 流水表
+  } else if (id === 'sources') {
+    refreshSources();          // 六源四态 + 板端观测流水（第 10 周）
   }
 }
 

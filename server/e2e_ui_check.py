@@ -33,6 +33,11 @@ Web 界面端到端自检（可选，需要本机已安装 Edge 或 Chrome 的�
     开始/停止录音、停止任务、停止播报、清空重输与 request_id 时序日志；
     ?autovoice=1 走一次真实文字→Agent→结果气泡/耗时日志链路（不伪造麦克风）。
 
+  * 多源状态（第 10 周，最后一次 dump）：用 HTTP 模拟固件 obs_report_task 上报
+    network(ok) / clock(失败) 两条观测 → #tab=sources 渲染六源四态卡片（每卡带
+    data-source/data-state）、四态计数、失败归因文案与板端观测流水表；
+    同时断言 /api/v1/devices 字段集合没变（800ms 轮询接口不能被拖重）。
+
 运行：python server/e2e_ui_check.py
   未找到浏览器时打印 [SKIP] 并以 0 退出；可用 EDGE_PATH 指定浏览器可执行文件。
 """
@@ -811,6 +816,69 @@ def main_run():
     nlu_mode = field(dom15, "voiceNluState")
     check("voice assistant shows the actual language-parser mode",
           "LLM" in nlu_mode or "关键词回退" in nlu_mode, nlu_mode)
+
+    # 20) 多源状态（第 10 周）：板端观测上报 → 六源四态 → 页面卡片 + 观测流水。
+    #     这里用 HTTP 模拟固件的 obs_report_task（每 60s 报 network/clock/imu），
+    #     因此不依赖真板子也能验完整条链路。四态判据本身由 test_sources.py 覆盖。
+    st, body = post_json("/api/v1/observations", {
+        "device_id": DEV, "source": "network", "ok": True,
+        "detail": "WiFi 已连接 RSSI=-58dBm IP=192.0.2.31",
+        "metrics": {"rssi_dbm": -58, "ip": "192.0.2.31"},
+        "ts_ms": int(time.time() * 1000),
+    })
+    check("board network observation accepted",
+          st == 201 and body["source_state"]["state"] == "ok"
+          and body["observation"]["clock_synced"] is True, str(body)[:220])
+    st, body = post_json("/api/v1/observations", {
+        "device_id": DEV, "source": "clock", "ok": False,
+        "detail": "SNTP 未同步（epoch 不可信）", "ts_ms": 12345678,
+    })
+    check("board clock observation marks failure",
+          st == 201 and body["source_state"]["state"] == "failed"
+          and body["observation"]["clock_synced"] is False, str(body)[:220])
+
+    st, body = get_json("/api/v1/sources?device_id=" + DEV)
+    by_src = {s["source"]: s for s in body["sources"]}
+    check("sources api derives four states per source",
+          st == 200 and len(body["sources"]) == 6
+          and by_src["imu"]["state"] == "ok"
+          and by_src["network"]["state"] == "ok"
+          and by_src["clock"]["state"] == "failed"
+          and "SNTP" in by_src["clock"]["fail_reason"], str(body)[:260])
+    check("sources api reports data age and threshold",
+          by_src["imu"]["age_s"] is not None
+          and by_src["imu"]["stale_after_s"] == 90.0
+          and by_src["imu"]["age_text"], str(by_src["imu"])[:200])
+    st, body = get_json("/api/v1/devices")
+    row = next(d for d in body["devices"] if d["device_id"] == DEV)
+    check("devices endpoint stays lightweight",
+          set(row) == {"device_id", "uploads", "photos", "last_seen",
+                       "pending_tasks", "periodic_paused"}, str(row)[:200])
+
+    doms = dump_dom(browser, BASE + "/ui/#tab=sources")
+    check("sources tab is the active panel",
+          "tab-panel active" in elem_class(doms, "panel-sources"),
+          elem_class(doms, "panel-sources"))
+    check("sources badge flags the failed source",
+          "1 个源失败" in field(doms, "sourcesBadge"), field(doms, "sourcesBadge"))
+    counts = any_text(doms, "sourcesCounts")
+    check("sources counts show all four states",
+          all(w in counts for w in ("成功", "陈旧", "失败", "未尝试")), counts[:200])
+    grid = any_text(doms, "sourcesGrid")
+    check("source cards carry per-source state",
+          'data-source="network" data-state="ok"' in grid
+          and 'data-source="clock" data-state="failed"' in grid
+          and 'data-source="imu"' in grid, grid[:260])
+    check("failed source card explains why",
+          "SNTP 未同步" in grid and "最近一次证据是失败" in grid, grid[:260])
+    check("sources hint separates stale from failed",
+          "陈旧不等于失败" in doms and "主动暂停" in doms, "hint")
+    obs_tb = tbody_html(doms, "obsHistoryBody")
+    check("observation history lists board reports",
+          "RSSI=-58dBm" in obs_tb and "网络连接" in obs_tb and "时钟同步" in obs_tb,
+          obs_tb[:260])
+    check("observation history marks unsynced clock",
+          "未对时" in obs_tb, obs_tb[:260])
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 
