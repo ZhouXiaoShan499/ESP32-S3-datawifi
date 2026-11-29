@@ -52,6 +52,13 @@ const EVENT_LIMIT = 8;
 const EVENT_ACTION_CN = { accept: '回应', cancel: '取消', confirm: '确认完成' };
 const EVENT_BY_CN = { device: '板端按键', web: '网页' };
 
+/* 第 9 周：视觉主动询问。与 EVENT_LIMIT 同理必须放在文件靠上处 —— 深链直达
+   「视觉」tab 时首轮 poll() 就会调 refreshVision()，常量留在后面会命中 TDZ。
+   询问就是一条 kind=vision_* 的 event，所以响应仍走 /events/respond，
+   只是三个动作的话术换成「受理 / 忽略 / 确认并重拍」。 */
+const VISION_ASK_LIMIT = 8;
+const VISION_ASK_ACTION_CN = { accept: '受理', cancel: '忽略', confirm: '确认并重拍' };
+
 const el = (id) => document.getElementById(id);
 const $ = {
   deviceSel: el('deviceSel'),
@@ -194,13 +201,13 @@ const $ = {
 };
 
 const state = { busy: false, devices: [], current: '', lastPoints: [], unit: '',
-                eventRid: '' };
+                eventRid: '', eventIsVision: false };
 
 // 视觉结果页的状态放这里（而不是挨着它的渲染函数）：poll() 在 663 行就第一次跑，
 // 深链直达「视觉」tab 时要在首轮轮询里补刷一次，那时代码还没走到文件后半段，
 // 声明放在后面会命中 TDZ。device 用来判断「设备变了才需要重拉」。
 const visionState = { filter: 'all', rows: [], summary: null, pendingId: null,
-                      device: '' };
+                      device: '', asks: [], askPolicy: null };
 
 /* ------------------------------------------------------------------ *
  * 工具
@@ -1321,6 +1328,16 @@ function setEventButtons(enabled) {
   }
 }
 
+/** 按钮话术随事件类型切换：视觉询问的 confirm 会附带重拍，叫「确认完成」会误导 */
+function setEventButtonLabels(isVision) {
+  const cn = isVision ? VISION_ASK_ACTION_CN : EVENT_ACTION_CN;
+  for (const [btn, action] of [[$.eventAcceptBtn, 'accept'],
+                               [$.eventCancelBtn, 'cancel'],
+                               [$.eventConfirmBtn, 'confirm']]) {
+    if (btn) btn.textContent = isVision ? cn[action] : cn[action] + '（' + action + '）';
+  }
+}
+
 function renderEventDetail(ev) {
   if (!ev) {
     $.eventRid.textContent = '—';
@@ -1331,19 +1348,24 @@ function renderEventDetail(ev) {
     $.eventResponded.textContent = '—';
     $.eventTtl.textContent = '—';
     setEventButtons(false);
+    setEventButtonLabels(false);
     state.eventRid = '';
+    state.eventIsVision = false;
     return;
   }
 
   state.eventRid = ev.request_id;
+  state.eventIsVision = !!ev.is_vision;
+  const actionCn = ev.is_vision ? VISION_ASK_ACTION_CN : EVENT_ACTION_CN;
   $.eventRid.textContent = ev.request_id;
   $.eventStatus.textContent = ev.status_cn + '（' + ev.status + '）'
     + (ev.terminal ? ' · 已终结' : '');
-  $.eventSource.textContent = ev.device_id + ' / ' + ev.kind;
+  $.eventSource.textContent = ev.device_id + ' / ' + (ev.kind_cn || ev.kind)
+    + (ev.is_vision && ev.photo_id ? ' · 照片 #' + ev.photo_id : '');
   $.eventDeviceTs.textContent = fmtEventDeviceTs(ev);
   $.eventCreated.textContent = ev.created_at_str || fmtTsMs(ev.created_at * 1000);
   $.eventResponded.textContent = ev.responded_at_str
-    ? (EVENT_ACTION_CN[ev.response] || ev.response || '—')
+    ? (actionCn[ev.response] || ev.response || '—')
       + ' · ' + (EVENT_BY_CN[ev.responded_by] || ev.responded_by || '—')
       + ' · ' + ev.responded_at_str
     : '—（尚无响应）';
@@ -1353,6 +1375,7 @@ function renderEventDetail(ev) {
 
   // 终态事件没有可响应动作；待处理/已回应才能点
   setEventButtons(!ev.terminal);
+  setEventButtonLabels(!!ev.is_vision);
 }
 
 function renderEventHistory(list) {
@@ -1370,7 +1393,8 @@ function renderEventHistory(list) {
       ev.request_id.slice(0, 12) + '…',
       ev.device_id,
       ev.status_cn,
-      EVENT_ACTION_CN[ev.response] || ev.response || '—',
+      (ev.is_vision ? VISION_ASK_ACTION_CN : EVENT_ACTION_CN)[ev.response]
+        || ev.response || '—',
       EVENT_BY_CN[ev.responded_by] || ev.responded_by || '—',
       ev.closed_at_str || '—',
     ];
@@ -1423,12 +1447,17 @@ async function respondEvent(action) {
     return;
   }
   setEventButtons(false);
+  const actionCn = state.eventIsVision ? VISION_ASK_ACTION_CN : EVENT_ACTION_CN;
   try {
-    await apiPost('/api/v1/events/respond',
-                  { request_id: rid, action: action, by: 'web' });
-    $.eventStatusLine.textContent = '已发送「' + (EVENT_ACTION_CN[action] || action)
-      + '」：' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    const res = await apiPost('/api/v1/events/respond',
+                              { request_id: rid, action: action, by: 'web' });
+    const task = res && res.recapture_task;
+    $.eventStatusLine.textContent = '已发送「' + (actionCn[action] || action) + '」：'
+      + new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      + (task ? ' · 重拍任务 ' + shortRid(task.request_id) + ' 已下发' : '');
+    if (task && task.request_id) watchTask(task.request_id);
     await refreshEvents(true);
+    if (state.eventIsVision) refreshVision();
   } catch (e) {
     $.eventStatusLine.textContent = '⚠ 响应失败：' + e.message;
     setEventButtons(true);
@@ -1699,6 +1728,199 @@ function visionBucketOf(r) {
   return 'normal';
 }
 
+/* ------------------------------------------------------------------ *
+ *  第 9 周：视觉主动询问（服务端登记 → 人确认/忽略 → 收口）
+ *
+ *  询问本体就是一条 kind=vision_* 的 event，所以这里不新造状态机：
+ *  GET /vision/inquiries 拿「询问 + 照片上下文」，响应仍打 /events/respond。
+ *  confirm 会附带一条 camera 重拍任务，拿到后交给 watchTask() 跟到板端拍完。
+ * ------------------------------------------------------------------ */
+
+/** 询问状态 → 角标配色：待处理最红（要人做决定），已回应黄，终态灰/绿 */
+function askBadgeClass(ev) {
+  if (ev.status === 'pending') return 'err';
+  if (ev.status === 'ack') return 'warn';
+  return ev.status === 'completed' ? 'ok' : 'off';
+}
+
+/** 策略行：让人知道「为什么只有一条」——冷却与去重是刻意的，不是漏报 */
+function renderVisionAskPolicy(data) {
+  const box = el('visionAskPolicy');
+  if (!box) return;
+  if (!data) { box.textContent = '—（询问策略未知）'; return; }
+  const s = (visionState.summary && visionState.summary.inquiries) || {};
+  box.innerHTML = data.enabled === false
+    ? '<span class="warn">主动询问已关闭（SENSOR_VISION_INQUIRY=0）：视觉结果照常出，只是不再登记询问</span>'
+    : '待处理 <b>' + (data.pending || 0) + '</b> 条 · 累计 <b>' + (s.total || 0) +
+      '</b> 条（确认 ' + (s.confirmed || 0) + ' · 忽略 ' + (s.ignored || 0) +
+      ' · 无人处理 ' + (s.unanswered || 0) + '）' +
+      '<br>冷却 <b>' + (data.cooldown_s ?? '—') + ' s</b> · 有效期 <b>' +
+      (data.ttl_s ?? '—') + ' s</b> · 同类型未终态不再催';
+}
+
+/** 询问队列：未终态排前面（要人做决定），终态按时间倒序跟在后面 */
+function renderVisionAsks() {
+  const box = el('visionAskList');
+  if (!box) return;
+  const list = visionState.asks || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="photo-empty">—（还没有主动询问：拍一张遮挡或模糊的照片就会出现在这里）</div>';
+    return;
+  }
+  const open = list.filter((e) => !e.terminal);
+  const closed = list.filter((e) => e.terminal);
+  box.innerHTML = '';
+  for (const ev of open.concat(closed)) {
+    const item = document.createElement('div');
+    item.className = 'vision-ask ' + (ev.terminal ? 'closed' : ev.status);
+
+    if (ev.photo_url && !ev.photo_purged) {
+      const img = document.createElement('img');
+      img.src = ev.photo_url;
+      img.alt = 'photo #' + ev.photo_id;
+      img.title = '点击查看原图';
+      img.addEventListener('click', () => window.open(ev.photo_url, '_blank', 'noopener'));
+      item.appendChild(img);
+    }
+
+    const body = document.createElement('div');
+    body.className = 'vision-ask-body';
+
+    const head = document.createElement('div');
+    head.className = 'vision-ask-head';
+    const chip = document.createElement('span');
+    chip.className = 'vision-chip ' + (ev.label === 'blocked' ? 'blocked'
+      : ev.decision === 'rejected' ? 'rejected' : 'low');
+    chip.textContent = ev.kind_cn || ev.kind;
+    head.appendChild(chip);
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + askBadgeClass(ev);
+    badge.textContent = ev.status_cn;
+    head.appendChild(badge);
+    const pid = document.createElement('span');
+    pid.className = 'vision-ask-meta';
+    pid.textContent = '照片 #' + ev.photo_id +
+      (ev.score_pct == null ? '' : ' · 置信度 ' + ev.score_pct + '%') +
+      (ev.photo_purged ? ' · 照片已失效' : '');
+    head.appendChild(pid);
+    body.appendChild(head);
+
+    const text = document.createElement('p');
+    text.className = 'vision-ask-text';
+    text.textContent = ev.note || '—';
+    body.appendChild(text);
+
+    const meta = document.createElement('p');
+    meta.className = 'vision-ask-meta';
+    meta.textContent = '登记 ' + (ev.created_at_str || '—') +
+      (ev.terminal
+        ? ' · 收口 ' + (ev.closed_at_str || '—') +
+          '（' + (VISION_ASK_ACTION_CN[ev.response] || ev.response || '无人处理') + '）'
+        : ' · ' + (ev.ttl_left_s > 0 ? ev.ttl_left_s.toFixed(0) + ' s 后过期' : '已过期'));
+    body.appendChild(meta);
+
+    if (!ev.terminal) {
+      const acts = document.createElement('div');
+      acts.className = 'vision-ask-actions';
+      for (const action of ['confirm', 'cancel', 'accept']) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = VISION_ASK_ACTION_CN[action];
+        if (action === 'confirm') btn.className = 'primary';
+        btn.addEventListener('click', () => askRespond(ev.request_id, action));
+        acts.appendChild(btn);
+      }
+      body.appendChild(acts);
+    }
+    item.appendChild(body);
+    box.appendChild(item);
+  }
+}
+
+function renderVisionAskHistory(list) {
+  const tb = el('visionAskHistoryBody');
+  if (!tb) return;
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="6">—（该设备还没有主动询问）</td></tr>';
+    return;
+  }
+  tb.innerHTML = '';
+  for (const ev of list) {
+    const tr = document.createElement('tr');
+    const cells = [
+      ev.created_at_str || '—',
+      ev.kind_cn || ev.kind,
+      '#' + ev.photo_id,
+      ev.status_cn,
+      VISION_ASK_ACTION_CN[ev.response] || ev.response || '—',
+      ev.closed_at_str || '—',
+    ];
+    for (const c of cells) {
+      const td = document.createElement('td');
+      td.textContent = c;
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+}
+
+/** 拉询问队列。自带 try/catch：询问接口挂了不该把结果表一起清空。 */
+async function refreshVisionInquiries() {
+  const badge = el('visionAskBadge');
+  if (!state.current) {
+    visionState.asks = [];
+    renderVisionAsks();
+    renderVisionAskHistory([]);
+    renderVisionAskPolicy(null);
+    if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    return;
+  }
+  let data;
+  try {
+    data = await apiGet('/api/v1/vision/inquiries?device_id=' +
+                        encodeURIComponent(state.current) +
+                        '&limit=' + VISION_ASK_LIMIT);
+  } catch (e) {
+    if (badge) { badge.className = 'badge off'; badge.textContent = '不可用'; }
+    const box = el('visionAskList');
+    if (box) box.innerHTML = '<div class="photo-empty">—（询问查询失败：' + e.message + '）</div>';
+    return;
+  }
+  visionState.asks = (data && data.inquiries) || [];
+  visionState.askPolicy = data || null;
+  renderVisionAsks();
+  renderVisionAskHistory(visionState.asks);
+  renderVisionAskPolicy(data);
+  if (badge) {
+    const pending = (data && data.pending) || 0;
+    badge.className = 'badge ' + (pending > 0 ? 'err' : (visionState.asks.length ? 'ok' : 'off'));
+    badge.textContent = pending > 0 ? pending + ' 条待处理'
+      : (visionState.asks.length ? '最近 ' + visionState.asks.length + ' 条' : '无询问');
+  }
+}
+
+/** 回答一条询问：confirm 会附带重拍任务，拿到后跟到板端拍完 */
+async function askRespond(rid, action) {
+  if (action === 'cancel' &&
+      !window.confirm('忽略这条询问？\n镜头问题不会因此消失，冷却期过后判出同样问题会再问一次。')) {
+    return;
+  }
+  try {
+    const res = await apiPost('/api/v1/events/respond',
+                              { request_id: rid, action: action, by: 'web' });
+    const task = res && res.recapture_task;
+    renderStatus('已' + (VISION_ASK_ACTION_CN[action] || action) +
+                 (task ? '，重拍任务 ' + shortRid(task.request_id) + ' 已下发（板端 ≤3 s 领取）'
+                       : '：' + new Date().toLocaleTimeString('zh-CN', { hour12: false })),
+                 'info');
+    if (task && task.request_id) watchTask(task.request_id);
+    await refreshVision();
+    refreshGallery();
+  } catch (e) {
+    renderStatus('⚠ 回答询问失败：' + e.message, 'error');
+  }
+}
+
 /** 拉一次结果 + 汇总，然后整块重画（数据量小，全量重画比局部增量更好维护） */
 async function refreshVision() {
   const wrap = el('visionTableWrap');
@@ -1706,6 +1928,7 @@ async function refreshVision() {
   if (!state.current) {
     if (wrap) wrap.innerHTML = '<div class="photo-empty">—（请先选择设备）</div>';
     if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    await refreshVisionInquiries();
     return;
   }
   let data, summary;
@@ -1745,6 +1968,8 @@ async function refreshVision() {
   renderVisionSummary(summary || {});
   renderVisionBuckets();
   renderVisionTable();
+  // 询问卡片要用 summary.inquiries 的累计计数，所以放在汇总落进 visionState 之后
+  await refreshVisionInquiries();
 }
 
 /** 汇总条：四类计数 + 人工复核准确率 + 高分误判率（第 8 周的核心结论） */
@@ -1820,7 +2045,7 @@ function renderVisionTable() {
   table.className = 'vision-table';
   const thead = document.createElement('thead');
   thead.innerHTML = '<tr><th>照片</th><th>判定</th><th>场景</th><th>模型版本</th>' +
-    '<th>结论</th><th>人工反馈</th><th>操作</th></tr>';
+    '<th>结论</th><th>人工反馈</th><th>询问</th><th>操作</th></tr>';
   table.appendChild(thead);
   const tbody = document.createElement('tbody');
 
@@ -1872,6 +2097,20 @@ function renderVisionTable() {
       tdHuman.textContent = '未复核';
     }
     tr.appendChild(tdHuman);
+
+    // 询问列：这张照片有没有触发过主动询问、现在收口了没有（第 9 周）
+    const tdAsk = document.createElement('td');
+    if (r.inquiry) {
+      const chip = document.createElement('span');
+      chip.className = 'badge ' + askBadgeClass(r.inquiry);
+      chip.textContent = r.inquiry.status_cn;
+      chip.title = (r.inquiry.kind_cn || r.inquiry.kind) + ' · ' +
+        (r.inquiry.note || '') + ' · 登记 ' + (r.inquiry.created_at_str || '—');
+      tdAsk.appendChild(chip);
+    } else {
+      tdAsk.textContent = '未询问';
+    }
+    tr.appendChild(tdAsk);
 
     const tdAct = document.createElement('td');
     const box = document.createElement('div');
