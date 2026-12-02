@@ -174,6 +174,9 @@ feature/user-feedback-week12          c6fd642  ← 当前 HEAD
 
 ### P1 第 9 周补齐「语音 + 视觉 + 实体」协同
 
+> **状态：已完成（2026-12-02）**。落地说明与验收对照见
+> `docs/voice_vision_device_synergy.md`；`test_synergy.py` 42 项全绿。
+
 #### P1-a 新工具 `respond_inquiry`
 
 `server/agent/tools/events.py` 增加：
