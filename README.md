@@ -71,6 +71,7 @@ data_capture_sim/
 │   ├── e2e_full_task.py        # 中期完整任务链路（原始记录 + 归因清单）
 │   ├── e2e_device_check.py
 │   ├── e2e_live_check.py
+│   ├── demo_inquiry.py         # 造一条真实的视觉询问（演示/自测，不需要真机遮挡）
 │   ├── photos/                 # 照片目录（gitignore）
 │   └── static/                 # Web 页面
 │       ├── index.html
@@ -534,13 +535,14 @@ python server/test_capture_permission.py  # 按需拍照权限/审计（39 项�
 python server/test_events.py       # 闭环事件自测（27 项）
 python server/test_agent.py        # AI Agent 自测（24 项；不需要 openai、不联网）
 python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克风，合成音频 + mock 识别）
+python server/test_synergy.py      # 语音+视觉+实体协同（44 项；真 WAV + 打桩识别，不联网）
 python server/test_vision_inquiry.py  # 视觉主动询问闭环（15 项；打桩推理，不需要 torch）
 python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
 python server/test_sources.py      # 多源状态区分（18 项；四态判据 + 板端观测，不需要 torch）
 python server/test_context.py      # 交互上下文（18 项；三层对照 + 冲突规则 + 留档，不需要 torch）
 python server/test_reminders.py    # 提醒与纠错（18 项；偏好 + 五种反馈 + 回退 + 前后对照，不需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（213 项；可选，无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（228 项；可选，无浏览器则 SKIP）
 python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检

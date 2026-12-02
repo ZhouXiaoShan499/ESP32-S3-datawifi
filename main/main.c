@@ -217,8 +217,15 @@
 #define INQUIRY_RESP_BUF_LEN     1024
 #define INQUIRY_TEXT_LEN         40
 /* 闪烁字节高位置 1 = 慢闪：低 7 位仍是次数。用它把「有询问」与闭环的
- * 1/2/3/4 次快闪区分开，不必再造一个队列或第二个 LED 状态机。 */
+ * 1/2/3/4 次快闪区分开，不必再造一个队列或第二个 LED 状态机。
+ * 第 9 周补：视觉询问改成「常亮直到人回答」—— 现场演示时人常常背对板子，
+ * 慢闪两下（1 秒）错过就再没有提示了。为此再借一位：
+ *   0x80 = slow（慢闪；次数为 0 时表示常亮）
+ *   0x40 = 回静息（询问收口，灯恢复 LOOP_LED_REST_ON）
+ * 低 6 位留给次数（闭环最多 4 下）。 */
 #define LOOP_BLINK_SLOW_FLAG     0x80
+#define LOOP_BLINK_REST_FLAG     0x40
+#define LOOP_BLINK_COUNT_MASK    0x3F
 #define LOOP_BLINK_SLOW_ON_MS    500
 #define LOOP_BLINK_SLOW_OFF_MS   500
 
@@ -1038,7 +1045,14 @@ static void refresh_ui(void)
     if (s_stand_label_ui) {
         char status_buf[64];
         if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            if (s_fall_protocol_active) {
+            if (s_inquiry_active && s_inquiry_text[0]) {
+                /* 第 9 周补：ASK 提到五种动作协议之前。原顺序把协议放第一位，
+                 * 现场一边跑站立/上下楼、一边等回答时，ASK 被压在这行下面看不见。
+                 * 两者的损失不对等：询问有 TTL（默认 5 分钟）且过期不补问，
+                 * 协议进度是连续量、晚几分钟看不会丢 —— 所以协议临时让位。
+                 * 协议本身照常在跑，只是这一行不显示进度。 */
+                snprintf(status_buf, sizeof(status_buf), "%s", s_inquiry_text);
+            } else if (s_fall_protocol_active) {
                 snprintf(status_buf, sizeof(status_buf), "%s", s_fall_display);
             } else if (s_jump_protocol_active) {
                 snprintf(status_buf, sizeof(status_buf), "%s", s_jump_display);
@@ -1048,11 +1062,6 @@ static void refresh_ui(void)
                 snprintf(status_buf, sizeof(status_buf), "%s", s_stairs_display);
             } else if (s_stand_protocol_active) {
                 snprintf(status_buf, sizeof(status_buf), "%s", s_stand_display);
-            } else if (s_inquiry_active && s_inquiry_text[0]) {
-                /* 第 9 周：视觉询问优先于闭环与普通状态——这是「系统正在等人
-                 * 回答」，必须先看得见。五种动作协议运行时这一行仍归协议：
-                 * 那是用户主动开启的现场会话，进度被打断比晚几秒看到 ASK 更糟。 */
-                snprintf(status_buf, sizeof(status_buf), "%s", s_inquiry_text);
             } else if (s_loop_state != LOOP_IDLE && s_loop_status_text[0]) {
                 /* 闭环事件进行中：这一行让给闭环状态（LOOP:TRIG / WAIT / DONE…）。
                  * 优先于 s_status_text，是因为闭环状态是"用户刚刚按了按键"的直接
@@ -5348,10 +5357,20 @@ static void loop_led_task(void *arg)
         if (xQueueReceive(s_led_blink_queue, &times, portMAX_DELAY) != pdTRUE) {
             continue;
         }
+        if ((times & LOOP_BLINK_REST_FLAG) != 0) {
+            /* 询问收口：回静息；若此刻又来了新询问，保持常亮 */
+            loop_led_apply((LOOP_LED_REST_ON || s_inquiry_active) ? true : false);
+            continue;
+        }
         /* 高位 = 慢闪（视觉询问），低位 = 次数（闭环反馈）。
          * 同一个队列、同一份节拍循环，不再造第二个 LED 状态机。 */
         bool slow = (times & LOOP_BLINK_SLOW_FLAG) != 0;
-        uint8_t count = times & (uint8_t)~LOOP_BLINK_SLOW_FLAG;
+        uint8_t count = times & LOOP_BLINK_COUNT_MASK;
+        if (slow && count == 0) {
+            /* 询问在等人回答：常亮，不回静息。人背对板子时也看得见。 */
+            loop_led_apply(true);
+            continue;
+        }
         uint32_t on_ms = slow ? LOOP_BLINK_SLOW_ON_MS : LOOP_BLINK_ON_MS;
         uint32_t off_ms = slow ? LOOP_BLINK_SLOW_OFF_MS : LOOP_BLINK_OFF_MS;
         for (uint8_t i = 0; i < count; i++) {
@@ -5360,7 +5379,10 @@ static void loop_led_task(void *arg)
             loop_led_apply(false);
             vTaskDelay(pdMS_TO_TICKS(off_ms));
         }
-        loop_led_apply(LOOP_LED_REST_ON ? true : false);
+        /* 回静息，但「未回答的询问」优先：闭环闪灯不能把 ASK 的常亮顶掉。
+         * s_inquiry_active 是 volatile bool，这里只决定灯亮不亮，读到上一拍
+         * 的值最多让灯多亮 20 ms，不值得为它再抢一次 s_state_mutex。 */
+        loop_led_apply((LOOP_LED_REST_ON || s_inquiry_active) ? true : false);
         /* 两组反馈之间留空隙，避免连按事件时糊成一片看不出次数 */
         vTaskDelay(pdMS_TO_TICKS(LOOP_BLINK_GAP_MS));
     }
@@ -5372,6 +5394,17 @@ static void loop_led_flash(uint8_t times)
 {
     if (s_led_blink_queue != NULL && times > 0) {
         xQueueOverwrite(s_led_blink_queue, &times);
+    }
+}
+
+/* 视觉询问专用：on=true 常亮（等人回答），on=false 回静息。
+ * 与 loop_led_flash 共用同一个队列，不另造状态机；同样不阻塞。 */
+static void loop_led_hold(bool on)
+{
+    uint8_t cmd = on ? (uint8_t)LOOP_BLINK_SLOW_FLAG
+                     : (uint8_t)LOOP_BLINK_REST_FLAG;
+    if (s_led_blink_queue != NULL) {
+        xQueueOverwrite(s_led_blink_queue, &cmd);
     }
 }
 
@@ -5802,6 +5835,9 @@ static void inquiry_set_state(bool active, const char *text, const char *rid)
         xSemaphoreGive(s_state_mutex);
     }
     if (changed) {
+        /* 绿灯跟着状态走：有询问常亮、收口回静息。放在这里而不是轮询里，
+         * 是因为这是询问状态机的唯一入口 —— 不会出现「屏幕已经清了，灯还亮着」。 */
+        loop_led_hold(active);
         refresh_ui();
     }
 }
@@ -5928,8 +5964,8 @@ static void inquiry_task(void *arg)
             snprintf(prev_rid, sizeof(prev_rid), "%s", rid);
             showing = true;
             if (is_new) {
-                /* 慢闪两下：新询问到了，与闭环的 1/2/3/4 次快闪一眼可分 */
-                loop_led_flash(LOOP_BLINK_SLOW_FLAG | 2);
+                /* 不再慢闪两下（1 秒，人背对板子就错过）：常亮由
+                 * inquiry_set_state → loop_led_hold 统一处理，这里只留日志。 */
                 ESP_LOGI(TAG, "[inquiry] pending: %s", text);
             }
         } else if (got == 0 && showing) {

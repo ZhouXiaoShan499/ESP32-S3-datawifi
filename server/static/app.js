@@ -71,6 +71,23 @@ const EVENT_BY_CN = { device: '板端按键', web: '网页' };
 const VISION_ASK_LIMIT = 8;
 const VISION_ASK_ACTION_CN = { accept: '受理', cancel: '忽略', confirm: '确认并重拍' };
 
+/* 第 9 周补：视觉询问的「全局信号」。上面那些常量只在视觉分区里用，这一组是
+   跨分区的 —— 人停在实时数据/事件闭环时，也得知道板端正在等他回答。
+   为什么是 3 s 而不是跟着 800 ms 主轮询：这条接口要跑惰性过期 + JOIN photos，
+   比 /devices 重得多；而「有没有人等我」这件事，晚 2 秒知道没有区别。
+   关闭语音播报是刻意选择：答辩现场突然出声比「看不见」更糟，要开有显式入口。 */
+const INQUIRY_SIGNAL_MS = 3000;
+const INQUIRY_LABEL_CN = { clear: '画面可用', blocked: '镜头被遮挡', degraded: '画面不可用' };
+const INQUIRY_SIGNAL = {
+  at: 0,          // 上次查询时刻（ms），节流用
+  pending: 0,     // 未处理条数（服务端全量 COUNT，不是 limit 截断后的长度）
+  top: null,      // 最新一条 status=pending 的询问
+  dismissed: '',  // 被 × 收起的 request_id：只影响横幅，角标照旧
+  spoken: '',     // 已播报过的 request_id，避免每 3 s 重念一遍
+  speak: false,   // 语音播报开关（默认关）
+  voice: '',      // 选中的中文 voice 名，空 = 系统没装中文语音包
+};
+
 /* 第 10 周：多源状态。同样必须放在文件靠上处 —— 深链直达「多源状态」tab 时
    首轮 poll() 就会调 refreshSources()，常量留在后面会命中 TDZ。 */
 const OBS_HISTORY_LIMIT = 12;
@@ -631,6 +648,10 @@ async function poll() {
     }
     renderStatus('', 'hidden'); // 清空状态条
 
+    // 视觉主动询问的全局信号：与当前分区无关，任何 tab 都要能感知。
+    // 内部 3 s 节流 + 自带 try/catch，且不 await —— 提示慢一拍不该拖住 800 ms 主轮询。
+    refreshInquirySignal();
+
     const devs = (data && data.devices) || [];
     const ids = devs.map((d) => d.device_id);
     state.devices = ids;
@@ -769,6 +790,64 @@ $.deviceSel.addEventListener('change', () => {
 });
 
 $.refreshBtn.addEventListener('click', () => poll());
+
+/* 询问横幅的三个出口（第 9 周补）。放在这里而不是文件末尾：横幅是首屏就存在的
+   元素，首轮 poll() 可能在脚本求值时就把 pending 填进去，按钮必须先能点。
+   三个动作的语义差别是刻意的：
+     · 去处理 —— 只切分区，不改询问状态（人还没回答，板端继续等）
+     · 忽略   —— 真的取消（走 /events/respond，与卡片里的「忽略」同一条路径）
+     · ×      —— 只收起横幅，角标还在，询问一条没少                        */
+const inqGo = el('inquiryGoBtn');
+if (inqGo) {
+  inqGo.addEventListener('click', () => {
+    switchTab('vision');
+    // 询问卡是视觉分区的第一张卡；等 refreshVision 画完再滚（请求是异步的）
+    setTimeout(() => {
+      const card = el('visionAskCard');
+      if (card && card.scrollIntoView) {
+        card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    }, 600);
+  });
+}
+const inqIgnore = el('inquiryIgnoreBtn');
+if (inqIgnore) {
+  inqIgnore.addEventListener('click', () => {
+    const q = INQUIRY_SIGNAL.top;
+    if (!q) return;
+    if (!window.confirm('忽略这条询问？\n镜头问题不会因此消失，冷却期过后判出同样问题会再问一次。')) {
+      return;
+    }
+    askRespond(q.request_id, 'cancel', { confirmed: true });
+    INQUIRY_SIGNAL.dismissed = q.request_id;   // 立刻收起，不等接口回来
+    renderInquiryBanner();
+  });
+}
+const inqClose = el('inquiryCloseBtn');
+if (inqClose) {
+  inqClose.addEventListener('click', () => {
+    const q = INQUIRY_SIGNAL.top;
+    INQUIRY_SIGNAL.dismissed = q ? q.request_id : '';
+    renderInquiryBanner();
+    renderStatus('已收起横幅；视觉分区仍有角标（询问未被取消）', 'info');
+  });
+}
+const inqSpeak = el('inquirySpeakToggle');
+if (inqSpeak) {
+  inqSpeak.addEventListener('change', () => inquirySpeakEnable(inqSpeak.checked));
+  // 恢复上次设置：默认关，只有明确开过才播（答辩现场不该突然出声）
+  try {
+    inquirySpeakEnable(window.localStorage.getItem('imu_web_inquiry_speak') === '1', true);
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+
+// 横幅上的倒计时每秒走一格；只改文本节点，不重画整块（按钮不会失焦、不闪）
+setInterval(() => {
+  const box = el('inquiryBanner');
+  const ttl = el('inquiryTtl');
+  if (!box || !ttl || box.classList.contains('hidden')) return;
+  if (INQUIRY_SIGNAL.top) ttl.textContent = inquiryTtlText(INQUIRY_SIGNAL.top);
+}, 1000);
 
 // 窗口尺寸变化时按新宽度重绘（用最近一次的点，避免额外请求）
 window.addEventListener('resize', () => drawChart(state.lastPoints || []));
@@ -2459,6 +2538,134 @@ function renderVisionAskHistory(list) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * 视觉询问的全局信号（第 9 周补）
+ *
+ * 为什么要有这一块：询问原先只在 #tab=vision 激活时才被查询
+ * （refreshVision → refreshVisionInquiries），人停在别的分区就是「瞎」的 ——
+ * 板端在问，页面不知道。下面把「有没有人等我回答」提到主轮询里，与分区无关：
+ *   · 3 s 节流（INQUIRY_SIGNAL_MS），不跟 800 ms 主轮询同频；
+ *   · 查 active=1&limit=3，pending 用服务端全量 COUNT（不受 limit 截断）；
+ *   · 一份数据同时驱动三处：tab 角标、顶部横幅、可选播报。
+ * 不做的事：不弹模态框、不自动切页、不抢焦点 —— 提示不能打断正在做的事。
+ * ------------------------------------------------------------------ */
+
+function inquiryLabelCn(q) {
+  return (q && (q.label_text || INQUIRY_LABEL_CN[q.label] || q.kind_cn)) || '画面异常';
+}
+
+/** 剩余 TTL：服务端给了 expires_at（epoch 秒），本地算，免得每秒重拉接口 */
+function inquiryTtlText(q) {
+  const left = Math.round((Number(q && q.expires_at) || 0) - Date.now() / 1000);
+  if (!Number.isFinite(left) || left <= 0) return '已到期';
+  const m = Math.floor(left / 60);
+  const s = left % 60;
+  return m ? (m + ' 分 ' + String(s).padStart(2, '0') + ' 秒') : (s + ' 秒');
+}
+
+/** 分区按钮上的角标：不依赖任何面板，切到哪一页都看得见 */
+function renderInquiryBadge() {
+  const btn = el('tab-vision');
+  if (!btn) return;
+  let dot = btn.querySelector('.tab-badge');
+  const n = INQUIRY_SIGNAL.pending || 0;
+  if (n <= 0) { if (dot) dot.remove(); return; }
+  if (!dot) {
+    dot = document.createElement('span');
+    dot.className = 'tab-badge';
+    btn.appendChild(dot);
+  }
+  dot.textContent = n > 99 ? '99+' : String(n);
+  dot.title = n + ' 条视觉询问待处理';
+}
+
+function renderInquiryBanner() {
+  const box = el('inquiryBanner');
+  const txt = el('inquiryBannerText');
+  if (!box || !txt) return;
+  const q = INQUIRY_SIGNAL.top;
+  const show = !!(q && q.status === 'pending' &&
+                  q.request_id !== INQUIRY_SIGNAL.dismissed);
+  box.classList.toggle('hidden', !show);
+  if (!show) { txt.textContent = '—'; return; }
+  // 拒识 / 镜头被遮挡用红色：这两种情况重拍也未必有把握，人得先去现场看一眼
+  box.classList.toggle('sev-err', q.decision === 'rejected' || q.label === 'blocked');
+  txt.textContent = '';
+  const head = document.createElement('b');
+  head.textContent = inquiryLabelCn(q);
+  txt.appendChild(head);
+  const rest = document.createElement('span');
+  rest.append(' · 照片 #' + (q.photo_id == null ? '—' : q.photo_id) + ' · 剩 ');
+  const ttl = document.createElement('span');
+  ttl.id = 'inquiryTtl';
+  ttl.textContent = inquiryTtlText(q);
+  rest.appendChild(ttl);
+  if (q.note) rest.append(' · ' + q.note);
+  txt.appendChild(rest);
+}
+
+/** 系统里有没有中文语音包：没有就别播，否则会用英文音色硬念中文 */
+function inquiryPickVoice() {
+  if (!window.speechSynthesis) return '';
+  const list = window.speechSynthesis.getVoices() || [];
+  const zh = list.filter((v) => /^zh([-_]|$)/i.test(v.lang || ''));
+  const pick = zh.find((v) => v.localService) || zh[0];
+  return pick ? (pick.name || 'zh') : '';
+}
+
+function inquiryAnnounce(q) {
+  INQUIRY_SIGNAL.spoken = q.request_id;   // 先记账：没开播报也算"处理过这条"
+  if (!INQUIRY_SIGNAL.speak) return;
+  if (!INQUIRY_SIGNAL.voice) INQUIRY_SIGNAL.voice = inquiryPickVoice();
+  if (!INQUIRY_SIGNAL.voice) {
+    console.warn('[inquiry] 系统没有中文语音包，跳过播报（横幅与角标不受影响）');
+    return;
+  }
+  voiceSpeak(inquiryLabelCn(q) + '，照片 ' + q.photo_id + '，要重拍吗？');
+}
+
+/** 播报开关；quiet=true 用于恢复上次设置，不弹状态条 */
+function inquirySpeakEnable(on, quiet) {
+  INQUIRY_SIGNAL.speak = !!on;
+  if (INQUIRY_SIGNAL.speak) {
+    INQUIRY_SIGNAL.voice = inquiryPickVoice();
+    if (!INQUIRY_SIGNAL.voice && !quiet) {
+      renderStatus('⚠ 系统没有中文语音包，询问仍会显示横幅与角标，只是不播报', 'error');
+    }
+  }
+  const box = el('inquirySpeakToggle');
+  if (box) box.checked = INQUIRY_SIGNAL.speak;
+  try {
+    window.localStorage.setItem('imu_web_inquiry_speak', INQUIRY_SIGNAL.speak ? '1' : '0');
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+
+async function refreshInquirySignal(force) {
+  const now = Date.now();
+  if (!force && now - INQUIRY_SIGNAL.at < INQUIRY_SIGNAL_MS) return;
+  INQUIRY_SIGNAL.at = now;
+  let data;
+  try {
+    // 不带 device_id：切设备不该让提示消失（询问属于这台机器上的任意设备）
+    data = await apiGet('/api/v1/vision/inquiries?active=1&limit=3');
+  } catch (e) {
+    return;   // 提示是增强能力：查不到就静默，不打断主轮询
+  }
+  const list = (data && data.inquiries) || [];
+  const prevRid = INQUIRY_SIGNAL.top ? INQUIRY_SIGNAL.top.request_id : '';
+  // active=1 同时包含 pending 与 ack（已受理），横幅只催 pending；
+  // 取 3 条而不是 1 条，避免最新那条恰好是 ack 时把真正的 pending 挡在后面。
+  const top = list.find((x) => x && x.status === 'pending') || null;
+  INQUIRY_SIGNAL.pending = Number(data && data.pending) || 0;
+  INQUIRY_SIGNAL.top = top;
+  if (!top) INQUIRY_SIGNAL.dismissed = '';   // 上一条收口了，收起记忆跟着清
+  renderInquiryBadge();
+  renderInquiryBanner();
+  if (top && top.request_id !== prevRid && top.request_id !== INQUIRY_SIGNAL.spoken) {
+    inquiryAnnounce(top);
+  }
+}
+
 /** 拉询问队列。自带 try/catch：询问接口挂了不该把结果表一起清空。 */
 async function refreshVisionInquiries() {
   const badge = el('visionAskBadge');
@@ -2499,9 +2706,10 @@ async function refreshVisionInquiries() {
   }
 }
 
-/** 回答一条询问：confirm 会附带重拍任务，拿到后跟到板端拍完 */
-async function askRespond(rid, action) {
-  if (action === 'cancel' &&
+/** 回答一条询问：confirm 会附带重拍任务，拿到后跟到板端拍完。
+ *  opts.confirmed=true 表示调用方已经确认过（横幅自己弹过 confirm），不再重复问。 */
+async function askRespond(rid, action, opts) {
+  if (action === 'cancel' && !(opts && opts.confirmed) &&
       !window.confirm('忽略这条询问？\n镜头问题不会因此消失，冷却期过后判出同样问题会再问一次。')) {
     return;
   }

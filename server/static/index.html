@@ -479,6 +479,38 @@
   .rm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .rm-actions select { font-size: var(--fs-xs); }
   .rm-diff { font-size: var(--fs-xs); color: var(--muted); white-space: pre-line; }
+  /* ---------- 视觉主动询问横幅（第 9 周补：任何分区都能看到） ----------
+     非模态：不遮内容（在顶栏与分区条之间，随页面滚动）、不抢焦点、不自动跳页。
+     三种退出：去处理（跳视觉分区）/ 忽略（真取消询问，走同一套 confirm）/
+     ×（只收起横幅）。角标与横幅共用同一份信号，收起横幅不会让 tab 数字消失。 */
+  .inquiry-banner {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin: 0 0 12px; padding: 10px 14px;
+    background: #fff8c5; border: 1px solid #d4a72c; border-left: 4px solid #d4a72c;
+    border-radius: 10px; font-size: var(--fs-sm); line-height: 1.6;
+  }
+  .inquiry-banner.hidden { display: none; }
+  .inquiry-banner.sev-err {
+    background: #ffebe9; border-color: #ff8182; border-left-color: var(--err);
+  }
+  .inquiry-dot {
+    width: 9px; height: 9px; border-radius: 50%; background: #bf8700; flex: 0 0 auto;
+  }
+  .inquiry-banner.sev-err .inquiry-dot { background: var(--err); }
+  .inquiry-text { flex: 1 1 340px; min-width: 0; }
+  .inquiry-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+  .inquiry-actions button { padding: 4px 10px; font-size: var(--fs-xs); }
+  .inquiry-close { border-color: var(--border); color: var(--muted); padding: 2px 9px; }
+  /* 分区按钮上的待处理角标：任何分区下都看得见，不必先点进视觉分区 */
+  .tab-badge {
+    display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 5px;
+    border-radius: 9px; background: var(--err); color: #fff;
+    font-size: var(--fs-xs); line-height: 16px; text-align: center;
+  }
+  .inquiry-speak {
+    display: flex; align-items: center; gap: 6px;
+    margin: 0 0 8px; font-size: var(--fs-xs); color: var(--muted);
+  }
 </style>
 </head>
 <body>
@@ -493,6 +525,19 @@
   <select id="deviceSel" disabled><option value="">加载中…</option></select>
   <button id="refreshBtn" type="button" disabled>仅刷新（不采集）</button>
   <span id="lastPoll">—</span>
+</section>
+
+<!-- 视觉主动询问横幅（第 9 周补）：任何分区下都要能看到，所以放在分区之外。
+     它是「提示」不是「弹窗」：不挡内容、不抢焦点、不自动切页。 -->
+<section id="inquiryBanner" class="inquiry-banner hidden" role="status" aria-live="polite">
+  <span class="inquiry-dot" aria-hidden="true"></span>
+  <span id="inquiryBannerText" class="inquiry-text">—</span>
+  <span class="inquiry-actions">
+    <button id="inquiryGoBtn" type="button" class="primary">去处理</button>
+    <button id="inquiryIgnoreBtn" type="button">忽略</button>
+    <button id="inquiryCloseBtn" type="button" class="inquiry-close"
+            title="只收起横幅，询问仍在（视觉分区带角标）" aria-label="收起横幅">×</button>
+  </span>
 </section>
 
 <!-- 功能分区按钮：点哪个就显示哪一组卡片，避免十几张卡片竖着堆成一长条。
@@ -938,6 +983,10 @@
 <section id="visionAskCard" class="card">
   <h2>视觉主动询问（独立于按键闭环）<span id="visionAskBadge" class="badge off">无询问</span></h2>
   <div id="visionAskPolicy" class="vision-summary">—（正在读取询问策略…）</div>
+  <label class="inquiry-speak">
+    <input type="checkbox" id="inquirySpeakToggle">
+    新询问出现时用浏览器语音提示（默认关；需要系统装有中文语音包，否则只用横幅）
+  </label>
   <div id="visionAskList" class="vision-asks">
     <div class="photo-empty">—（还没有主动询问）</div>
   </div>
