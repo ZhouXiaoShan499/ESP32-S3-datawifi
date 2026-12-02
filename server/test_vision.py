@@ -142,9 +142,17 @@ def main_run():
     assert decide(0.0, th) == "rejected"
     d = describe("rejected", None, 0.42)
     assert d["title"] == "未知" and "无法判断" in d["text"], d
+    assert d.get("action_code") == "human_review", d
     d = describe("ok", "blocked", 0.91)
     assert d["title"] == "镜头被遮挡" and "91%" in d["text"], d
-    print("[PASS] 分档阈值：0.75/0.55 为闭区间下界；拒识不给标签、文案是「未知」")
+    # 关键回归：blocked 即使 decision=ok 也不能给「无需处理」
+    assert d.get("action_code") == "recapture" and "重拍" in d["action"], d
+    d = describe("ok", "clear", 0.91)
+    assert d.get("action_code") == "accept", d
+    d = describe("low", "clear", 0.60)
+    assert d.get("action_code") == "recapture", d
+    print("[PASS] 分档阈值：0.75/0.55 为闭区间下界；拒识不给标签、文案是「未知」；"
+          "blocked 高分也建议重拍")
     checks += 1
 
     # 3) 黑图入库 → 自动推理出 blocked/degraded，且带模型版本与耗时

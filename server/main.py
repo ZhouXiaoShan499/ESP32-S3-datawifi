@@ -39,13 +39,26 @@ ESP32-S3-EYE 真实传感数据接收与存储服务（Web 平台端，FastAPI�
   * 服务端：图片原样落盘 server/photos/<device_id>/<photo_id>.jpg，元数据进 photos 表，
     并在同一事务里把任务置 completed（幂等：同一 request_id 重复上传不会重复存图）
   查询/管理接口：GET /api/v1/photos（列表）· GET /api/v1/photos/{id}（JPEG 字节）
-  · DELETE /api/v1/photos/{id}（删库行 + 删文件）。
+  · DELETE /api/v1/photos/{id}（删库行 + 删文件）· GET /api/v1/photos/deletions（照片去向台账）。
   隐私保留：照片默认只留 SENSOR_PHOTO_RETENTION_DAYS 天（默认 7，<=0 关闭），且每台设备
   至少保留最近 SENSOR_PHOTO_MIN_KEEP 张（默认 10）；超过 SENSOR_PHOTO_MAX_AGE_DAYS 天
   （默认 30）无条件失效。列表 / 取图 / health / 上传成功时惰性清理，另有常驻线程每
   SENSOR_PHOTO_CLEANUP_INTERVAL_S 秒（默认 3600）清一次：磁盘 JPEG 删除、库行转
   purged_at 失效墓碑（画廊显示「已失效」留历史），DELETE 才彻底抹掉库行。
   POST /api/v1/photos/cleanup 可手动清一次。
+  照片去向台账：每次「照片消失」（DELETE 物理删行 / 保留期自动失效）都往 photo_deletions
+  追加一行（理由、发起方 IP、删前是否已是墓碑、JPEG 是否真的删掉），只增不改。
+  为什么要它：photos 行被删之后就没有任何痕迹，事后无从区分「过期自动销毁」和「有人点了删除」。
+
+采集权限/审计（第 7 周缺口补齐）：
+  * capture_sessions：一次采集一行，记录 actor/auth_mode/permission/allowed、
+    requested/authorized/dispatched/acked/completed 时间、capture_ts_ms、photo_id、quality；
+  * capture_audit：只追加的事件流水（requested/authorized/denied/dispatched/acked/
+    completed/failed/timeout/quality/duplicate_request/backfilled），拒绝也留痕；
+  * SENSOR_AUTH_MODE=open（默认）只记录不拦截；=token 时 POST /tasks（camera）要求
+    Bearer：SENSOR_OPERATOR_TOKEN / SENSOR_ADMIN_TOKEN / SENSOR_VIEWER_TOKEN；
+  * Agent take_photo 走进程内 create_agent_camera_task，auth_mode=agent-whitelist；
+  * 查询：GET /api/v1/captures、/api/v1/captures/{request_id}、/api/v1/auth/status。
 
 摄像头实时直播（live camera）—— 对应板端长按 Button A 的「实时画面」：
   * 板端侧：长按 Button A 开启后，live_stream_task 循环「拍一帧 JPEG → POST /api/v1/live」
@@ -65,6 +78,7 @@ ESP32-S3-EYE 真实传感数据接收与存储服务（Web 平台端，FastAPI�
 （SENSOR_TOKEN 为空=不鉴权，仅局域网联调；非空=要求 Bearer Token）
 """
 
+import hashlib
 import hmac
 import html
 import json
@@ -81,6 +95,11 @@ from fastapi import FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+try:
+    import capture_service as capture_svc
+except ImportError:                      # 以 server.main 包布局导入时
+    from server import capture_service as capture_svc
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -191,6 +210,51 @@ PHOTO_MAX_LIMIT = 200
 PHOTO_JPEG_MAGIC = b"\xff\xd8\xff"    # JPEG SOI + 首个 marker，用于拒绝非图片 body
 PHOTO_MAX_NOTE_LEN = 200
 PHOTO_ID_RE = re.compile(r"^\d{1,18}$")
+
+# 照片来源（photos.origin）。与 tasks.source（传感器源 qma6100p）不是一回事：
+# source 回答「数据从哪个传感器来」，origin 回答「谁按下的快门」。
+#   web_manual 网页手动单拍   web_timer 定时轮拍（第 13 周）
+#   agent      自然语言 Agent device    板端直传（没有任务号的调试上传）
+PHOTO_ORIGIN_WEB = "web_manual"
+PHOTO_ORIGIN_TIMER = "web_timer"
+PHOTO_ORIGIN_AGENT = "agent"
+PHOTO_ORIGIN_DEVICE = "device"
+PHOTO_ORIGINS = (PHOTO_ORIGIN_WEB, PHOTO_ORIGIN_TIMER,
+                 PHOTO_ORIGIN_AGENT, PHOTO_ORIGIN_DEVICE)
+PHOTO_ORIGIN_CN = {
+    PHOTO_ORIGIN_WEB: "网页单拍",
+    PHOTO_ORIGIN_TIMER: "定时轮拍",
+    PHOTO_ORIGIN_AGENT: "Agent 拍照",
+    PHOTO_ORIGIN_DEVICE: "板端直传",
+}
+
+# 单张照片的保留期（天）：由拍照任务携带，落在 photos.expires_at 上。
+# 与全局 SENSOR_PHOTO_RETENTION_DAYS 并存 —— 显式指定的按 expires_at 无条件失效，
+# 没指定的继续走「全局天数 + 每设备至少保留 N 张」。
+PHOTO_RETENTION_MIN_DAYS, PHOTO_RETENTION_MAX_DAYS = 1, 365
+PHOTO_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# 定时轮拍（photo_timers）：服务端按固定间隔替设备建 kind=camera 任务。
+# 板端只认「领任务 → 拍 → 上传」，因此固件一行都不用改 —— 调度完全在服务端。
+#
+# 间隔下限 60 s 是刻意留的余量：板端 3 s 轮询、单帧拍摄 + 上传通常 1-3 s，
+# 但如果上一拍还没走完就发下一拍，只会在服务端去重里撞成 duplicate（白记一笔）。
+# 上限 24 h 覆盖「每天一张」的长期观测。
+TIMER_MIN_INTERVAL_S, TIMER_MAX_INTERVAL_S = 60, 86400
+TIMER_MIN_BATCH, TIMER_MAX_BATCH = 1, 1000
+# 单条指令 TTL：服务端允许 5 s 起，但 3 s 轮询 + 拍摄上传的实际情况决定
+# 低于 30 s 会「还没领到就 timeout」，定时器这里直接卡到 30 s。
+TIMER_MIN_TTL_S, TIMER_MAX_TTL_S = 30, 600
+TIMER_DEFAULT_TTL_S = 120
+TIMER_TICK_S = float(os.environ.get("SENSOR_PHOTO_TIMER_TICK_S", "2"))
+# 连续建任务失败（DB 错、参数非法）达到这个次数就自动停，避免每 2 s 刷一条错误日志。
+TIMER_MAX_FAIL_STREAK = 3
+# 定时任务的 source 必须与网页单拍不同：POST /tasks 的去重键是
+# device + source + kind，共用 source 会让「手动点一下」把排队中的定时任务顶掉
+# （返回 duplicate 却不建新任务），反之亦然。
+# 网页单拍沿用 TASK_DEFAULT_SOURCE（qma6100p），这里用独立的 web_timer。
+TIMER_SOURCE = "web_timer"
+TIMER_CONFIG_PREFIX = "timer-v1"
 
 # 隐私保留：照片只在服务器上留一段时间（默认 7 天，<=0 表示关闭自动清理），
 # 且**每台设备至少保留最近 N 张** —— 即使全部超期也不会把画廊清空。
@@ -514,6 +578,8 @@ async def _lifespan(app: FastAPI):
     init_db()
     threading.Thread(target=_photo_cleanup_loop, daemon=True,
                      name="photo-retention").start()
+    threading.Thread(target=_photo_timer_loop, daemon=True,
+                     name="photo-timer").start()
     yield
 
 
@@ -536,10 +602,17 @@ async def _ui_no_store(request, call_next):
 
     StaticFiles 只发 Last-Modified/ETag，浏览器按启发式新鲜度缓存，窗口内
     连复验请求都不发，页面会继续跑旧 JS（无头验收里表现为断言到旧 DOM）。
+
+    顺手记录慢请求：板端 10 s HTTP 超时到底是被哪个接口拖住的，看这一行。
     """
+    t0 = time.perf_counter()
     response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if request.url.path.startswith("/ui"):
         response.headers["Cache-Control"] = "no-store"
+    if elapsed_ms >= 1000.0:
+        print(f"[sensor-server] SLOW {elapsed_ms:.0f} ms "
+              f"{request.method} {request.url.path}")
     return response
 
 # ---------------------------------------------------------------------------
@@ -723,6 +796,12 @@ def _migrate_tasks_columns(conn):
         )
     if "duration_s" not in cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN duration_s REAL")
+    # 第 13 周：拍照任务要记住「谁按的快门」和「这张照片留多久」。
+    # 历史行保持 NULL —— 读取侧按 kind 兜底，不猜来源。
+    if "origin" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN origin TEXT")
+    if "retention_days" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN retention_days REAL")
     # 去重键从 device+source 变成 device+source+kind，补一个匹配索引。
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_device_kind"
@@ -774,6 +853,27 @@ def _migrate_photos_index(conn):
     )
     # idx_photos_request 是 (request_id) 上的普通索引，被上面的部分唯一索引完全覆盖。
     conn.execute("DROP INDEX IF EXISTS idx_photos_request")
+
+
+def _migrate_photos_meta(conn):
+    """老库补 photos.origin / sha256 / expires_at（第 13 周）。
+
+    三列都可为 NULL：历史照片没有来源、没有入库哈希、也没有按张保留期，
+    读取侧把它们当作「device 直传 + 全局保留策略」，不假装知道得更多。
+    哈希列不设唯一索引：同一张图重传（不同 request_id）可以是两行。
+    """
+    cols = _table_columns(conn, "photos")
+    if "origin" not in cols:
+        conn.execute("ALTER TABLE photos ADD COLUMN origin TEXT")
+    if "sha256" not in cols:
+        conn.execute("ALTER TABLE photos ADD COLUMN sha256 TEXT")
+    if "expires_at" not in cols:
+        conn.execute("ALTER TABLE photos ADD COLUMN expires_at REAL")
+    # 清理判据按 expires_at 先筛，再按 received_at 兜底；单列索引足够。
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_photos_expires"
+        " ON photos (expires_at) WHERE expires_at IS NOT NULL"
+    )
 
 
 def _migrate_photos_purged(conn):
@@ -843,6 +943,8 @@ def init_db():
                     trigger        TEXT NOT NULL DEFAULT 'manual',
                     kind           TEXT NOT NULL DEFAULT 'capture',  -- capture/pause/resume
                     duration_s     REAL,             -- 仅 pause：暂停时长（到期板端自愈恢复）
+                    origin         TEXT,             -- 仅 camera：快门来源（见 PHOTO_ORIGIN_*）
+                    retention_days REAL,             -- 仅 camera：本任务产出照片的保留天数
                     status         TEXT NOT NULL,   -- submitted/dispatched/acked/completed/failed/timeout
                     created_at     REAL NOT NULL,
                     dispatched_at  REAL,
@@ -882,10 +984,38 @@ def init_db():
                     ip          TEXT,
                     path        TEXT NOT NULL,    -- 相对 _BASE_DIR 的 jpg 路径
                     note        TEXT,
+                    origin      TEXT,             -- 快门来源：web_manual/web_timer/agent/device
+                    sha256      TEXT,             -- JPEG 字节的 SHA-256（失效后仍保留，供完整性核验）
+                    expires_at  REAL,             -- 本张的绝对过期时刻；NULL=走全局保留策略
                     purged_at   REAL              -- 自动清理失效时刻；NULL=有效。字节已删、元数据留历史
                 );
                 CREATE INDEX IF NOT EXISTS idx_photos_device_time
                     ON photos (device_id, received_at);
+                -- 定时轮拍：一台设备一行 = 一份调度配置 + 当前批次进度。
+                -- 表里存的是「调度意图」，实际执行仍是普通的 kind=camera 任务，
+                -- 所以板端/画廊/保留策略看到的与手动单拍完全同一条链路。
+                -- enabled=0 时保留最后一轮统计（shot_count/stop_reason），
+                -- 下一页还能回答「上次那批拍到第几张、为什么停的」。
+                CREATE TABLE IF NOT EXISTS photo_timers (
+                    device_id      TEXT PRIMARY KEY,
+                    enabled        INTEGER NOT NULL DEFAULT 0,
+                    interval_s     INTEGER NOT NULL,   -- 60..86400
+                    batch_limit    INTEGER NOT NULL,   -- 1..1000，本批最多下发几条任务
+                    ttl_s          INTEGER NOT NULL,   -- 每条 camera 任务的 timeout_s
+                    retention_days REAL,               -- 本批照片的按张保留期；NULL=跟随全局
+                    config_tag     TEXT NOT NULL,      -- timer-v1-<配置指纹>，配置变则变
+                    shot_count     INTEGER NOT NULL DEFAULT 0,  -- 已成功下发的任务数
+                    skipped_count  INTEGER NOT NULL DEFAULT 0,  -- 撞去重跳过（上一拍还没被领走）
+                    failed_streak  INTEGER NOT NULL DEFAULT 0,  -- 连续建任务失败次数
+                    last_error     TEXT,
+                    next_due_at    REAL,               -- 下一拍的计划时刻
+                    expires_at     REAL,               -- 本批自然结束时刻（纯展示/兜底）
+                    stop_reason    TEXT,               -- exhausted/stopped/expired/error
+                    actor          TEXT,               -- 谁启用的（审计）
+                    auth_mode      TEXT,
+                    created_at     REAL NOT NULL,
+                    updated_at     REAL NOT NULL
+                );
                 -- request_id 上的索引刻意不在这里建：老库可能已有重复行，唯一索引
                 -- 必须走 _migrate_photos_index() 的「先去重判断、失败只告警」路径。
                 -- 闭环事件：板端按键触发 → 远端（Web）显示 → 板端回应/取消。
@@ -1049,13 +1179,42 @@ def init_db():
                 );
                 CREATE INDEX IF NOT EXISTS idx_reminder_feedback_device
                     ON reminder_feedback (device_id, created_at);
+
+                -- 照片去向台账：一行 = 一次「照片从画廊消失」。只追加，永不改写。
+                -- 为什么必须单独建表：photos 行被 DELETE 之后，库里再没有任何地方能
+                -- 说明它存在过；墓碑行只证明「过期自动销毁」，不证明「有人点了删除」。
+                -- 两者混进 photos 会让「照片还在不在」的判据变复杂，所以审计独立成表。
+                CREATE TABLE IF NOT EXISTS photo_deletions (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    photo_id      INTEGER NOT NULL,  -- 原 photos.id（行已不在，只留编号）
+                    device_id     TEXT,
+                    request_id    TEXT,
+                    bytes         INTEGER,
+                    width         INTEGER,
+                    height        INTEGER,
+                    reason        TEXT NOT NULL,     -- manual（DELETE 接口）/ retention（保留期）
+                    purged_before INTEGER NOT NULL,  -- 删之前是否已是失效墓碑（0/1）
+                    file_deleted  INTEGER NOT NULL,  -- 磁盘 JPEG 是否真的删掉了（0/1）
+                    actor_ip      TEXT,              -- 发起删除的客户端 IP；retention 无发起方
+                    user_agent    TEXT,               -- 同上，仅供追溯
+                    deleted_at    REAL NOT NULL
+                );
+                -- 列表默认按时间倒序取最近 N 条，按照片号反查也常用。
+                CREATE INDEX IF NOT EXISTS idx_photo_deletions_time
+                    ON photo_deletions (deleted_at);
+                CREATE INDEX IF NOT EXISTS idx_photo_deletions_photo
+                    ON photo_deletions (photo_id);
                 """
             )
             _migrate_uploads_columns(conn)
             _migrate_tasks_columns(conn)
             _migrate_events_columns(conn)
+            _migrate_photos_meta(conn)
             _migrate_photos_purged(conn)
             _migrate_photos_index(conn)
+            # 第 7 周权限/审计：采集会话 + 只追加流水；首次启动回填历史 camera 任务。
+            capture_svc.ensure_schema(conn)
+            capture_svc.backfill(conn)
             conn.commit()
         finally:
             conn.close()
@@ -1326,6 +1485,26 @@ def validate_task_request(payload):
                 f"invalid 'duration_s' (expect {PAUSE_MIN_S}-{PAUSE_MAX_S} seconds)"
             )
 
+    # retention_days：仅 camera 有效。缺省 NULL = 跟随全局保留策略；
+    # 显式给值就落成 photos.expires_at，按张无条件失效（见 _expire_stale_photos）。
+    retention_days = None
+    raw_ret = payload.get("retention_days")
+    if task_kind == TASK_KIND_CAMERA and raw_ret not in (None, ""):
+        if isinstance(raw_ret, bool):
+            return False, "invalid 'retention_days'"
+        try:
+            retention_days = int(raw_ret)
+        except (TypeError, ValueError):
+            return False, "invalid 'retention_days'"
+        if isinstance(raw_ret, float) and raw_ret != retention_days:
+            return False, "invalid 'retention_days' (expect whole days)"
+        if not (PHOTO_RETENTION_MIN_DAYS <= retention_days
+                <= PHOTO_RETENTION_MAX_DAYS):
+            return False, (
+                f"invalid 'retention_days' (expect"
+                f" {PHOTO_RETENTION_MIN_DAYS}-{PHOTO_RETENTION_MAX_DAYS} days)"
+            )
+
     return True, {
         "device_id": device_id,
         "source": source,
@@ -1335,6 +1514,76 @@ def validate_task_request(payload):
         "timeout_s": parsed["timeout_s"],
         "kind": task_kind,
         "duration_s": duration_s,
+        "retention_days": retention_days,
+    }
+
+
+def _validate_timer_payload(payload):
+    """校验 POST /api/v1/photo-timer 的请求体，返回 (ok, data|error)。
+
+    TTL 下限刻意比 POST /tasks 的 5 s 高到 30 s：定时器每条任务都要等板端
+    3 s 轮询 + 拍摄上传，5 s 的指令大概率还没被领到就 timeout。
+    """
+    if not isinstance(payload, dict):
+        return False, "payload must be a JSON object"
+
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return False, "missing or empty 'device_id'"
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN:
+        return False, f"'device_id' too long (max {MAX_DEVICE_ID_LEN})"
+    if not _device_id_ok(device_id):
+        return False, ("invalid 'device_id' (only letters, digits, '.', '-' and '_'"
+                       " are accepted)")
+
+    parsed = {}
+    for name, low, high, default in (
+        ("interval_s", TIMER_MIN_INTERVAL_S, TIMER_MAX_INTERVAL_S, None),
+        ("batch_limit", TIMER_MIN_BATCH, TIMER_MAX_BATCH, None),
+        ("ttl_s", TIMER_MIN_TTL_S, TIMER_MAX_TTL_S, TIMER_DEFAULT_TTL_S),
+    ):
+        raw = payload.get(name, default)
+        if raw in (None, ""):
+            return False, f"missing '{name}'"
+        if isinstance(raw, bool):
+            return False, f"invalid '{name}'"
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return False, f"invalid '{name}'"
+        if isinstance(raw, float) and raw != value:
+            return False, f"invalid '{name}' (expect whole number)"
+        if value < low or value > high:
+            note = ""
+            if name == "interval_s":
+                note = f" = {low // 60}-{high // 60} minutes"
+            return False, f"invalid '{name}' (expect {low}-{high}{note})"
+        parsed[name] = value
+
+    retention_days = None
+    raw_ret = payload.get("retention_days")
+    if raw_ret not in (None, ""):
+        if isinstance(raw_ret, bool):
+            return False, "invalid 'retention_days'"
+        try:
+            retention_days = int(raw_ret)
+        except (TypeError, ValueError):
+            return False, "invalid 'retention_days'"
+        if isinstance(raw_ret, float) and raw_ret != retention_days:
+            return False, "invalid 'retention_days' (expect whole days)"
+        if not (PHOTO_RETENTION_MIN_DAYS <= retention_days
+                <= PHOTO_RETENTION_MAX_DAYS):
+            return False, (
+                f"invalid 'retention_days' (expect"
+                f" {PHOTO_RETENTION_MIN_DAYS}-{PHOTO_RETENTION_MAX_DAYS} days)")
+
+    return True, {
+        "device_id": device_id,
+        "interval_s": parsed["interval_s"],
+        "batch_limit": parsed["batch_limit"],
+        "ttl_s": parsed["ttl_s"],
+        "retention_days": retention_days,
     }
 
 
@@ -1448,8 +1697,14 @@ def _photo_rel_path(device_id, photo_id):
     return os.path.join(_safe_device_dir(device_id), f"{photo_id}.jpg")
 
 
-def _photo_view(row):
-    """photos 行 → 对外结构（附可读时间、KB 与取图 URL）。"""
+def _photo_view(row, capture=None):
+    """photos 行 → 对外结构（附可读时间、KB 与取图 URL）。
+
+    第 13 周新增三组字段，页面不再需要自己猜：
+      origin / origin_cn        谁按的快门（历史行为 NULL → 按 device 直传处理）
+      sha256 / sha256_short     入库时算好的完整性指纹；失效后仍保留
+      expires_at_str / expires_in_s  本张照片的绝对过期时刻（NULL=走全局策略）
+    """
     photo = dict(row)
     photo["received_at_str"] = _fmt_time(photo.get("received_at"))
     photo["ts_ms_str"] = _fmt_epoch_ms(photo["ts_ms"]) if photo.get("ts_ms") else None
@@ -1458,7 +1713,74 @@ def _photo_view(row):
     photo["purged"] = bool(photo.get("purged_at"))
     photo["purged_at_str"] = (_fmt_time(photo["purged_at"])
                               if photo.get("purged_at") else None)
+    photo["origin"] = photo.get("origin") or PHOTO_ORIGIN_DEVICE
+    photo["origin_cn"] = PHOTO_ORIGIN_CN.get(photo["origin"], photo["origin"])
+    digest = photo.get("sha256")
+    photo["sha256"] = digest
+    photo["sha256_short"] = (digest[:12] + "…") if digest else None
+    photo["expires_at_str"] = (_fmt_time(photo["expires_at"])
+                               if photo.get("expires_at") else None)
+    photo["expires_in_s"] = (round(photo["expires_at"] - time.time(), 1)
+                             if photo.get("expires_at") and not photo["purged"]
+                             else None)
+    if capture is not None:
+        photo["capture"] = _capture_view(capture)
     return photo
+
+
+def _capture_view(row):
+    """capture_sessions 行 → 对外结构（补时间字符串与中文状态）。"""
+    data = capture_svc.session_view(row)
+    for key in ("requested_at", "authorized_at", "dispatched_at",
+                "acked_at", "finished_at"):
+        data[key + "_str"] = _fmt_time(data.get(key))
+    data["capture_ts_str"] = (_fmt_epoch_ms(data["capture_ts_ms"])
+                              if data.get("capture_ts_ms") else None)
+    data["clock_synced"] = (None if data.get("clock_synced") is None
+                            else bool(data["clock_synced"]))
+    return data
+
+
+def _capture_audit_view(row):
+    data = capture_svc.audit_view(row)
+    data["at_str"] = _fmt_time(data.get("at"))
+    return data
+
+
+def _capture_for_task(conn, request_id):
+    row = capture_svc.get_session(conn, request_id)
+    return _capture_view(row) if row is not None else None
+
+
+def _record_photo_deletion(conn, row, reason, file_deleted=False,
+                           actor_ip=None, user_agent=None):
+    """向 photo_deletions 追加一行台账（调用方负责 commit）。
+
+    写入点只有两处：DELETE /api/v1/photos/{id}（reason=manual）与保留期自动失效
+    （reason=retention）。两处都在「库行已经动过」之后才写，所以这里把数据库异常
+    吞掉并只打日志：审计是给人解释用的，不能反过来把一次已经生效的删除变成 500。
+    """
+    try:
+        conn.execute(
+            "INSERT INTO photo_deletions (photo_id, device_id, request_id, bytes,"
+            " width, height, reason, purged_before, file_deleted, actor_ip,"
+            " user_agent, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (int(row["id"]), row["device_id"], row["request_id"], row["bytes"],
+             row["width"], row["height"], reason,
+             1 if row["purged_at"] else 0, 1 if file_deleted else 0,
+             actor_ip, user_agent, time.time()),
+        )
+    except sqlite3.Error as e:
+        print(f"[sensor-server] photo deletion audit skipped: {e}")
+
+
+def _photo_deletion_view(row):
+    """photo_deletions 行 → 对外结构（时间转可读、0/1 转布尔）。"""
+    d = dict(row)
+    d["deleted_at_str"] = _fmt_time(d.get("deleted_at"))
+    d["purged_before"] = bool(d.get("purged_before"))
+    d["file_deleted"] = bool(d.get("file_deleted"))
+    return d
 
 
 def photo_retention_policy():
@@ -1469,6 +1791,10 @@ def photo_retention_policy():
         "min_keep_per_device": PHOTO_RETENTION_MIN_KEEP,
         "max_age_days": PHOTO_MAX_AGE_DAYS,
         "cleanup_interval_s": PHOTO_CLEANUP_INTERVAL_S,
+        # 按张保留期（拍照任务可带 retention_days）：取值区间由服务端常量决定，
+        # 页面不写死。显式指定的照片按 expires_at 无条件失效，不受 min_keep 豁免。
+        "per_photo_days": {"min": PHOTO_RETENTION_MIN_DAYS,
+                           "max": PHOTO_RETENTION_MAX_DAYS},
     }
 
 
@@ -1482,36 +1808,46 @@ _photo_cleanup_state = {
 
 
 def _expire_stale_photos(conn, now=None):
-    """失效超过保留期的照片：删 JPEG 字节，库行留 purged_at 墓碑（页面显示已失效）。
+    """失效到期的照片：删 JPEG 字节，库行留 purged_at 墓碑（页面显示已自动清理）。
 
-    返回 (purged_rows, deleted_files)。两条判据命中其一即失效：
-    1) 超保留期且「比它新的同设备**有效**照片已经够 PHOTO_RETENTION_MIN_KEEP 张」，
+    返回 (purged_rows, deleted_files)。三条判据命中其一即失效：
+    1) 显式 expires_at 已到：按张指定的保留期，**无条件**失效；
+    2) 超全局保留期且「比它新的同设备**有效**照片已经够 PHOTO_RETENTION_MIN_KEEP 张」，
        这样每台设备永远留得下最近 N 张；
-    2) 超硬上限 PHOTO_MAX_AGE_DAYS：无条件失效，最少保留豁免不适用。
+    3) 超硬上限 PHOTO_MAX_AGE_DAYS：无条件失效，最少保留豁免不适用。
+
+    判据 1 单独成一支，不受「最近 N 张」豁免：它是用户对**这一张**的明确指令，
+    若也被 min_keep 挡住，页面选 1 天做测试会看起来完全没生效。全局保留期 <=0
+    只关掉判据 2，不影响判据 1。
 
     为什么先提交再删文件：事务回滚时绝不能把**仍有效**的照片文件删掉
     （delete_photo 也是这个顺序）。文件删不掉只算磁盘垃圾，不让整次清理失败。
     墓碑行本身不再参与判据，也不会被重复失效；彻底删除走 DELETE 接口。
     """
-    if PHOTO_RETENTION_DAYS <= 0:
-        return 0, 0
     now = time.time() if now is None else now
     cutoff = now - PHOTO_RETENTION_DAYS * 86400
-    # 硬上限关闭时取 -1：received_at 恒为正，不会命中任何行
-    hard_cutoff = (now - PHOTO_MAX_AGE_DAYS * 86400
-                   if PHOTO_MAX_AGE_DAYS > 0 else -1.0)
+    # 硬上限关闭时不加这一支：received_at 恒为正，加了也不会命中
+    clauses = ["(p.expires_at IS NOT NULL AND p.expires_at <= ?)"]
+    args = [now]
+    if PHOTO_RETENTION_DAYS > 0:
+        clauses.append(
+            "(p.expires_at IS NULL AND p.received_at < ?"
+            " AND (SELECT COUNT(*) FROM photos q"
+            "       WHERE q.device_id = p.device_id"
+            "         AND q.purged_at IS NULL"
+            "         AND (q.received_at > p.received_at"
+            "              OR (q.received_at = p.received_at AND q.id > p.id))) >= ?)"
+        )
+        args += [cutoff, PHOTO_RETENTION_MIN_KEEP]
+    if PHOTO_MAX_AGE_DAYS > 0:
+        clauses.append("p.received_at < ?")
+        args.append(now - PHOTO_MAX_AGE_DAYS * 86400)
+    where = " AND (" + " OR ".join(clauses) + ")"
     with _photo_cleanup_lock:
         rows = conn.execute(
-            "SELECT id, path FROM photos p"
-            " WHERE p.purged_at IS NULL"
-            "   AND ((p.received_at < ?"
-            "     AND (SELECT COUNT(*) FROM photos q"
-            "           WHERE q.device_id = p.device_id"
-            "             AND q.purged_at IS NULL"
-            "             AND (q.received_at > p.received_at"
-            "                  OR (q.received_at = p.received_at AND q.id > p.id))) >= ?)"
-            "    OR p.received_at < ?)",
-            (cutoff, PHOTO_RETENTION_MIN_KEEP, hard_cutoff),
+            "SELECT id, path, device_id, request_id, bytes, width, height, purged_at,"
+            " expires_at FROM photos p WHERE p.purged_at IS NULL" + where,
+            args,
         ).fetchall()
         deleted_at = time.time()
         _photo_cleanup_state["last_run"] = deleted_at
@@ -1527,6 +1863,7 @@ def _expire_stale_photos(conn, now=None):
         )
         conn.commit()
         deleted_files = 0
+        removed_ids = set()
         for row in rows:
             rel_path = row["path"] or ""
             if not rel_path:
@@ -1536,15 +1873,23 @@ def _expire_stale_photos(conn, now=None):
                 if os.path.isfile(abs_path):
                     os.remove(abs_path)
                     deleted_files += 1
+                    removed_ids.add(row["id"])
             except OSError:
                 pass          # 库行已失效，文件残留只是磁盘垃圾
+        # 台账：过期销毁同样要留「什么时候、为什么」。墓碑行回答「它曾经存在」，
+        # 台账回答「它是什么时候、因为保留策略消失的」——两者各答一半，缺一不可。
+        for row in rows:
+            _record_photo_deletion(conn, row, "retention",
+                                   file_deleted=row["id"] in removed_ids)
+        conn.commit()
     _photo_cleanup_state["last_deleted"] = len(ids)
     _photo_cleanup_state["last_files_deleted"] = deleted_files
     _photo_cleanup_state["total_deleted"] += len(ids)
     print(f"[sensor-server] photo retention: purged {len(ids)} row(s),"
-          f" {deleted_files} file(s) older than {PHOTO_RETENTION_DAYS:g} day(s)"
-          f" (min keep {PHOTO_RETENTION_MIN_KEEP}/device,"
-          f" hard cap {PHOTO_MAX_AGE_DAYS:g} day(s); metadata kept as history)")
+          f" {deleted_files} file(s) (per-photo expiry + global"
+          f" {PHOTO_RETENTION_DAYS:g} day(s), min keep"
+          f" {PHOTO_RETENTION_MIN_KEEP}/device, hard cap"
+          f" {PHOTO_MAX_AGE_DAYS:g} day(s); metadata + sha256 kept as history)")
     return len(ids), deleted_files
 
 
@@ -1572,11 +1917,225 @@ def cleanup_expired_photos():
 def _photo_cleanup_loop():
     """常驻定时清理：启动先清一次，之后每 PHOTO_CLEANUP_INTERVAL_S 秒一次。"""
     while True:
+        t0 = time.perf_counter()
         try:
             cleanup_expired_photos()
         except Exception as e:                      # noqa: BLE001 - 定时任务不能因一次失败死掉
             print(f"[sensor-server] photo retention loop: {e}")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if elapsed_ms >= 1000.0:
+            # 清理线程如果长时间持有 SQLite 写锁，板端 upload/tasks 会 10 s 超时；
+            # 这行把「是不是清理拖的」直接摆到服务端控制台。
+            print(f"[sensor-server] SLOW photo retention {elapsed_ms:.0f} ms")
         time.sleep(PHOTO_CLEANUP_INTERVAL_S)
+
+
+# ---------------------------------------------------------------------------
+# 定时轮拍调度（photo_timers）
+#
+# 设计要点：调度器只做一件事 —— 到点就建一条**普通的 kind=camera 任务**。
+# 板端、画廊、保留策略、审计看到的都是同一条链路，固件零改动；
+# 想停就停、想改间隔就改，不需要给板子下发任何「定时配置」。
+# 代价是设备离线的那一拍会丢（任务过期即 timeout），不会补拍 ——
+# 断网补拍属于板端 SD 队列的范畴，跟这里的服务端调度是两件事。
+# ---------------------------------------------------------------------------
+TIMER_STOP_REASON_CN = {
+    "exhausted": "已达批次上限",
+    "stopped": "手动停止",
+    "expired": "会话到期",
+    "error": "连续失败自动停止",
+}
+
+
+def _timer_config_tag(interval_s, batch_limit, ttl_s, retention_days):
+    """配置指纹：同一份配置重复启用 tag 不变，任一参数变了 tag 就变。
+
+    它不进任务、不进照片，只作为「这批发令用的是哪版参数」的把手：
+    页面上看到 timer-v1-a3f9c2 就能确认自己改的参数到底有没有生效。
+    """
+    raw = "|".join(str(x) for x in
+                   (TIMER_CONFIG_PREFIX, interval_s, batch_limit, ttl_s,
+                    retention_days if retention_days is not None else "-"))
+    return TIMER_CONFIG_PREFIX + "-" + hashlib.sha1(raw.encode()).hexdigest()[:6]
+
+
+def _photo_timer_view(row, device_id=None, now=None):
+    """photo_timers 行 → 对外结构（附可读时间与批次进度）。row 为 None = 未配置。"""
+    now = time.time() if now is None else now
+    if row is None:
+        return {
+            "exists": False, "device_id": device_id, "enabled": False,
+            "interval_s": None, "interval_min": None,
+            "batch_limit": None, "ttl_s": None, "retention_days": None,
+            "config_tag": None, "shot_count": 0, "skipped_count": 0,
+            "failed_streak": 0, "remaining": None,
+            "next_due_at": None, "next_due_at_str": None, "next_due_in_s": None,
+            "expires_at": None, "expires_at_str": None,
+            "stop_reason": None, "stop_reason_cn": "", "last_error": None,
+            "actor": None, "auth_mode": None,
+            "created_at_str": None, "updated_at_str": None,
+        }
+    t = dict(row)
+    enabled = bool(t.get("enabled"))
+    interval = t.get("interval_s")
+    limit = t.get("batch_limit")
+    shot = t.get("shot_count") or 0
+    next_due = t.get("next_due_at")
+    return {
+        "exists": True,
+        "device_id": t.get("device_id"),
+        "enabled": enabled,
+        "interval_s": interval,
+        "interval_min": round(interval / 60.0, 2) if interval else None,
+        "batch_limit": limit,
+        "ttl_s": t.get("ttl_s"),
+        "retention_days": _whole_or_none(t.get("retention_days")),
+        "config_tag": t.get("config_tag"),
+        "shot_count": shot,
+        "skipped_count": t.get("skipped_count") or 0,
+        "failed_streak": t.get("failed_streak") or 0,
+        "remaining": max(0, (limit or 0) - shot) if limit else None,
+        "next_due_at": next_due,
+        "next_due_at_str": _fmt_time(next_due) if next_due else None,
+        # 可能为负：服务端刚重启、指针还没被调度线程追上时的正常瞬时状态
+        "next_due_in_s": (round(next_due - now, 1)
+                          if enabled and next_due is not None else None),
+        "expires_at": t.get("expires_at"),
+        "expires_at_str": _fmt_time(t["expires_at"]) if t.get("expires_at") else None,
+        "stop_reason": t.get("stop_reason"),
+        "stop_reason_cn": TIMER_STOP_REASON_CN.get(t.get("stop_reason") or "", ""),
+        "last_error": t.get("last_error"),
+        "actor": t.get("actor"),
+        "auth_mode": t.get("auth_mode"),
+        "created_at_str": _fmt_time(t.get("created_at")),
+        "updated_at_str": _fmt_time(t.get("updated_at")),
+    }
+
+
+def _stop_photo_timer(device_id, reason, error=None, now=None):
+    """把某设备的定时器置停。返回受影响行数（0 = 本来就没在跑）。
+
+    WHERE 带 enabled=1：已经停了的行不该被后来的一次调用改写成别的原因
+    —— 手动停止之后，调度线程不得再把它改写成 exhausted。
+    """
+    now = time.time() if now is None else now
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE photo_timers SET enabled=0, stop_reason=?, last_error=?,"
+            " next_due_at=NULL, updated_at=?"
+            " WHERE device_id=? AND enabled=1",
+            (reason, error, now, device_id))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def _photo_timer_step(timer, now):
+    """推进一条定时器：到点就建一条 camera 任务，并把进度写回。
+
+    只由 _photo_timer_tick 调用（单线程顺序执行），不额外加锁。
+    """
+    device_id = timer["device_id"]
+    interval = int(timer["interval_s"] or TIMER_MIN_INTERVAL_S)
+    limit = int(timer["batch_limit"] or TIMER_MIN_BATCH)
+    shot = int(timer["shot_count"] or 0)
+    skipped = int(timer["skipped_count"] or 0)
+    failed = int(timer["failed_streak"] or 0)
+    next_due = timer["next_due_at"]
+    expires_at = timer["expires_at"]
+
+    # ① 终止判据先于「到点」判断：拍满/到期的那一刻已置停，这里只是兜底。
+    if shot >= limit:
+        _stop_photo_timer(device_id, "exhausted", now=now)
+        return
+    if expires_at and now >= expires_at:
+        _stop_photo_timer(device_id, "expired", now=now)
+        return
+    if next_due is None or next_due > now:
+        return
+
+    # ② 追赶：服务重启/机器休眠期间漏掉的拍次**不补拍**，只把指针推到未来。
+    #    否则停机 3 天后一开机就连发几十条任务，板端要拍几小时才追平。
+    behind = int((now - next_due) // interval)
+    next_at = next_due + (behind + 1) * interval
+
+    # ③ 建任务：origin 固定 web_timer，照片卡片与审计据此区分「人点的」和「定时拍的」。
+    duplicate = False
+    error = None
+    try:
+        row, decision, rid, duplicate = create_camera_task(
+            device_id, capture_svc.timer_principal(),
+            timeout_s=int(timer["ttl_s"] or TIMER_DEFAULT_TTL_S),
+            source=TIMER_SOURCE,
+            retention_days=timer["retention_days"],
+            origin=PHOTO_ORIGIN_TIMER)
+        if row is None:
+            error = "capture denied: " + (decision.reason or "unknown")
+    except (ValueError, sqlite3.Error, OSError) as e:
+        error = f"{type(e).__name__}: {e}"
+
+    # duplicate = 上一拍的任务还没被领走（板端离线/忙）。这一拍没真的拍成，
+    # 所以不计入 batch_limit，只记一次 skipped；批次上限按「真下发的任务数」算。
+    new_shot = shot if (duplicate or error) else shot + 1
+    new_skipped = skipped + (1 if (duplicate and not error) else 0)
+    new_failed = 0 if not error else failed + 1
+
+    stop_reason = None
+    if new_failed >= TIMER_MAX_FAIL_STREAK:
+        stop_reason = "error"
+    elif new_shot >= limit:
+        stop_reason = "exhausted"
+
+    conn = _connect()
+    try:
+        conn.execute(
+            "UPDATE photo_timers SET shot_count=?, skipped_count=?,"
+            " failed_streak=?, last_error=?, next_due_at=?, enabled=?,"
+            " stop_reason=?, updated_at=?"
+            " WHERE device_id=? AND enabled=1",
+            (new_shot, new_skipped, new_failed, error,
+             None if stop_reason else next_at,
+             0 if stop_reason else 1, stop_reason, now, device_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    if error:
+        print(f"[sensor-server] photo timer {device_id}: {error}")
+
+
+def _photo_timer_tick(now=None):
+    """扫一遍到点的定时器。常驻线程每 TIMER_TICK_S 调一次；自测里可直接调。"""
+    now = time.time() if now is None else now
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM photo_timers WHERE enabled=1"
+            " AND next_due_at IS NOT NULL AND next_due_at <= ?"
+            " ORDER BY next_due_at ASC", (now,)).fetchall()
+    finally:
+        conn.close()
+    for row in rows:
+        try:
+            _photo_timer_step(dict(row), now)
+        except Exception as e:      # noqa: BLE001 - 一条坏配置不能拖死整轮
+            print(f"[sensor-server] photo timer {row['device_id']} skipped: {e}")
+
+
+def _photo_timer_loop():
+    """常驻调度：每 TIMER_TICK_S 秒扫一次到点的定时器。
+
+    与 _photo_cleanup_loop 一样是 daemon：进程退出即结束，没有优雅停机负担。
+    没有在跑的定时器时，这一轮就是一条带主键索引的 SELECT，开销可忽略。
+    """
+    while True:
+        try:
+            _photo_timer_tick()
+        except Exception as e:      # noqa: BLE001 - 定时任务不能因一次失败死掉
+            print(f"[sensor-server] photo timer loop: {e}")
+        time.sleep(TIMER_TICK_S)
 
 
 def _store_photo_row(data):
@@ -1607,9 +2166,25 @@ def _store_photo_row(data):
                 return row["id"], True
 
         received_at = time.time()
+        digest = hashlib.sha256(data["jpeg"]).hexdigest()
+        # 来源与按张保留期都挂在任务上：上传只带 request_id，服务端回查即可，
+        # 板端不需要理解「origin / retention_days」这些展示层概念。
+        # 没有任务号 = 设备直传（调试上传），来源记为 device，保留期跟随全局策略。
+        origin, retention_days = PHOTO_ORIGIN_DEVICE, None
+        if request_id:
+            trow = conn.execute(
+                "SELECT origin, retention_days FROM tasks WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            if trow is not None:
+                origin = trow["origin"] or PHOTO_ORIGIN_WEB
+                retention_days = trow["retention_days"]
+        expires_at = (received_at + float(retention_days) * 86400.0
+                      if retention_days else None)
         cur = conn.execute(
             "INSERT INTO photos (device_id, request_id, ts_ms, received_at, bytes,"
-            " width, height, ip, path, note) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " width, height, ip, path, note, origin, sha256, expires_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data["device_id"],
                 request_id,
@@ -1621,6 +2196,9 @@ def _store_photo_row(data):
                 data.get("ip"),
                 "",                      # 真实路径依赖自增 id，写完文件再回填
                 data.get("note"),
+                origin,
+                digest,
+                expires_at,
             ),
         )
         photo_id = cur.lastrowid
@@ -1641,6 +2219,12 @@ def _store_photo_row(data):
                 " WHERE request_id=?",
                 (received_at, request_id),
             )
+        # 第 7 周：先把 photo_id 写进 capture_sessions，再 commit；
+        # 这样随后 store_photo() 里的视觉推理 mark_quality() 才能按 photo_id 找到会话。
+        clock_synced = bool(data["ts_ms"] and data["ts_ms"] >= EPOCH_SANE_MS)
+        capture_svc.mark_photo_uploaded(
+            conn, request_id, data["device_id"], photo_id, data["ts_ms"],
+            clock_synced, now=received_at, ip=data.get("ip"))
         conn.commit()
         return photo_id, False
     except sqlite3.IntegrityError:
@@ -1798,7 +2382,16 @@ def _expire_stale_tasks(conn, device_id=None):
     if device_id:
         sql += " AND device_id = ?"
         args.append(device_id)
-    return conn.execute(sql, args).rowcount
+    expired = conn.execute(
+        "SELECT request_id FROM tasks"
+        " WHERE status NOT IN ('completed','failed','timeout') AND expires_at < ?"
+        + (" AND device_id=?" if device_id else ""),
+        ([now] + ([device_id] if device_id else [])),
+    ).fetchall()
+    changed = conn.execute(sql, args).rowcount
+    for row in expired:
+        capture_svc.mark_timeout(conn, row["request_id"], now=now)
+    return changed
 
 
 def _expire_stale_events(conn, device_id=None):
@@ -1968,6 +2561,19 @@ def validate_observation(payload):
     }
 
 
+def _whole_or_none(value):
+    """REAL 列里存的整天数：对外把 1.0 收成 1，避免前端显示「1.0 天」。
+
+    只用于展示字段；写入时仍按 REAL 存（老库的列类型不能改，改列要重建表）。
+    """
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
 def _task_view(row):
     """tasks 行 → 对外结构（附中文状态与剩余有效期，便于 Web 直接展示）。"""
     task = dict(row)
@@ -1978,6 +2584,11 @@ def _task_view(row):
         task["kind"] = TASK_KIND_CAPTURE
     task["kind_cn"] = TASK_KIND_CN.get(task["kind"], task["kind"])
     task["is_control"] = task["kind"] in TASK_CONTROL_KINDS
+    # 第 13 周：拍照任务的快门来源与按张保留期（历史行没有，保持 None）
+    task["origin"] = task.get("origin")
+    task["origin_cn"] = (PHOTO_ORIGIN_CN.get(task["origin"], task["origin"])
+                         if task.get("origin") else None)
+    task["retention_days"] = _whole_or_none(task.get("retention_days"))
     for key in ("created_at", "dispatched_at", "acked_at", "completed_at", "expires_at"):
         task[f"{key}_str"] = _fmt_time(task.get(key))
     task["expires_in_s"] = round(task["expires_at"] - time.time(), 1)
@@ -2114,11 +2725,13 @@ def _check_task_match(request_id, data):
                   f" {EPOCH_SANE_MS}，判定板端时钟未同步 -> 跳过新鲜度检查")
         if problems:
             message = "; ".join(problems)
+            now = time.time()
             conn.execute(
                 "UPDATE tasks SET status='failed', completed_at=?, error=?"
                 " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
-                (time.time(), message, request_id),
+                (now, message, request_id),
             )
+            capture_svc.mark_failed(conn, request_id, message, now)
             conn.commit()
             return JSONResponse(
                 status_code=400,
@@ -2155,7 +2768,8 @@ def _check_photo_task_match(request_id, data):
         kind = task.get("kind") or TASK_KIND_CAPTURE
         if (task.get("status") == "failed" and
                 task.get("error") == "cancelled by user"):
-            conn.rollback()
+            capture_svc.mark_failed(conn, request_id, "cancelled by user")
+            conn.commit()
             return JSONResponse(
                 status_code=409,
                 content={"code": "TASK_CANCELLED", "ok": False,
@@ -2179,11 +2793,13 @@ def _check_photo_task_match(request_id, data):
             )
         if problems:
             message = "; ".join(problems)
+            now = time.time()
             conn.execute(
                 "UPDATE tasks SET status='failed', completed_at=?, error=?"
                 " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
-                (time.time(), message, request_id),
+                (now, message, request_id),
             )
+            capture_svc.mark_failed(conn, request_id, message, now)
             conn.commit()
             return JSONResponse(
                 status_code=400,
@@ -2331,6 +2947,18 @@ async def upload_photo(request: Request):
         row = conn.execute("SELECT * FROM photos WHERE id=?", (photo_id,)).fetchone()
     finally:
         conn.close()
+
+    clock_synced = bool(result["ts_ms"] and result["ts_ms"] >= EPOCH_SANE_MS)
+    # 第 7 周：照片收口同时更新采集会话（权限/时间/板端拍摄时刻），并幂等处理重放。
+    conn = _connect()
+    try:
+        capture_svc.mark_photo_uploaded(
+            conn, request_id, result["device_id"], photo_id,
+            result["ts_ms"], clock_synced, ip=result.get("ip"))
+        conn.commit()
+    finally:
+        conn.close()
+
     # 隐私保留：板端只要还在上传，就顺带把超期照片清掉（不必等有人打开页面）。
     # 放在线程池里跑：删库 + 删文件都是同步 IO，不能占用事件循环。
     await run_in_threadpool(cleanup_expired_photos)
@@ -2342,7 +2970,7 @@ async def upload_photo(request: Request):
             "photo_id": photo_id,
             # 板端时钟是否可信（见 EPOCH_SANE_MS）：未同步时 ts_ms 只是开机毫秒数；
             # 没带 ts_ms（None）也按「不可信」处理，页面据此提示「板端未对时」。
-            "clock_synced": bool(result["ts_ms"] and result["ts_ms"] >= EPOCH_SANE_MS),
+            "clock_synced": clock_synced,
             "device_id": result["device_id"],
             "request_id": request_id,
             # 顶层 bytes 取**库里那一行**的值，而不是本次请求体的长度：幂等重放时
@@ -2401,6 +3029,8 @@ def list_photos(request: Request):
             "SELECT * FROM photos" + dev_where + " ORDER BY id DESC LIMIT ?",
             dev_args + [limit],
         ).fetchall()
+        caps = capture_svc.sessions_by_photo_ids(
+            conn, [r["id"] for r in rows])
     finally:
         conn.close()
     return JSONResponse(
@@ -2409,7 +3039,7 @@ def list_photos(request: Request):
                  "purged_total": purged_total,
                  "device_id": device_id or None,
                  "retention": photo_retention_policy(),
-                 "photos": [_photo_view(r) for r in rows]},
+                 "photos": [_photo_view(r, caps.get(int(r["id"]))) for r in rows]},
     )
 
 
@@ -2432,6 +3062,76 @@ async def cleanup_photos():
             "retention": photo_retention_policy(),
             "cleanup": dict(_photo_cleanup_state),
         },
+    )
+
+
+@app.get("/api/v1/photos/deletions")
+def list_photo_deletions(request: Request):
+    """照片去向台账（只读，新的在前）：一行 = 一次「照片从画廊消失」。
+
+    ?device_id= · ?photo_id=（原照片号）· ?reason=manual|retention · ?limit=（默认 50，1-200）
+
+    ⚠ 这个路由必须声明在 /api/v1/photos/{photo_id} **之前**：FastAPI 按注册顺序
+    匹配，"deletions" 会先被 {photo_id} 吃掉（然后因白名单不匹配变成 404）。
+    """
+    qp = request.query_params
+    device_id = (qp.get("device_id") or "").strip()
+    raw_photo_id = (qp.get("photo_id") or "").strip()
+    reason = (qp.get("reason") or "").strip()
+    raw_limit = qp.get("limit")
+    try:
+        limit = int(raw_limit) if raw_limit not in (None, "") else 50
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False, "error": "invalid 'limit'"},
+        )
+    if limit < 1 or limit > PHOTO_MAX_LIMIT:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": f"invalid 'limit' (expect 1-{PHOTO_MAX_LIMIT})"},
+        )
+    if reason and reason not in ("manual", "retention"):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'reason' (expect manual|retention)"},
+        )
+    if raw_photo_id and not PHOTO_ID_RE.match(raw_photo_id):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": f"invalid 'photo_id': {raw_photo_id}"},
+        )
+
+    where, args = [], []
+    if device_id:
+        where.append("device_id=?")
+        args.append(device_id)
+    if raw_photo_id:
+        where.append("photo_id=?")
+        args.append(int(raw_photo_id))
+    if reason:
+        where.append("reason=?")
+        args.append(reason)
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+
+    conn = _connect()
+    try:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM photo_deletions" + where_sql, args
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM photo_deletions" + where_sql +
+            " ORDER BY deleted_at DESC, id DESC LIMIT ?", args + [limit]
+        ).fetchall()
+    finally:
+        conn.close()
+    return JSONResponse(
+        status_code=200,
+        content={"code": "OK", "ok": True, "count": len(rows), "total": total,
+                 "deletions": [_photo_deletion_view(r) for r in rows]},
     )
 
 
@@ -2487,12 +3187,228 @@ def get_photo(photo_id: str):
                         headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/v1/photos/{photo_id}/verify")
+def verify_photo(photo_id: str):
+    """完整性核验：重读磁盘 JPEG、重算 SHA-256，与入库指纹比对。
+
+    这是**报告**接口不是错误接口：字节被改过（MISMATCH）也返回 200，由
+    ok / code 表达结论；只有 id 非法或不存在才 404。
+
+    code 取值：
+      OK          指纹一致，字节数与入库记录也一致
+      MISMATCH    指纹或长度不符（磁盘上的图被改过 / 换过）
+      BACKFILLED  历史照片没有入库哈希，本次补算并写回（老库第一次核验）
+      FILE_MISSING 库里有行、磁盘没文件（与 GET 的 410 同口径）
+      PURGED      保留期已删字节；哈希与元数据仍在，页面可继续展示
+    """
+    if not PHOTO_ID_RE.match(photo_id or ""):
+        return JSONResponse(
+            status_code=404,
+            content={"code": "NOT_FOUND", "ok": False,
+                     "error": f"unknown photo id: {photo_id}"},
+        )
+    pid = int(photo_id)
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM photos WHERE id=?", (pid,)).fetchone()
+        if row is None:
+            conn.rollback()
+            return JSONResponse(
+                status_code=404,
+                content={"code": "NOT_FOUND", "ok": False,
+                         "error": f"unknown photo id: {photo_id}"},
+            )
+        stored = row["sha256"]
+        base = {"ok": False, "photo_id": pid, "stored": stored,
+                "computed": None, "bytes": row["bytes"],
+                "verified_at": time.time()}
+        if row["purged_at"]:
+            base["code"] = "PURGED"
+            base["error"] = ("JPEG bytes were purged by retention policy;"
+                             " metadata and sha256 are kept")
+            return JSONResponse(status_code=200, content=base)
+        abs_path = os.path.join(PHOTO_DIR, row["path"] or "")
+        if not os.path.isfile(abs_path):
+            base["code"] = "FILE_MISSING"
+            base["error"] = "metadata exists but the JPEG file is missing on disk"
+            return JSONResponse(status_code=200, content=base)
+        with open(abs_path, "rb") as fh:
+            blob = fh.read()
+        computed = hashlib.sha256(blob).hexdigest()
+        size_ok = len(blob) == row["bytes"]
+        base.update({"computed": computed, "file_bytes": len(blob),
+                     "size_ok": size_ok})
+        if not stored:
+            # 第 13 周之前入库的照片没有指纹：第一次核验顺手补上，之后就是真比对。
+            conn.execute("UPDATE photos SET sha256=? WHERE id=?", (computed, pid))
+            conn.commit()
+            base.update({"ok": True, "code": "BACKFILLED", "stored": computed})
+            return JSONResponse(status_code=200, content=base)
+        good = hmac.compare_digest(stored, computed) and size_ok
+        base.update({"ok": good, "code": "OK" if good else "MISMATCH"})
+        if not good:
+            base["error"] = ("sha256 or byte count differs from the value"
+                             " recorded at ingest")
+        return JSONResponse(status_code=200, content=base)
+    finally:
+        conn.close()
+
+
+@app.get("/api/v1/photo-timer")
+def get_photo_timer(request: Request):
+    """读取某设备的定时轮拍配置与当前批次进度（只读，不推进调度）。
+
+    没有配置时返回 exists=false 的完整骨架，前端不必区分「404」与「没开」——
+    打开相机 tab 时状态行永远能渲染出「未启用」而不是报错。
+    """
+    device_id = (request.query_params.get("device_id") or "").strip()
+    if not device_id:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False, "error": "missing 'device_id'"},
+        )
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM photo_timers WHERE device_id=?",
+                           (device_id,)).fetchone()
+    finally:
+        conn.close()
+    return {"ok": True, "timer": _photo_timer_view(row, device_id)}
+
+
+@app.post("/api/v1/photo-timer")
+async def start_photo_timer(request: Request):
+    """启用（或改参数后重新启用）定时轮拍。
+
+    幂等规则：同一份配置重复提交只返回 duplicate=true，**不重置进度**；
+    任一参数变了（config_tag 变）就按新配置重开一批，计数归零。
+    这样连点两次「启用」不会把已经拍了一半的批次打回 0/10。
+    """
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    ok, result = _validate_timer_payload(payload)
+    if not ok:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False, "error": result},
+        )
+
+    # 权限与手动单拍共用 capture.request：token 模式下 viewer 只能看，不能开定时器。
+    principal = capture_svc.resolve_principal(request)
+    decision = capture_svc.authorize(principal, capture_svc.CAPTURE_PERMISSION,
+                                     result["device_id"])
+    if not decision.allowed:
+        return JSONResponse(
+            status_code=decision.status_code,
+            content={"code": "FORBIDDEN" if decision.status_code == 403
+                     else "UNAUTHORIZED",
+                     "ok": False, "error": decision.reason,
+                     "permission": {"actor": principal.actor,
+                                    "auth_mode": principal.auth_mode,
+                                    "allowed": False,
+                                    "reason": decision.reason}},
+        )
+
+    now = time.time()
+    interval = result["interval_s"]
+    limit = result["batch_limit"]
+    tag = _timer_config_tag(interval, limit, result["ttl_s"],
+                            result["retention_days"])
+    # expires_at 只是「本批自然结束时刻」：interval × batch_limit 之后拍满自动停。
+    # 它同时是兜底判据 —— 手工把 batch_limit 改小、或时钟被回拨时不至于一直跑。
+    expires_at = now + float(interval) * float(limit)
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("SELECT * FROM photo_timers WHERE device_id=?",
+                           (result["device_id"],)).fetchone()
+        if cur is not None and cur["enabled"] and cur["config_tag"] == tag:
+            conn.commit()
+            return JSONResponse(status_code=200, content={
+                "code": "DUPLICATE", "ok": True, "duplicate": True,
+                "timer": _photo_timer_view(cur, result["device_id"], now),
+            })
+        if cur is None:
+            conn.execute(
+                "INSERT INTO photo_timers (device_id, enabled, interval_s,"
+                " batch_limit, ttl_s, retention_days, config_tag, shot_count,"
+                " skipped_count, failed_streak, next_due_at, expires_at, actor,"
+                " auth_mode, created_at, updated_at)"
+                " VALUES (?,1,?,?,?,?,?,0,0,0,?,?,?,?,?,?)",
+                (result["device_id"], interval, limit, result["ttl_s"],
+                 result["retention_days"], tag, now, expires_at,
+                 principal.actor, principal.auth_mode, now, now))
+        else:
+            conn.execute(
+                "UPDATE photo_timers SET enabled=1, interval_s=?, batch_limit=?,"
+                " ttl_s=?, retention_days=?, config_tag=?, shot_count=0,"
+                " skipped_count=0, failed_streak=0, last_error=NULL,"
+                " next_due_at=?, expires_at=?, stop_reason=NULL, actor=?,"
+                " auth_mode=?, updated_at=? WHERE device_id=?",
+                (interval, limit, result["ttl_s"], result["retention_days"],
+                 tag, now, expires_at, principal.actor, principal.auth_mode,
+                 now, result["device_id"]))
+        conn.commit()
+        row = conn.execute("SELECT * FROM photo_timers WHERE device_id=?",
+                           (result["device_id"],)).fetchone()
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(
+            status_code=500,
+            content={"code": "DB_ERROR", "ok": False,
+                     "error": f"start photo timer failed: {e}"},
+        )
+    finally:
+        conn.close()
+
+    # 不在这里立刻拍第一张：next_due_at = now，调度线程 ≤TIMER_TICK_S 后就会下发。
+    # 让「建任务」只有一条路径，避免请求线程与调度线程同时改同一行。
+    return JSONResponse(status_code=201, content={
+        "code": "OK", "ok": True, "duplicate": False,
+        "timer": _photo_timer_view(row, result["device_id"], now),
+    })
+
+
+@app.post("/api/v1/photo-timer/stop")
+async def stop_photo_timer(request: Request):
+    """停止定时轮拍。已经停了的再停一次返回 stopped=false，不报错（幂等）。"""
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "payload must be a JSON object"})
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing 'device_id'"})
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+
+    stopped = await run_in_threadpool(_stop_photo_timer, device_id, "stopped")
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM photo_timers WHERE device_id=?",
+                           (device_id,)).fetchone()
+    finally:
+        conn.close()
+    return {"ok": True, "stopped": bool(stopped),
+            "timer": _photo_timer_view(row, device_id)}
+
+
 @app.delete("/api/v1/photos/{photo_id}")
-def delete_photo(photo_id: str):
+def delete_photo(photo_id: str, request: Request):
     """彻底删除一张照片（含失效墓碑行）：先删库行（提交事务）再删磁盘文件。
 
     文件已丢失不算失败（file_deleted=False），因为「库里没有这张照片了」
     才是用户看到的结果。重复删除同一个 id 返回 404：该照片确实已不存在。
+
+    删完往 photo_deletions 写一行台账（reason=manual，带发起方 IP）：
+    否则「照片怎么没了」这个问题在库里永远查不到答案。
     """
     if not PHOTO_ID_RE.match(photo_id or ""):
         return JSONResponse(
@@ -2535,6 +3451,26 @@ def delete_photo(photo_id: str):
     except OSError as e:
         # 库行已删，文件残留只是磁盘垃圾：不返回错误，但要告诉调用方
         warning = f"file not removed: {e}"
+
+    # 台账：等磁盘也处理完才写，file_deleted 才是真实结果而不是预测值。
+    # 用独立短连接（上面的业务连接已关），审计失败不影响这次已经生效的删除。
+    try:
+        audit_conn = _connect()
+    except sqlite3.Error as e:
+        print(f"[sensor-server] photo deletion audit skipped: {e}")
+    else:
+        try:
+            _record_photo_deletion(
+                audit_conn, row, "manual", file_deleted=file_deleted,
+                actor_ip=request.client.host if request.client else None,
+                user_agent=request.headers.get("user-agent"))
+            audit_conn.commit()
+        except sqlite3.Error as e:
+            audit_conn.rollback()
+            print(f"[sensor-server] photo deletion audit failed: {e}")
+        finally:
+            audit_conn.close()
+
     return JSONResponse(
         status_code=200,
         content={"code": "OK", "ok": True, "deleted": True,
@@ -2677,6 +3613,10 @@ def _vision_write_result(conn, photo_id, device_id, payload, error=None):
             now,
         ),
     )
+    capture_svc.mark_quality(
+        conn, photo_id,
+        payload.get("label") if payload else None,
+        payload.get("decision") if payload else "rejected", now)
 
 
 def _vision_inquiry_text(result, kind):
@@ -3045,34 +3985,141 @@ async def vision_feedback(photo_id: str, request: Request):
                                  "result": _vision_view(row, fb)})
 
 
-def _create_recapture_task(device_id):
-    """建一条 kind=camera 重拍任务，返回 tasks 行；校验失败抛 ValueError。
+def _insert_task_row(conn, result, kind, trigger, now, request_id=None, origin=None):
+    """统一的 tasks 插入；camera/capture/控制任务共用同一字段口径。"""
+    rid = request_id or uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO tasks (request_id, device_id, source, unit, sample_rate_hz,"
+        " sample_count, trigger, kind, duration_s, origin, retention_days,"
+        " status, created_at, expires_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (rid, result["device_id"], result["source"], result["unit"],
+         result["sample_rate_hz"], result["sample_count"], trigger,
+         kind, result["duration_s"], origin, result.get("retention_days"),
+         "submitted", now, now + result["timeout_s"]))
+    return rid
+
+
+def create_camera_task(device_id, principal, *, timeout_s=None, source=None,
+                       unit=None, retention_days=None, origin=PHOTO_ORIGIN_WEB,
+                       ip=None, user_agent=None):
+    """创建一条 kind=camera 任务，并同步写 capture_sessions / capture_audit。
+
+    返回 (task_row | None, decision, request_id, duplicate)。
+    task_row is None 表示权限拒绝（decision.allowed=False）。
+
+    origin 只由服务端内部传入（网页单拍 / 定时轮拍 / Agent），不接受客户端
+    自报 —— 它是展示与审计字段，不能让调用方随便写成别人的来源。
+    """
+    payload = {"device_id": device_id, "kind": TASK_KIND_CAMERA}
+    if timeout_s is not None:
+        payload["timeout_s"] = timeout_s
+    if source:
+        payload["source"] = source
+    if unit:
+        payload["unit"] = unit
+    if retention_days is not None:
+        payload["retention_days"] = retention_days
+    ok, result = validate_task_request(payload)
+    if not ok:
+        raise ValueError(result)
+
+    decision = capture_svc.authorize(principal, capture_svc.CAPTURE_PERMISSION,
+                                     result["device_id"])
+    now = time.time()
+    conn = _connect()
+    try:
+        _expire_stale_tasks(conn, result["device_id"])
+        if not decision.allowed:
+            rid = capture_svc.new_request_id()
+            capture_svc.mark_denied(conn, rid, result["device_id"], principal,
+                                    decision, now, ip, user_agent)
+            conn.commit()
+            return None, decision, rid, False
+
+        existing = conn.execute(
+            "SELECT * FROM tasks WHERE device_id=? AND source=? AND kind=?"
+            " AND status NOT IN ('completed','failed','timeout')"
+            " ORDER BY created_at ASC LIMIT 1",
+            (result["device_id"], result["source"], result["kind"]),
+        ).fetchone()
+        if existing is not None:
+            # 老任务可能没有 session（本功能上线前创建）：补一条 requested，
+            # 让后续 ack/photo 仍有地方落权限与时间。
+            if capture_svc.get_session(conn, existing["request_id"]) is None:
+                capture_svc.create_session(
+                    conn, existing["request_id"], result["device_id"],
+                    principal, decision, now, ip, user_agent)
+            capture_svc.record_duplicate(conn, existing["request_id"],
+                                         principal, now, ip)
+            conn.commit()
+            return existing, decision, existing["request_id"], True
+
+        rid = _insert_task_row(conn, result, TASK_KIND_CAMERA, "manual", now,
+                               origin=origin)
+        capture_svc.create_session(conn, rid, result["device_id"], principal,
+                                   decision, now, ip, user_agent)
+        conn.commit()
+        row = conn.execute("SELECT * FROM tasks WHERE request_id=?",
+                           (rid,)).fetchone()
+        return row, decision, rid, False
+    finally:
+        conn.close()
+
+
+def create_agent_camera_task(device_id, allowed_devices):
+    """Agent 的 take_photo 走这里：权限依据 = AGENT_ALLOWED_DEVICES，审计可查。"""
+    principal = capture_svc.agent_principal(allowed_devices)
+    row, decision, rid, duplicate = create_camera_task(
+        device_id, principal, origin=PHOTO_ORIGIN_AGENT)
+    if row is None:
+        raise PermissionError(decision.reason or "capture denied")
+    return row, duplicate
+
+
+def mark_capture_failed(request_id, reason):
+    """Agent 取消等旁路：只更新审计会话，任务本身由调用方更新。"""
+    conn = _connect()
+    try:
+        capture_svc.mark_failed(conn, request_id, reason)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def record_agent_denied(device_id, reason, ip=None):
+    """Agent 在 validate_params 阶段就被白名单挡下时，也要写一条 denied 审计。
+
+    没有 task（工具根本没执行），因此用独立 request_id；页面审计表能看到
+    「agent:take_photo / agent-whitelist / 拒绝 / 原因」。
+    """
+    principal = capture_svc.Principal(
+        "agent:take_photo", "agent", "agent-whitelist", "operator", True,
+        frozenset())
+    decision = capture_svc.Decision(False, 403, reason, principal)
+    rid = capture_svc.new_request_id()
+    conn = _connect()
+    try:
+        capture_svc.mark_denied(conn, rid, device_id, principal, decision,
+                                time.time(), ip, None)
+        conn.commit()
+    finally:
+        conn.close()
+    return rid
+
+
+def _create_recapture_task(device_id, principal=None):
+    """建一条 kind=camera 重拍任务，返回 tasks 行；校验/权限失败抛异常。
 
     两个入口共用：POST /vision/recapture（人点「重新采集」）与
     POST /events/respond 的 confirm（人回答主动询问「确认并重拍」）。
     走的是板端同一条拍照链路，所以重拍完会自动再跑一次推理。
     """
-    ok, result = validate_task_request({"device_id": device_id, "kind": "camera"})
-    if not ok:
-        raise ValueError(result)
-    request_id = uuid.uuid4().hex
-    now = time.time()
-    conn = _connect()
-    try:
-        _expire_stale_tasks(conn, result["device_id"])
-        conn.execute(
-            "INSERT INTO tasks (request_id, device_id, source, unit, sample_rate_hz,"
-            " sample_count, trigger, kind, duration_s, status, created_at, expires_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (request_id, result["device_id"], result["source"], result["unit"],
-             result["sample_rate_hz"], result["sample_count"], "manual",
-             result["kind"], result["duration_s"], "submitted", now,
-             now + result["timeout_s"]))
-        conn.commit()
-        return conn.execute("SELECT * FROM tasks WHERE request_id=?",
-                            (request_id,)).fetchone()
-    finally:
-        conn.close()
+    principal = principal or capture_svc.system_principal()
+    row, decision, _rid, _dup = create_camera_task(device_id, principal)
+    if row is None:
+        raise PermissionError(decision.reason or "capture denied")
+    return row
 
 
 @app.post("/api/v1/vision/recapture")
@@ -3109,7 +4156,12 @@ async def vision_recapture(request: Request):
                                               " recapture a new one instead"})
 
     try:
-        task = _create_recapture_task(photo["device_id"])
+        task = _create_recapture_task(photo["device_id"],
+                                      capture_svc.resolve_principal(request))
+    except PermissionError as e:
+        return JSONResponse(status_code=403,
+                            content={"code": "FORBIDDEN", "ok": False,
+                                     "error": str(e)})
     except ValueError as e:
         return JSONResponse(status_code=400,
                             content={"code": "INVALID", "ok": False, "error": str(e)})
@@ -3592,6 +4644,55 @@ async def create_task(request: Request):
     kind = result["kind"]
     is_control = kind in TASK_CONTROL_KINDS
 
+    # 第 7 周：camera 任务先做权限决策，允许才建任务；拒绝也写 capture_audit。
+    if kind == TASK_KIND_CAMERA:
+        principal = capture_svc.resolve_principal(request)
+        ip = request.client.host if request.client else None
+        ua = request.headers.get("user-agent")
+        try:
+            row, decision, rid, duplicate = create_camera_task(
+                result["device_id"], principal,
+                timeout_s=result["timeout_s"], source=result["source"],
+                unit=result["unit"], retention_days=result.get("retention_days"),
+                origin=PHOTO_ORIGIN_WEB, ip=ip, user_agent=ua)
+        except ValueError as e:
+            return JSONResponse(status_code=400,
+                                content={"code": "INVALID", "ok": False,
+                                         "error": str(e)})
+        except sqlite3.Error as e:
+            return JSONResponse(status_code=500,
+                                content={"code": "DB_ERROR", "ok": False,
+                                         "error": f"create task failed: {e}"})
+        if row is None:
+            return JSONResponse(
+                status_code=decision.status_code,
+                content={"code": "FORBIDDEN" if decision.status_code == 403
+                         else "UNAUTHORIZED",
+                         "ok": False, "error": decision.reason,
+                         "request_id": rid, "permission": {
+                             "actor": principal.actor,
+                             "auth_mode": principal.auth_mode,
+                             "allowed": False,
+                             "reason": decision.reason,
+                         }},
+            )
+        conn = _connect()
+        try:
+            capture = _capture_for_task(conn, row["request_id"])
+        finally:
+            conn.close()
+        return JSONResponse(
+            status_code=200 if duplicate else 201,
+            content={"code": "DUPLICATE" if duplicate else "OK", "ok": True,
+                     "duplicate": duplicate, "superseded": 0,
+                     "task": _task_view(row), "capture": capture,
+                     "permission": {
+                         "actor": principal.actor,
+                         "auth_mode": principal.auth_mode,
+                         "allowed": True,
+                     }},
+        )
+
     conn = _connect()
     try:
         # 先清超时，避免一个已过期任务把新任务挡在去重逻辑外
@@ -3698,11 +4799,14 @@ def next_task(request: Request):
             conn.commit()
             return JSONResponse(status_code=200,
                                 content={"ok": True, "found": False})
+        now = time.time()
         cur = conn.execute(
             "UPDATE tasks SET status='dispatched', dispatched_at=?"
             " WHERE request_id=? AND status='submitted'",
-            (time.time(), row["request_id"]),
+            (now, row["request_id"]),
         )
+        if cur.rowcount == 1:
+            capture_svc.mark_dispatched(conn, row["request_id"], now)
         conn.commit()
         if cur.rowcount != 1:
             # 已被其它请求领走
@@ -3741,14 +4845,22 @@ def list_tasks(request: Request):
         sql += " ORDER BY created_at DESC LIMIT ?"
         args.append(limit)
         rows = conn.execute(sql, args).fetchall()
+        caps = capture_svc.sessions_by_request_ids(
+            conn, [r["request_id"] for r in rows])
         conn.commit()
     finally:
         conn.close()
 
+    tasks = []
+    for r in rows:
+        item = _task_view(r)
+        cap_row = caps.get(r["request_id"])
+        item["capture"] = _capture_view(cap_row) if cap_row is not None else None
+        tasks.append(item)
     return JSONResponse(
         status_code=200,
         content={"ok": True, "device_id": device_id or None,
-                 "count": len(rows), "tasks": [_task_view(r) for r in rows]},
+                 "count": len(rows), "tasks": tasks},
     )
 
 
@@ -3782,6 +4894,7 @@ def get_task(request_id: str):
             ).fetchone()
             if ph is not None:
                 photo = _photo_view(ph)
+        capture = _capture_for_task(conn, request_id)
         conn.commit()
     finally:
         conn.close()
@@ -3794,7 +4907,71 @@ def get_task(request_id: str):
         )
     return JSONResponse(status_code=200,
                         content={"ok": True, "task": _task_view(row),
-                                 "upload": upload, "photo": photo})
+                                 "upload": upload, "photo": photo,
+                                 "capture": capture})
+
+
+@app.get("/api/v1/captures")
+def list_captures(request: Request):
+    """采集权限/审计列表（第 7 周）：一次采集一行，含权限、时间和状态。"""
+    qp = request.query_params
+    device_id = (qp.get("device_id") or "").strip()
+    state = (qp.get("state") or "").strip()
+    if state and state not in capture_svc.STATE_CN:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": f"invalid 'state': {state}"},
+        )
+    try:
+        limit = int(qp.get("limit", 50))
+    except (TypeError, ValueError):
+        limit = 50
+    limit = max(1, min(limit, 200))
+    conn = _connect()
+    try:
+        rows = capture_svc.list_sessions(conn, device_id or None,
+                                         state or None, limit)
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "device_id": device_id or None,
+        "count": len(rows),
+        "captures": [_capture_view(r) for r in rows],
+    })
+
+
+@app.get("/api/v1/captures/{request_id}")
+def capture_detail(request_id: str):
+    """单条采集 + 只追加的审计流水。"""
+    conn = _connect()
+    try:
+        row = capture_svc.get_session(conn, request_id)
+        audit = capture_svc.list_audit(conn, request_id)
+    finally:
+        conn.close()
+    if row is None:
+        return JSONResponse(
+            status_code=404,
+            content={"code": "NOT_FOUND", "ok": False,
+                     "error": f"unknown capture: {request_id}"},
+        )
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "capture": _capture_view(row),
+        "audit": [_capture_audit_view(a) for a in audit],
+    })
+
+
+@app.get("/api/v1/auth/status")
+def auth_status(request: Request):
+    """当前请求的权限模式/主体；不返回任何 Token 值。"""
+    principal = capture_svc.resolve_principal(request)
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "auth": capture_svc.auth_status(principal),
+    })
 
 
 @app.post("/api/v1/tasks/{request_id}/ack")
@@ -3806,11 +4983,14 @@ def ack_task(request_id: str, request: Request):
     conn = _connect()
     try:
         _expire_stale_tasks(conn)
+        now = time.time()
         cur = conn.execute(
             "UPDATE tasks SET status='acked', acked_at=?"
             " WHERE request_id=? AND status IN ('submitted','dispatched')",
-            (time.time(), request_id),
+            (now, request_id),
         )
+        if cur.rowcount == 1:
+            capture_svc.mark_acked(conn, request_id, now)
         conn.commit()
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
@@ -3861,11 +5041,14 @@ async def fail_task(request_id: str, request: Request):
     conn = _connect()
     try:
         _expire_stale_tasks(conn)
+        now = time.time()
         cur = conn.execute(
             "UPDATE tasks SET status='failed', completed_at=?, error=?"
             " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
-            (time.time(), reason, request_id),
+            (now, reason, request_id),
         )
+        if cur.rowcount == 1:
+            capture_svc.mark_failed(conn, request_id, reason, now)
         conn.commit()
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
@@ -4260,8 +5443,9 @@ async def respond_event(request: Request):
     if (target == EVENT_STATUS_COMPLETED
             and str(row["kind"] or "").startswith(VISION_INQUIRY_PREFIX)):
         try:
-            recapture = _task_view(_create_recapture_task(row["device_id"]))
-        except (ValueError, sqlite3.Error) as e:
+            recapture = _task_view(_create_recapture_task(
+                row["device_id"], capture_svc.resolve_principal(request)))
+        except (ValueError, PermissionError, sqlite3.Error) as e:
             # 询问已收口，重拍建失败不该把响应变成 500：原因带回页面即可。
             print(f"[sensor-server] vision: 询问 {request_id} 确认后建重拍任务失败: {e}")
 
@@ -6187,7 +7371,8 @@ async def reminder_feedback(request: Request):
     recapture, recapture_error = None, None
     if action == "confirm":
         try:
-            trow = _create_recapture_task(device_id)
+            trow = _create_recapture_task(
+                device_id, capture_svc.resolve_principal(request))
             recapture = _task_view(trow)
             conn = _connect()
             try:
@@ -6197,7 +7382,7 @@ async def reminder_feedback(request: Request):
                 conn.commit()
             finally:
                 conn.close()
-        except (ValueError, sqlite3.Error) as e:
+        except (ValueError, PermissionError, sqlite3.Error) as e:
             recapture_error = str(e)
             print(f"[sensor-server] reminder: 确认后建重拍任务失败: {e}")
 

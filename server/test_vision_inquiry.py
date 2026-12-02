@@ -253,12 +253,12 @@ def main_run():
     checks += 1
 
     # 12) 无人处理 → 超 TTL 惰性判 expired；过期后允许再问
-    main.EVENT_DEFAULT_TTL_S = 0.05
+    main.EVENT_DEFAULT_TTL_S = 0.3
     pid_ttl = shoot(device=OTHER, label="degraded", score=0.80)
     data = inquiries(device=OTHER)
     assert data["count"] == 1 and data["pending"] == 1, data
     rid_ttl = data["inquiries"][0]["request_id"]
-    time.sleep(0.12)
+    time.sleep(0.4)
     data = inquiries(device=OTHER)
     assert data["inquiries"][0]["status"] == "expired", data
     assert data["pending"] == 0 and data["inquiries"][0]["terminal"] is True, data
@@ -268,7 +268,7 @@ def main_run():
     data = inquiries(device=OTHER)
     assert data["count"] == 2 and data["pending"] == 1, "过期后应允许再问：%s" % data
     assert data["inquiries"][0]["photo_id"] != pid_ttl, data
-    print("[PASS] TTL：无人处理 0.05s 后判 expired，过期后同类型可再问（rid %s…）"
+    print("[PASS] TTL：无人处理 0.3s 后判 expired，过期后同类型可再问（rid %s…）"
           % rid_ttl[:12])
     checks += 1
 

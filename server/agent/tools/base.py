@@ -184,4 +184,12 @@ def mark_device_task_cancelled(main, task_request_id: str):
         except Exception:
             pass
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
+    # 第 7 周：取消也要落采集审计（没有 capture session 时是 no-op）。
+    try:
+        main.mark_capture_failed(task_request_id, "cancelled by user")
+    except Exception:
+        pass

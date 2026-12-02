@@ -32,6 +32,18 @@ const CHART_AXES = ['ax', 'ay', 'az'];
 const CHART_COLORS = { ax: '#cf222e', ay: '#1a7f37', az: '#2563eb' };
 /* 照片画廊：一次拉最近 N 张（对应 GET /api/v1/photos?limit=），点删除走 DELETE */
 const PHOTO_LIMIT = 12;
+/* 远程抓拍默认值（第 13 周）：服务端允许 timeout_s 5-600，但板端 3 s 才轮询一次，
+   5 s 会还没领到就 timeout，所以页面下限收到 30 s。保留期留空 = 跟随全局策略。 */
+const CAPTURE_DEFAULT_TTL_S = 120;
+const CAPTURE_MIN_TTL_S = 30;
+const CAPTURE_MAX_TTL_S = 600;
+/* 定时轮拍（第 13 周 P2）：服务端按间隔替本设备建 camera 任务，固件不参与。
+   与手动单拍用不同 source（web_timer），两条队列互不顶掉。
+   范围与服务端校验保持一致；间隔用分钟（服务端存秒）。 */
+const TIMER_MIN_INTERVAL_MIN = 1;
+const TIMER_MAX_INTERVAL_MIN = 1440;
+const TIMER_MIN_BATCH = 1;
+const TIMER_MAX_BATCH = 1000;
 /* 视觉推理结果：一次拉最近 N 条（GET /api/v1/vision/results?limit=），
    与画廊共用 photo_id 对齐，所以上限不小于 PHOTO_LIMIT 才能给每张缩略图都配上角标 */
 const VISION_LIMIT = 50;
@@ -139,10 +151,31 @@ const $ = {
   resetView: el('resetView'),
   photoBtn: el('photoBtn'),
   previewBtn: el('previewBtn'),
+  captureTtl: el('captureTtl'),
+  captureRetention: el('captureRetention'),
+  captureRetentionGlobal: el('captureRetentionGlobal'),
+  captureConsoleBadge: el('captureConsoleBadge'),
+  captureConsoleInfo: el('captureConsoleInfo'),
+  timerInterval: el('timerInterval'),
+  timerBatch: el('timerBatch'),
+  timerRetention: el('timerRetention'),
+  timerStartBtn: el('timerStartBtn'),
+  timerStopBtn: el('timerStopBtn'),
+  timerBadge: el('timerBadge'),
+  timerInfo: el('timerInfo'),
+  timerStatus: el('timerStatus'),
+  timerTtlHint: el('timerTtlHint'),
   photoBadge: el('photoBadge'),
   photoInfo: el('photoInfo'),
   photoStatus: el('photoStatus'),
   photoGrid: el('photoGrid'),
+  captureAuthBadge: el('captureAuthBadge'),
+  captureAuthInfo: el('captureAuthInfo'),
+  captureToken: el('captureToken'),
+  captureTokenSave: el('captureTokenSave'),
+  captureTokenClear: el('captureTokenClear'),
+  captureTokenHint: el('captureTokenHint'),
+  captureAuditBody: el('captureAuditBody'),
   liveBadge: el('liveBadge'),
   liveInfo: el('liveInfo'),
   liveMeta: el('liveMeta'),
@@ -237,7 +270,7 @@ const visionState = { filter: 'all', rows: [], summary: null, pendingId: null,
 async function apiGet(path) {
   let res;
   try {
-    res = await fetch(path, { cache: 'no-store' });
+    res = await fetch(path, { cache: 'no-store', headers: captureAuthHeaders() });
   } catch (e) {
     throw new Error('无法连接服务器，请确认服务端已启动：' + path);
   }
@@ -259,7 +292,8 @@ async function apiPost(path, body) {
   try {
     res = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: Object.assign({ 'Content-Type': 'application/json' },
+                             captureAuthHeaders()),
       body: JSON.stringify(body || {}),
       cache: 'no-store',
     });
@@ -274,7 +308,9 @@ async function apiPost(path, body) {
   }
   if (!res.ok) {
     const msg = (data && data.error) ? data.error : ('接口返回 ' + res.status);
-    throw new Error(msg + '：' + path);
+    const err = new Error(msg + '：' + path);
+    err.status = res.status;
+    throw err;
   }
   if (!data) throw new Error('响应不是合法 JSON：' + path);
   return data;
@@ -284,7 +320,8 @@ async function apiPost(path, body) {
 async function apiDelete(path) {
   let res;
   try {
-    res = await fetch(path, { method: 'DELETE', cache: 'no-store' });
+    res = await fetch(path, { method: 'DELETE', cache: 'no-store',
+                              headers: captureAuthHeaders() });
   } catch (e) {
     throw new Error('无法连接服务器，请确认服务端已启动：' + path);
   }
@@ -296,7 +333,9 @@ async function apiDelete(path) {
   }
   if (!res.ok) {
     const msg = (data && data.error) ? data.error : ('接口返回 ' + res.status);
-    throw new Error(msg + '：' + path);
+    const err = new Error(msg + '：' + path);
+    err.status = res.status;
+    throw err;
   }
   return data || { ok: true };
 }
@@ -682,6 +721,16 @@ async function poll() {
     // 「提醒与纠错」同理走节流，且不传 syncForm：五个接口一起打已经很重，
     // 更不能在用户正往冷却/有效期输入框里打字时把值覆盖掉。
     if (activeTab === 'reminders' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshReminders();
+
+    // 「实时拍照」分区可见时跟一次画廊与定时器：定时轮拍每拍一张都是新照片，
+    // 只在切 tab 时刷新会让「已拍 3/10」和画廊对不上。首轮必刷（深链直达时
+    // switchTab 带 noRefresh，不靠这一条就要等到第 5 轮才有内容），之后节流到 ≈4 s；
+    // refreshGallery 内部按内容签名去抖 —— 数据没变就不重建 DOM，图片不会闪。
+    if (activeTab === 'camera'
+        && (pollTicks === 1 || pollTicks % SIDE_REFRESH_EVERY === 0)) {
+      refreshGallery();
+      refreshPhotoTimer();
+    }
   } catch (e) {
     renderStatus('⚠ ' + e.message, 'error');
   } finally {
@@ -830,6 +879,13 @@ function renderTask(task, note, upload, photo) {
   if ($.taskStatus) {
     let text = meta.text + '（状态码 ' + task.status + '）· ' + meta.hint;
     if (task.error) text += ' · error: ' + task.error;
+    if (task.capture) {
+      const c = task.capture;
+      text += ' · 权限：' + (c.auth_mode_cn || c.auth_mode || '—') +
+        '（' + (c.allowed ? '允许' : '拒绝') + '）' +
+        ' · 请求人：' + (c.actor || '—') +
+        (c.capture_ts_str ? ' · 采集：' + c.capture_ts_str : '');
+    }
     if (note) text += ' · ' + note;
     $.taskStatus.textContent = text;
   }
@@ -1064,6 +1120,7 @@ function refreshSidePanels() {
   refreshLatestTask();
   refreshControl();
   refreshGallery();
+  refreshCaptureAudit();  // 第 7 周：采集权限/审计表（节流 4 s）
   refreshEvents(true);    // 闭环事件：详细卡片每轮已刷新，这里补齐流水表
 }
 
@@ -1151,6 +1208,12 @@ async function createTask(kind, extra) {
       body.sample_count = params.sample_count;
       body.sample_rate_hz = params.sample_rate_hz;
       body.timeout_s = params.timeout_s;
+    } else if (kind === 'camera') {
+      // 第 13 周：TTL 与按张保留期由「远程抓拍控制台」提供。
+      // retention_days 留空就**不传**，服务端退回全局保留策略（不要传 0/null）。
+      body.timeout_s = (extra && extra.timeout_s) || CAPTURE_DEFAULT_TTL_S;
+      body.source = ($.sourceSel && $.sourceSel.value) || TASK_LIMITS.source;
+      if (extra && extra.retention_days) body.retention_days = extra.retention_days;
     } else {
       // 控制任务不采数据，但仍需合法的 source/unit/sample_*（服务端 NOT NULL 字段）
       body.source = ($.sourceSel && $.sourceSel.value) || TASK_LIMITS.source;
@@ -1252,6 +1315,30 @@ async function refreshControl() {
 
 const LIVE = { busy: false, lastAt: 0, lastSeq: -1, device: '', active: false };
 
+/* 第 7 周：采集权限。Token 只放 sessionStorage，关闭标签即失效；
+ * 服务端仍以 SENSOR_AUTH_MODE=open/token 决定是否强制。 */
+const CAPTURE = { auth: null, tokenKey: 'sensorCaptureToken', busy: false };
+
+function captureTokenValue() {
+  try {
+    return sessionStorage.getItem(CAPTURE.tokenKey) || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function captureAuthHeaders() {
+  const token = captureTokenValue();
+  return token ? { 'Authorization': 'Bearer ' + token } : {};
+}
+
+function saveCaptureToken(value) {
+  try {
+    if (value) sessionStorage.setItem(CAPTURE.tokenKey, value);
+    else sessionStorage.removeItem(CAPTURE.tokenKey);
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+
 /** 未推流 / 查询失败 / 无帧时统一走这里：占位提示 + 隐藏 <img> + 徽章与元信息 */
 function renderLiveOff(text, meta, badgeText) {
   if ($.liveImg) $.liveImg.classList.add('hidden');
@@ -1322,7 +1409,8 @@ async function refreshLive() {
 
     const meta = liveMetaText(st, dev);
     if (!st.seq) {      // 该设备从未推过流（服务端内存里没有它的帧）
-      renderLiveOff('—（' + dev + ' 尚未推流：请在板端长按 Button A 2 s 开启）',
+      renderLiveOff('—（' + dev + ' 尚未推流：长按 Button A 2 s；若已按仍无画面，'
+                    + '看板端 LCD / 串口状态（Live: no mem / no WiFi / no camera）',
                     meta, '未推流');
       return;
     }
@@ -1529,29 +1617,168 @@ if ($.eventAcceptBtn) {
  *  DELETE /api/v1/photos/{id}（服务端同时删库行与磁盘文件）。
  * ------------------------------------------------------------------ */
 
-/** 点击「拍一张照片」：建 kind=camera 任务 → 跟踪任务 → 终态后画廊自动刷新 */
+/** HTML 转义：审计表的 actor/reason 是服务端可控文本，但 mode 等字段仍统一转义。 */
+function escapeHtml(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+/** 当前权限模式 / 主体（不返回 Token 值） */
+async function refreshCaptureAuth() {
+  try {
+    const data = await apiGet('/api/v1/auth/status');
+    CAPTURE.auth = data.auth || null;
+  } catch (e) {
+    CAPTURE.auth = null;
+  }
+  const a = CAPTURE.auth || {};
+  const mode = a.mode || 'open';
+  if ($.captureAuthBadge) {
+    const ok = mode === 'open' || a.authenticated;
+    $.captureAuthBadge.className = 'badge ' + (ok ? (mode === 'open' ? 'warn' : 'ok') : 'err');
+    $.captureAuthBadge.textContent = mode === 'open'
+      ? '开放模式'
+      : (a.authenticated ? ('Token · ' + (a.role || '?')) : '需要 Token');
+  }
+  if ($.captureAuthInfo) {
+    $.captureAuthInfo.textContent = '· 请求人 ' + (a.actor || '—') +
+      (a.can_capture ? ' · 可拍照' : ' · 不可拍照');
+  }
+  if ($.captureToken) $.captureToken.value = captureTokenValue();
+  if ($.captureTokenHint) {
+    $.captureTokenHint.textContent = mode === 'open'
+      ? '当前 open：只记录、不拦截；设 SENSOR_AUTH_MODE=token 才强制'
+      : (a.authenticated ? '已带 Token（role=' + (a.role || '?') + '）'
+                         : '请填 operator Token；只存 sessionStorage');
+  }
+}
+
+function renderCaptureAudit(rows) {
+  if (!$.captureAuditBody) return;
+  if (!rows || !rows.length) {
+    $.captureAuditBody.innerHTML =
+      '<tr><td colspan="8">—（该设备还没有按需拍照记录）</td></tr>';
+    return;
+  }
+  $.captureAuditBody.innerHTML = rows.map((c) => {
+    const state = c.display_state_cn || c.state_cn || c.state || '—';
+    const quality = (c.quality && c.quality !== 'ok') ? (' · ' + c.quality_cn) : '';
+    const reason = c.deny_reason || c.error ||
+      ((c.quality === 'blocked' || c.quality === 'degraded') ? c.quality_cn : '—');
+    const photo = c.photo_id
+      ? '<a href="/api/v1/photos/' + c.photo_id + '" target="_blank" rel="noopener">#' +
+        c.photo_id + '</a>'
+      : '—';
+    const perm = (c.allowed ? '允许' : '拒绝') + ' · ' + (c.auth_mode_cn || c.auth_mode || '—');
+    return '<tr>' +
+      '<td>' + escapeHtml(c.requested_at_str || '—') + '</td>' +
+      '<td>' + escapeHtml(c.device_id || '—') + '</td>' +
+      '<td><code>' + escapeHtml(c.actor || '—') + '</code></td>' +
+      '<td>' + escapeHtml(perm) + '</td>' +
+      '<td>' + escapeHtml(state + quality) + '</td>' +
+      '<td>' + escapeHtml(c.capture_ts_str || '—') + '</td>' +
+      '<td>' + photo + '</td>' +
+      '<td>' + escapeHtml(reason || '—') + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+/** 采集审计表：随 camera tab / 主轮询节流刷新 */
+async function refreshCaptureAudit() {
+  if (CAPTURE.busy) return;
+  CAPTURE.busy = true;
+  try {
+    const q = state.current
+      ? '?device_id=' + encodeURIComponent(state.current) + '&limit=12'
+      : '?limit=12';
+    const data = await apiGet('/api/v1/captures' + q);
+    renderCaptureAudit(data.captures || []);
+  } catch (e) {
+    if ($.captureAuditBody) {
+      $.captureAuditBody.innerHTML = '<tr><td colspan="8">—（读取采集审计失败：' +
+        escapeHtml(e.message) + '）</td></tr>';
+    }
+  } finally {
+    CAPTURE.busy = false;
+  }
+}
+
+
+/** 读取控制台的 TTL（秒）。越界直接抛，让用户看到原因而不是悄悄用默认值。 */
+function readCaptureTtl() {
+  const raw = parseInt(($.captureTtl && $.captureTtl.value) || '', 10);
+  if (!Number.isFinite(raw)) throw new Error('TTL 必须是整数秒');
+  if (raw < CAPTURE_MIN_TTL_S || raw > CAPTURE_MAX_TTL_S) {
+    throw new Error('TTL 需在 ' + CAPTURE_MIN_TTL_S + '-' + CAPTURE_MAX_TTL_S +
+                    ' 秒之间（板端 3 s 轮询，太短会还没领到就 timeout）');
+  }
+  return raw;
+}
+
+/** 读取某个保留期下拉：空 = 跟随全局策略，返回 null（JSON 里不传这个字段）。 */
+function retentionFromSelect(sel) {
+  const raw = (sel && sel.value) || '';
+  if (!raw) return null;
+  const days = parseInt(raw, 10);
+  return Number.isFinite(days) ? days : null;
+}
+
+/** 读取保留期（天）。空字符串 = 跟随全局策略，返回 null（JSON 里不传这个字段）。 */
+function readCaptureRetention() {
+  return retentionFromSelect($.captureRetention);
+}
+
+/** 点击「立即下发抓拍指令」：建 kind=camera 任务 → 跟踪任务 → 终态后画廊自动刷新 */
 async function capturePhoto() {
   if (!state.current) {
     renderStatus('⚠ 请先选择设备：下拉来自 /api/v1/devices，板端至少上传过一次才会出现', 'error');
     return null;
   }
-  if ($.photoStatus) $.photoStatus.textContent = '已下发拍照任务，等待板端领取…';
+  if (CAPTURE.auth && CAPTURE.auth.mode === 'token' && !captureTokenValue()) {
+    renderStatus('⚠ 当前是 token 模式：请在「采集权限与审计」里填 operator Token', 'error');
+    return null;
+  }
+  let ttl, retention;
+  try {
+    ttl = readCaptureTtl();
+    retention = readCaptureRetention();
+  } catch (e) {
+    renderStatus('⚠ ' + e.message, 'error');
+    return null;
+  }
+  if ($.photoStatus) $.photoStatus.textContent = '已下发抓拍指令，等待板端领取…';
   if ($.photoBadge) {
     $.photoBadge.className = 'badge warn';
     $.photoBadge.textContent = '等待板端';
   }
-  const task = await createTask('camera');
+  if ($.captureConsoleBadge) {
+    $.captureConsoleBadge.className = 'badge warn';
+    $.captureConsoleBadge.textContent = '已下发';
+  }
+  const task = await createTask('camera', { timeout_s: ttl, retention_days: retention });
   if (!task) {
     if ($.photoStatus) $.photoStatus.textContent = '—';
     if ($.photoBadge) {
       $.photoBadge.className = 'badge off';
       $.photoBadge.textContent = '空闲';
     }
+    if ($.captureConsoleBadge) {
+      $.captureConsoleBadge.className = 'badge err';
+      $.captureConsoleBadge.textContent = '下发失败';
+    }
     return null;
   }
+  // 回显**任务行上的真实值**，而不是输入框里的：服务端去重命中时会复用老任务，
+  // 此时新填的 TTL/保留期并没有生效，照抄输入框会骗人。
+  const realRet = task.retention_days ? (task.retention_days + ' 天') : '全局策略';
+  const realTtl = Math.round(task.expires_in_s || ttl);
   if ($.photoStatus) {
     $.photoStatus.textContent = '任务 ' + shortRid(task.request_id) +
-      ' 已下发（板端 ≤3 s 轮询领取，拍好即上传）';
+      ' 已下发（TTL ' + realTtl + ' s · 保留 ' + realRet + '）';
+  }
+  if ($.captureConsoleInfo) {
+    $.captureConsoleInfo.textContent = '· TTL ' + realTtl + ' s · 保留 ' + realRet;
   }
   return task;
 }
@@ -1573,6 +1800,157 @@ async function togglePreview() {
       ' 已下发（板端 ≤3 s 轮询领取，切换 LCD 预览）';
   }
   return task;
+}
+
+/* ------------------------------------------------------------------ *
+ * 定时轮拍（服务端调度）
+ *
+ *  「启用」只往服务端写一份调度配置（POST /api/v1/photo-timer），真正的拍
+ *  摄仍是板端领取 kind=camera 任务 —— 所以固件不参与，页面也不需要长连接。
+ *  状态由主轮询节流刷新（见 poll() 里 activeTab === 'camera' 那段）。
+ * ------------------------------------------------------------------ */
+
+let timerBusy = false;
+
+/** 读定时轮拍配置。越界直接抛，让用户看到原因而不是静默用默认值。 */
+function readTimerConfig() {
+  const ivRaw = parseInt(($.timerInterval && $.timerInterval.value) || '', 10);
+  if (!Number.isFinite(ivRaw)) throw new Error('间隔必须是整数分钟');
+  if (ivRaw < TIMER_MIN_INTERVAL_MIN || ivRaw > TIMER_MAX_INTERVAL_MIN) {
+    throw new Error('间隔需在 ' + TIMER_MIN_INTERVAL_MIN + '-' +
+                    TIMER_MAX_INTERVAL_MIN + ' 分钟之间');
+  }
+  const batchRaw = parseInt(($.timerBatch && $.timerBatch.value) || '', 10);
+  if (!Number.isFinite(batchRaw)) throw new Error('本批张数必须是整数');
+  if (batchRaw < TIMER_MIN_BATCH || batchRaw > TIMER_MAX_BATCH) {
+    throw new Error('本批张数需在 ' + TIMER_MIN_BATCH + '-' + TIMER_MAX_BATCH + ' 之间');
+  }
+  // TTL 沿用上方的「指令有效期」：它就是每条定时任务的 timeout_s，
+  // 两者用同一个值才不会出现「定时器以为还早、任务其实早就过期」的错位。
+  return {
+    interval_s: ivRaw * 60,
+    batch_limit: batchRaw,
+    ttl_s: readCaptureTtl(),
+    retention_days: retentionFromSelect($.timerRetention),
+  };
+}
+
+/** 定时器状态 → 徽章 + 状态行 + 启停按钮可用性。t 是接口返回的 timer 对象。 */
+function renderPhotoTimer(t) {
+  if (!t) return;
+  const on = !!t.enabled;
+  const has = !!t.exists;
+  // 运行中也允许点「启用」：改了参数再点一次就按新配置重开一批（config_tag 变），
+  // 参数没变则服务端返回 duplicate、进度原样保留 —— 两条路都不会误伤当前批次。
+  if ($.timerStartBtn) $.timerStartBtn.disabled = !state.current;
+  if ($.timerStopBtn) $.timerStopBtn.disabled = !on;
+
+  if ($.timerBadge) {
+    $.timerBadge.className = 'badge ' + (on ? 'ok' : 'off');
+    $.timerBadge.textContent = on ? '运行中'
+      : (has ? (t.stop_reason_cn || '已停止') : '未启用');
+  }
+  if ($.timerInfo) {
+    $.timerInfo.textContent = (has && t.config_tag) ? '· ' + t.config_tag : '';
+  }
+  if ($.timerTtlHint && $.captureTtl) {
+    $.timerTtlHint.textContent = $.captureTtl.value || String(CAPTURE_DEFAULT_TTL_S);
+  }
+  if (!$.timerStatus) return;
+  if (!has) {
+    $.timerStatus.textContent = '—';
+    return;
+  }
+  const parts = ['已拍 ' + t.shot_count + '/' + t.batch_limit];
+  if (on) {
+    const nextIn = Number(t.next_due_in_s);
+    if (Number.isFinite(nextIn)) {
+      // 长间隔只报分钟：每天一张的定时器报「下次 86399 s」没人读得出来
+      const n = Math.max(0, Math.round(nextIn));
+      parts.push('下次 ' + (n >= 120 ? Math.round(n / 60) + ' 分钟' : n + ' s'));
+    } else {
+      parts.push('下次 —');
+    }
+  } else {
+    parts.push(t.stop_reason_cn || '已停止');
+    if (t.expires_at_str) parts.push('本批窗口止于 ' + t.expires_at_str);
+  }
+  if (t.skipped_count > 0) parts.push('跳过 ' + t.skipped_count + ' 拍（板端未领取）');
+  if (t.last_error) parts.push('错误：' + t.last_error);
+  $.timerStatus.textContent = parts.join(' · ');
+}
+
+/** 拉一次定时器状态。失败只写状态行，不影响同卡的手动抓拍。 */
+async function refreshPhotoTimer() {
+  if (!state.current || timerBusy) return;
+  timerBusy = true;
+  try {
+    const data = await apiGet('/api/v1/photo-timer?device_id=' +
+                              encodeURIComponent(state.current));
+    renderPhotoTimer(data && data.timer);
+  } catch (e) {
+    if ($.timerStatus) {
+      $.timerStatus.textContent = '—（读取定时器失败：' + e.message + '）';
+    }
+  } finally {
+    timerBusy = false;
+  }
+}
+
+/** 启用定时轮拍。重复提交同一份配置时服务端返回 duplicate，进度不会被清零。 */
+async function startPhotoTimer() {
+  if (!state.current) {
+    renderStatus('⚠ 请先选择设备：下拉来自 /api/v1/devices，板端至少上传过一次才会出现', 'error');
+    return null;
+  }
+  if (CAPTURE.auth && CAPTURE.auth.mode === 'token' && !captureTokenValue()) {
+    renderStatus('⚠ 当前是 token 模式：请在「采集权限与审计」里填 operator Token', 'error');
+    return null;
+  }
+  let cfg;
+  try {
+    cfg = readTimerConfig();
+  } catch (e) {
+    renderStatus('⚠ ' + e.message, 'error');
+    return null;
+  }
+  const body = {
+    device_id: state.current,
+    interval_s: cfg.interval_s,
+    batch_limit: cfg.batch_limit,
+    ttl_s: cfg.ttl_s,
+  };
+  if (cfg.retention_days) body.retention_days = cfg.retention_days;
+  try {
+    const res = await apiPost('/api/v1/photo-timer', body);
+    const t = res && res.timer;
+    renderPhotoTimer(t);
+    renderStatus((res && res.duplicate ? '定时轮拍已在运行（配置未变，进度保留）：'
+      : '已启用定时轮拍：') +
+      (t ? ('每 ' + t.interval_min + ' 分钟一张，本批 ' + t.batch_limit + ' 张') : ''),
+      'info');
+    return t;
+  } catch (e) {
+    renderStatus('⚠ 启用定时轮拍失败：' + e.message, 'error');
+    return null;
+  }
+}
+
+/** 停止定时轮拍。已经下发的任务仍会执行完（停止只影响后续拍次）。 */
+async function stopPhotoTimer() {
+  if (!state.current) return null;
+  try {
+    const res = await apiPost('/api/v1/photo-timer/stop',
+                              { device_id: state.current });
+    renderPhotoTimer(res && res.timer);
+    renderStatus(res && res.stopped
+      ? '已停止定时轮拍（已下发的任务仍会执行完，画廊会补上最后一张）'
+      : '定时轮拍本来就没在运行', 'info');
+    return res;
+  } catch (e) {
+    renderStatus('⚠ 停止定时轮拍失败：' + e.message, 'error');
+    return null;
+  }
 }
 
 /** 画廊：拉该设备最近 PHOTO_LIMIT 张照片并渲染（失败只在卡片内提示，不影响主面板） */
@@ -1603,40 +1981,74 @@ async function refreshGallery() {
     for (const r of ((v && v.results) || [])) vmap[r.photo_id] = r;
   } catch (e) { /* 静默降级 */ }
   if ($.photoInfo) {
-    let info = '· ' + state.current + ' · 共 ' + (data.total ?? 0) +
-      ' 张（显示最近 ' + list.length + ' 张）';
+    // total 只数**有效**照片，list 里还包含已清理的墓碑行 —— 两者可能不等。
+    // 直接写「共 total 张（显示 list 张）」会出现「共 1 张（显示 2 张）」的自相矛盾，
+    // 所以前缀写「N 张有效」，并在括号里说明列表含墓碑。
+    const total = data.total ?? 0;
+    let info = '· ' + state.current + ' · 共 ' + total + ' 张有效';
+    info += '（显示最近 ' + list.length + ' 张' +
+      (list.length > total ? '，含已清理记录' : '') + '）';
     // 保留策略由服务端下发（SENSOR_PHOTO_RETENTION_DAYS / MIN_KEEP），页面不写死数字
     const ret = data && data.retention;
     if (ret && ret.enabled) {
-      info += ' · 保留 ' + ret.retention_days + ' 天（每台设备至少留最近 ' +
-        ret.min_keep_per_device + ' 张，超期自动失效）';
+      // 必须分两段说清楚，不能写成「保留 7 天（超期自动失效）」：第一段（保留期）
+      // 还要求「同设备已有足够多更新照片」才触发，照片少的时候一直不会清；第二段
+      // （硬上限）才是无条件失效。只写第一段会让人以为「7 天一定没了」。
+      info += ' · 保留 ' + ret.retention_days + ' 天';
+      if (ret.min_keep_per_device > 0) {
+        info += '（同设备有 ' + ret.min_keep_per_device +
+          ' 张更新的照片后才失效，不足时不会被自动清掉）';
+      } else {
+        info += '（到期即失效，不限张数）';
+      }
       if (ret.max_age_days > 0) {
-        info += ' · 超 ' + ret.max_age_days + ' 天无条件失效';
+        info += ' · 超 ' + ret.max_age_days + ' 天无条件失效（不看张数）';
       }
     } else if (ret && !ret.enabled) {
       info += ' · 自动清理已关闭';
     }
     if (data.purged_total > 0) {
-      info += ' · ' + data.purged_total + ' 张已失效（仅留历史）';
+      info += ' · ' + data.purged_total + ' 张已自动清理（仅留历史与哈希）';
     }
     $.photoInfo.textContent = info;
+    // 控制台的「跟随全局策略」提示跟着服务端实际配置走，页面不写死 7 天
+    if ($.captureRetentionGlobal && ret && ret.enabled) {
+      $.captureRetentionGlobal.textContent = ret.retention_days;
+    }
   }
   if ($.photoBadge) {
     $.photoBadge.className = 'badge ' + (list.length ? 'ok' : 'off');
     $.photoBadge.textContent = list.length ? (list.length + ' 张') : '暂无照片';
   }
   if (!list.length) {
-    grid.innerHTML = '<div class="photo-empty">—（该设备还没有照片，点「拍一张照片」触发板端拍摄）</div>';
+    grid.dataset.sig = '';
+    grid.innerHTML = '<div class="photo-empty">—（该设备还没有照片，点上方「立即下发抓拍指令」触发板端拍摄）</div>';
     return;
   }
+  // 内容签名去抖：定时轮拍让本函数每 ≈4 s 被调一次，照片没变就不该重建 DOM ——
+  // 重建会让 <img> 重新请求（服务端 no-store），缩略图肉眼可见地闪一下。
+  // 签名含 id / 墓碑状态 / 视觉角标，任一变化才重画。
+  const sig = list.map((p) => p.id + (p.purged ? 'p' : '') +
+                               (vmap[p.id] ? 'v' : '')).join(',');
+  if (grid.dataset.sig === sig) return;
+  grid.dataset.sig = sig;
   const frag = document.createDocumentFragment();
   for (const p of list) frag.appendChild(photoCard(p, vmap[p.id]));
   grid.innerHTML = '';
   grid.appendChild(frag);
 }
 
-/** 单张照片卡片：缩略图（点击看原图）+ 元数据 + 原图/删除按钮；可选视觉角标。
- *  失效墓碑（p.purged）没有字节可显示：灰色占位 + 「彻底删除」抹掉历史行。 */
+/** 卡片标题里的拍摄时刻只留 HH:MM:SS（完整时间放 title），给字段区省宽度。 */
+function shortClock(value) {
+  if (!value) return '—';
+  const text = String(value);
+  const space = text.indexOf(' ');
+  return space >= 0 ? text.slice(space + 1) : text;
+}
+
+/** 单张照片卡片：缩略图 + 标题/状态徽章 + 尺寸/大小/拍摄/来源 + sha256 校验。
+ *  失效墓碑（p.purged）没有字节可显示：占位卡写明「配额到期已清除原图」，
+ *  元数据与哈希仍照常展示 —— 这正是「完整性检验」在失效场景下的意义。 */
 function photoCard(p, vision) {
   const url = p.url || ('/api/v1/photos/' + p.id);
   const wrap = document.createElement('div');
@@ -1646,8 +2058,13 @@ function photoCard(p, vision) {
   let img = null;
   if (p.purged) {
     const dead = document.createElement('div');
-    dead.className = 'photo-purged';
-    dead.textContent = '已失效';
+    dead.className = 'photo-purged-box';
+    const title = document.createElement('b');
+    title.textContent = '配额到期已清除原图';
+    const sub = document.createElement('span');
+    sub.textContent = '元数据与哈希完整保留';
+    dead.appendChild(title);
+    dead.appendChild(sub);
     dead.title = '保留策略已删除 JPEG 字节，仅留元数据历史';
     wrap.appendChild(dead);
   } else {
@@ -1667,21 +2084,74 @@ function photoCard(p, vision) {
     wrap.appendChild(badge);
   }
 
-  const meta = document.createElement('div');
-  meta.className = 'photo-meta';
-  meta.innerHTML =
-    '<b>#' + p.id + '</b> · ' + (p.size_kb ?? '—') + ' KB · ' +
-    (p.width ?? '?') + '×' + (p.height ?? '?') + '<br>' +
-    '接收 ' + (p.received_at_str || '—') + '<br>' +
-    (p.purged ? '失效 ' + (p.purged_at_str || '—') + '<br>' : '') +
-    (p.request_id ? '任务 ' + shortRid(p.request_id) : '来源：直接上传（无任务号）');
-  // note 是**上报方可控的自由文本**（板端 / 任意能访问服务端的客户端都能写入），
-  // 不能拼进 innerHTML —— 一个 "备注" 里塞 <img onerror=…> 就能在页面上执行脚本。
-  // 上面已拼好的部分只会插入数字与 request_id（服务端白名单字符集），可继续用
-  // innerHTML；note 单独用 createTextNode 交给浏览器转义，不手写转义函数。
+  const body = document.createElement('div');
+  body.className = 'photo-body';
+
+  const head = document.createElement('div');
+  head.className = 'photo-head';
+  const title = document.createElement('span');
+  title.className = 'photo-title';
+  title.textContent = (p.origin || 'device') + '-' + p.id;
+  title.title = p.request_id ? ('任务 ' + p.request_id) : '直接上传（无任务号）';
+  const state = document.createElement('span');
+  state.className = 'photo-state ' + (p.purged ? 'purged' : 'ok');
+  state.textContent = p.purged ? '已自动清理' : '已入库';
+  head.appendChild(title);
+  head.appendChild(state);
+  body.appendChild(head);
+
+  const fields = document.createElement('dl');
+  fields.className = 'photo-fields';
+  const rows = [
+    ['尺寸', (p.width ?? '?') + '×' + (p.height ?? '?'), null],
+    ['大小', (p.size_kb ?? '—') + ' KB', null],
+    ['拍摄', shortClock(p.ts_ms_str || p.received_at_str),
+      p.ts_ms_str || p.received_at_str || ''],
+    ['来源', p.origin || 'device', p.origin_cn || ''],
+  ];
+  for (const [key, value, hint] of rows) {
+    const box = document.createElement('div');
+    const dt = document.createElement('dt');
+    dt.textContent = key;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    if (hint) dd.title = hint;
+    box.appendChild(dt);
+    box.appendChild(dd);
+    fields.appendChild(box);
+  }
+  body.appendChild(fields);
+
+  // 完整性行：入库 sha256 前 12 位 + 一键重算。校验结果写在同一行的 span 里，
+  // 不弹窗、不打断浏览 —— 它是一张图的状态，不是一次全局操作。
+  const hashRow = document.createElement('div');
+  hashRow.className = 'photo-hash';
+  const code = document.createElement('code');
+  code.textContent = 'sha256 ' + (p.sha256_short || '—');
+  code.title = p.sha256 || '入库时未记录哈希（首次校验会自动补算）';
+  hashRow.appendChild(code);
+  const verdict = document.createElement('span');
+  verdict.className = 'photo-verify';
+  hashRow.appendChild(verdict);
+  if (!p.purged) {
+    const verifyBtn = document.createElement('button');
+    verifyBtn.type = 'button';
+    verifyBtn.textContent = '校验';
+    verifyBtn.title = 'GET /api/v1/photos/' + p.id + '/verify（重读磁盘并重算 sha256）';
+    verifyBtn.addEventListener('click', () => verifyPhoto(p.id, verdict, verifyBtn));
+    hashRow.appendChild(verifyBtn);
+  } else {
+    verdict.textContent = '哈希保留';
+  }
+  body.appendChild(hashRow);
+
+  // note 是**上报方可控的自由文本**：只走 textContent，绝不拼 innerHTML。
   if (p.note) {
-    meta.appendChild(document.createElement('br'));
-    meta.appendChild(document.createTextNode('备注：' + p.note));
+    const note = document.createElement('div');
+    note.className = 'photo-note';
+    note.textContent = '备注：' + p.note;
+    note.title = p.note;
+    body.appendChild(note);
   }
 
   const actions = document.createElement('div');
@@ -1700,11 +2170,41 @@ function photoCard(p, vision) {
     (p.purged ? '（抹掉失效历史行）' : '（同时删除数据库记录与磁盘 JPEG）');
   delBtn.addEventListener('click', () => deletePhoto(p.id, p.purged));
   actions.appendChild(delBtn);
+  body.appendChild(actions);
 
   if (img) wrap.appendChild(img);
-  wrap.appendChild(meta);
-  wrap.appendChild(actions);
+  wrap.appendChild(body);
   return wrap;
+}
+
+/** 核验一张照片：服务端重读磁盘、重算 sha256 并与入库值比对。
+ *  口径由接口的 code 决定：OK / BACKFILLED / MISMATCH / PURGED / FILE_MISSING。 */
+async function verifyPhoto(photoId, verdictEl, btn) {
+  if (btn) btn.disabled = true;
+  verdictEl.className = 'photo-verify';
+  verdictEl.textContent = '校验中…';
+  verdictEl.title = '';
+  try {
+    const r = await apiGet('/api/v1/photos/' + photoId + '/verify');
+    if (r.ok) {
+      verdictEl.textContent = (r.code === 'BACKFILLED') ? '已补算 ✓' : '一致 ✓';
+      verdictEl.title = 'stored=' + (r.stored || '—') +
+        '\ncomputed=' + (r.computed || '—') +
+        '\nbytes=' + (r.file_bytes ?? r.bytes ?? '—');
+    } else if (r.code === 'PURGED') {
+      verdictEl.textContent = '字节已清理';
+    } else {
+      verdictEl.className = 'photo-verify bad';
+      verdictEl.textContent = (r.code === 'MISMATCH') ? '不一致 ✗' : '无法校验';
+      verdictEl.title = r.error || r.code || '';
+    }
+  } catch (e) {
+    verdictEl.className = 'photo-verify bad';
+    verdictEl.textContent = '校验失败';
+    verdictEl.title = e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 /** 删除一张照片：确认 → DELETE → 重新拉画廊（无论成功失败都重拉，避免界面与库不一致） */
@@ -2128,9 +2628,16 @@ function renderVisionTable() {
     tdVer.textContent = r.model_version || '—';
     tr.appendChild(tdVer);
 
-    // 结论列用服务端返回的 feedback.text（前后端口径只此一份，页面不自己拼话术）
+    // 结论列用服务端返回的 feedback.text（前后端口径只此一份，页面不自己拼话术）；
+    // action 也来自同一份 feedback，blocked/degraded 即使 decision=ok 也会提示重拍。
     const tdText = document.createElement('td');
-    tdText.textContent = (r.feedback && r.feedback.text) || '—';
+    if (r.feedback && r.feedback.text) {
+      tdText.textContent = r.feedback.text +
+        (r.feedback.action ? ' · 建议：' + r.feedback.action : '');
+      tdText.dataset.actionCode = r.feedback.action_code || '';
+    } else {
+      tdText.textContent = '—';
+    }
     if (r.error) tdText.textContent = '推理失败：' + r.error;
     tr.appendChild(tdText);
 
@@ -3284,6 +3791,23 @@ $.pauseBtn.addEventListener('click', () => pausePeriodic());
 $.resumeBtn.addEventListener('click', () => resumePeriodic());
 $.photoBtn.addEventListener('click', () => capturePhoto());
 $.previewBtn.addEventListener('click', () => togglePreview());
+if ($.timerStartBtn) $.timerStartBtn.addEventListener('click', () => startPhotoTimer());
+if ($.timerStopBtn) $.timerStopBtn.addEventListener('click', () => stopPhotoTimer());
+if ($.captureTokenSave) {
+  $.captureTokenSave.addEventListener('click', () => {
+    saveCaptureToken(($.captureToken.value || '').trim());
+    refreshCaptureAuth();
+    renderStatus('已保存 operator Token（仅本次浏览器会话）', 'info');
+  });
+}
+if ($.captureTokenClear) {
+  $.captureTokenClear.addEventListener('click', () => {
+    saveCaptureToken('');
+    if ($.captureToken) $.captureToken.value = '';
+    refreshCaptureAuth();
+    renderStatus('已清除 operator Token', 'info');
+  });
+}
 
 // 视觉结果：人工纠正弹层的保存/取消。弹层元素在 index.html 里是常驻 DOM，
 // 所以这里可以一次性绑定；pendingId 为空的保存请求直接返回，不会打空接口。
@@ -5162,6 +5686,9 @@ function refreshTab(id) {
   } else if (id === 'camera') {
     refreshLive();             // 直播最新一帧
     refreshGallery();          // 照片画廊
+    refreshPhotoTimer();       // 定时轮拍配置与进度
+    refreshCaptureAuth();      // 权限模式/请求人
+    refreshCaptureAudit();     // 采集权限审计表
   } else if (id === 'vision') {
     refreshVision();           // 推理结果 + 四类样例 + 汇总
   } else if (id === 'event') {
@@ -5227,6 +5754,7 @@ function uploadFromQuery() {
     } catch (e) { /* 忽略 */ }
   }
   switchTab(t || 'data', { silent: true, noRefresh: true });
+  refreshCaptureAuth();   // 首屏就显示 open/token 模式，避免用户以为按钮有权限
   // 等首屏设备列表落地再打开详情（列表要按设备过滤，晚了才不会先闪一次「全部设备」）
   if (autoUpload) setTimeout(() => openUploadDetail(autoUpload), 800);
 })();

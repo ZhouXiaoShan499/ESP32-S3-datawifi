@@ -77,8 +77,14 @@ for _stream in (sys.stdout, sys.stderr):
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _DB = os.path.join(_HERE, "data", "e2e_ui.db")
-if os.path.exists(_DB):
-    os.remove(_DB)
+# 连 WAL 副产品一起删：只删主库会留下上一轮的 -wal/-shm，
+# 新库 + 旧 WAL 的组合在 Windows 上会被 SQLite 当成只读视图
+# （表现为 GET /events 的惰性过期写入报 "attempt to write a readonly database"）。
+for _suffix in ("", "-wal", "-shm", "-journal"):
+    try:
+        os.remove(_DB + _suffix)
+    except OSError:
+        pass
 # 照片也写到临时目录（默认是 server/photos，正式目录不该被自检脚本写入）
 _PHOTOS = os.path.join(_HERE, "data", "e2e_ui_photos")
 if os.path.isdir(_PHOTOS):
@@ -589,6 +595,53 @@ def main_run():
     check("task card links the photo",
           ("照片 #%d" % photo_id) in field(dom8, "taskUploadId"),
           field(dom8, "taskUploadId"))
+    check("capture auth badge shows open mode",
+          "开放模式" in field(dom8, "captureAuthBadge"),
+          field(dom8, "captureAuthBadge"))
+    audit_text = any_text(dom8, "captureAuditBody")
+    check("capture audit shows actor and permission",
+          "web:anonymous" in audit_text and "开放模式" in audit_text,
+          audit_text[:240])
+
+    # 17'') 定时轮拍：服务端调度配置 → 页面显示运行中 / 进度 / 配置版本，
+    #       停止后显示停止原因。这一层完全不碰固件 —— 页面只读
+    #       GET /api/v1/photo-timer，任务是服务端调度线程建的。
+    st, body = post_json("/api/v1/photo-timer", {
+        "device_id": DEV, "interval_s": 600, "batch_limit": 5,
+        "ttl_s": 120, "retention_days": 1})
+    timer0 = body.get("timer") or {}
+    check("photo-timer start accepted",
+          st == 201 and timer0.get("enabled") is True
+          and timer0.get("batch_limit") == 5, str(body)[:160])
+    check("photo-timer config tag rendered",
+          str(timer0.get("config_tag", "")).startswith("timer-v1-"),
+          str(timer0.get("config_tag")))
+    # 调度线程每 2 s 一拍，这里直接推一拍（now=+1 s），不为首拍等真实时间
+    main._photo_timer_tick(now=time.time() + 1)
+    st, body = get_json("/api/v1/photo-timer?device_id=" + DEV)
+    timer1 = body["timer"]
+    check("photo-timer fired the first shot",
+          timer1["shot_count"] == 1 and timer1["enabled"] is True, str(timer1)[:200])
+    st, body = get_json("/api/v1/tasks?device_id=%s&limit=5" % DEV)
+    timer_tasks = [t for t in body["tasks"] if t["source"] == "web_timer"]
+    check("timer task uses its own source and origin",
+          len(timer_tasks) == 1 and timer_tasks[0]["origin"] == "web_timer"
+          and timer_tasks[0]["retention_days"] == 1, str(timer_tasks)[:200])
+
+    domt = dump_dom(browser, BASE + "/ui/#tab=camera")
+    check("timer card shows running state",
+          "运行中" in field(domt, "timerBadge"), field(domt, "timerBadge"))
+    check("timer card shows progress",
+          "已拍 1/5" in field(domt, "timerStatus"), field(domt, "timerStatus"))
+    check("timer card shows config tag",
+          "timer-v1-" in field(domt, "timerInfo"), field(domt, "timerInfo"))
+
+    st, body = post_json("/api/v1/photo-timer/stop", {"device_id": DEV})
+    check("photo-timer stop accepted",
+          st == 200 and body["stopped"] is True, str(body)[:140])
+    domt2 = dump_dom(browser, BASE + "/ui/#tab=camera")
+    check("timer card shows stop reason",
+          "手动停止" in field(domt2, "timerBadge"), field(domt2, "timerBadge"))
 
     # 17') 视觉 tab：照片入库就该有推理结果，页面必须把它渲染出来。
     #      深链直达 + 首屏 noRefresh ⇒ 数据要等首轮轮询拿到设备后再补刷，
@@ -672,7 +725,7 @@ def main_run():
           "已完成" in asks2 and "确认并重拍" in asks2 and "收口" in asks2, asks2[:220])
 
     # 17'') 失效历史：把这张照片倒推过硬上限 → 清理只删 JPEG，库行转墓碑。
-    #       画廊必须留灰色「已失效」占位卡片与「彻底删除」，而不是假装照片没存在过。
+    #       画廊必须留灰色「已自动清理」占位卡片与「彻底删除」，而不是假装照片没存在过。
     conn = sqlite3.connect(_DB)
     try:
         conn.execute("UPDATE photos SET received_at=? WHERE id=?",
@@ -690,11 +743,11 @@ def main_run():
     domp = dump_dom(browser, BASE + "/ui/")
     gridp = any_text(domp, "photoGrid")
     check("gallery keeps tombstone card",
-          ('data-photo-id="%d"' % photo_id) in gridp and "已失效" in gridp,
+          ('data-photo-id="%d"' % photo_id) in gridp and "已自动清理" in gridp,
           gridp[:200])
     check("tombstone card offers permanent delete", "彻底删除" in gridp, gridp[:200])
     check("photo info reports purged history",
-          "1 张已失效" in field(domp, "photoInfo"), field(domp, "photoInfo"))
+          "1 张已自动清理" in field(domp, "photoInfo"), field(domp, "photoInfo"))
     vtable_p = any_text(dump_dom(browser, BASE + "/ui/#tab=vision"), "visionTableWrap")
     check("vision tab hides purged photo", ("#%d" % photo_id) not in vtable_p,
           vtable_p[:200])

@@ -32,13 +32,16 @@ jobs:
           python -m compileall -q server
           node --check server/static/app.js
 
-      # 九个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
+      # 十个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
       # 互不干扰；任何一个失败都直接让 job 红。
       - name: 接收 / 校验 / 存储 / 查询（test_receive.py）
         run: python server/test_receive.py
 
       - name: 实时拍照链路（test_photos.py）
         run: python server/test_photos.py
+
+      - name: 按需拍照权限 / 审计（test_capture_permission.py）
+        run: python server/test_capture_permission.py
 
       - name: 闭环事件链路（test_events.py）
         run: python server/test_events.py

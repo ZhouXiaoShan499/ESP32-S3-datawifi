@@ -23,11 +23,18 @@ _LABEL_TEXT = {
     "degraded": "画面不可用（模糊/过曝/欠曝）",
 }
 
-_ACTION_TEXT = {
-    "ok": "无需处理",
-    "low": "建议重新采集一张",
-    "rejected": "模型无法判断，请重新采集或人工标注",
+# action 是给人看的话；action_code 是给页面/Agent 做分支的稳定枚举。
+# 注意：不能只看 decision。blocked/degraded 即使分数很高（decision=ok），
+# 也不等于「无需处理」——那正是 Week 8 最容易写错的一格。
+_ACTION = {
+    ("clear", "ok"): ("无需处理", "accept"),
+    ("blocked", "ok"): ("镜头被遮挡，请确认并重拍", "recapture"),
+    ("degraded", "ok"): ("画面不可用，请重新采集", "recapture"),
+    ("clear", "low"): ("把握不足，建议重新采集一张", "recapture"),
+    ("blocked", "low"): ("可能被遮挡，建议重新采集一张", "recapture"),
+    ("degraded", "low"): ("可能不可用，建议重新采集一张", "recapture"),
 }
+_REJECTED_ACTION = ("模型无法判断，请重新采集或人工标注", "human_review")
 
 
 def decide(score: float, thresholds: Dict[str, float]) -> str:
@@ -42,23 +49,36 @@ def decide(score: float, thresholds: Dict[str, float]) -> str:
 
 
 def describe(decision: str, label, score: float) -> Dict[str, str]:
-    """给页面和 AI Agent 共用的一句话结论。"""
+    """给页面和 AI Agent 共用的一句话结论。
+
+    返回 title/text（人话）+ action（给人看的下一步）+ action_code（稳定枚举，
+    页面/Agent 用它分支，不要去正则匹配中文）：
+      accept       画面可用，无需处理
+      recapture    需要重拍（遮挡/不可用/低分）
+      human_review 无法判断，重拍或人工标注
+    """
     if decision == "rejected" or not label:
         return {
             "title": "未知",
             "text": f"模型无法判断这张画面（最高置信度 {score:.0%}），"
                     f"既不能确认可用，也不能确认被遮挡",
-            "action": _ACTION_TEXT["rejected"],
+            "action": _REJECTED_ACTION[0],
+            "action_code": _REJECTED_ACTION[1],
         }
     title = _LABEL_TEXT.get(label, label)
     if decision == "low":
+        action, action_code = _ACTION.get(
+            (label, "low"), _REJECTED_ACTION)
         return {
             "title": title,
             "text": f"模型倾向于「{title}」，但把握只有 {score:.0%}",
-            "action": _ACTION_TEXT["low"],
+            "action": action,
+            "action_code": action_code,
         }
+    action, action_code = _ACTION.get((label, "ok"), _REJECTED_ACTION)
     return {
         "title": title,
         "text": f"模型判定「{title}」（置信度 {score:.0%}）",
-        "action": _ACTION_TEXT["ok"],
+        "action": action,
+        "action_code": action_code,
     }

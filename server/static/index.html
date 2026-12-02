@@ -121,34 +121,98 @@
     border: 1px solid var(--border); border-radius: 6px; background: #fff;
   }
   #scene3d:active { cursor: grabbing; }
-  /* 实时拍照：控制条 + 缩略图画廊（每张图一个删除按钮） */
+  /* 远程抓拍控制台：标签 + 输入 + 主按钮同一行，窄屏自动换行 */
+  .capture-form {
+    display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap;
+    margin-bottom: 10px; font-size: var(--fs-sm); color: var(--muted);
+  }
+  .capture-field {
+    display: flex; flex-direction: column; gap: 4px;
+    font-size: var(--fs-xs); color: var(--muted);
+  }
+  .capture-field input, .capture-field select {
+    padding: 5px 8px; border: 1px solid var(--border); border-radius: 5px;
+    font-size: var(--fs-sm); background: #fff; color: var(--text); min-width: 132px;
+  }
+  .capture-form button { padding: 6px 14px; }
+  /* 定时轮拍：与手动单拍同卡，用虚线分段，避免看成同一组按钮 */
+  .timer-block {
+    margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border);
+  }
+  .timer-head {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin: 0 0 10px; font-size: var(--fs-sm); font-weight: 600; color: var(--text);
+  }
+  .timer-head .poll-hint { font-weight: 400; }
   .photo-controls {
     display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
     margin-bottom: 10px; font-size: var(--fs-sm); color: var(--muted);
   }
+  .capture-token { min-width: 220px; padding: 4px 8px; }
+  /* 照片卡片：上=缩略图/已清理占位，下=标题+状态徽章+两列字段+哈希行 */
   .photo-grid {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-    gap: 12px;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 14px;
   }
   .photo-card {
-    border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+    border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
     background: #fff; display: flex; flex-direction: column;
   }
   .photo-card img {
-    display: block; width: 100%; height: 140px; object-fit: cover;
+    display: block; width: 100%; height: 150px; object-fit: cover;
     background: #f6f8fa; cursor: zoom-in;
   }
-  .photo-card .photo-purged {
-    display: flex; align-items: center; justify-content: center;
-    width: 100%; height: 140px; background: #f6f8fa; color: var(--muted);
-    font-size: var(--fs-sm); letter-spacing: 2px;
+  .photo-card .photo-purged-box {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 6px; width: 100%; height: 150px; padding: 10px; text-align: center;
+    background: #f6f8fa; color: var(--muted); font-size: var(--fs-xs);
     border-bottom: 1px dashed var(--border);
   }
-  .photo-card .photo-meta {
-    padding: 6px 8px; font-size: var(--fs-xs); color: var(--muted); line-height: 1.6;
+  .photo-card .photo-purged-box b {
+    color: var(--text); font-weight: 500; font-size: var(--fs-sm);
   }
-  .photo-card .photo-meta b { color: var(--text); }
-  .photo-card .photo-actions { display: flex; gap: 6px; padding: 0 8px 8px; }
+  .photo-card .photo-body { padding: 8px 10px 0; }
+  .photo-card .photo-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 6px; min-width: 0;
+  }
+  .photo-card .photo-title {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: var(--fs-xs); font-weight: 600; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .photo-card .photo-state {
+    flex: none; padding: 1px 7px; border-radius: 9px;
+    font-size: 11px; background: #57606a; color: #fff;
+  }
+  .photo-card .photo-state.ok { background: #1a7f37; }
+  .photo-card .photo-state.purged { background: #9a6700; }
+  .photo-card .photo-fields {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px;
+    margin: 5px 0 0;
+  }
+  .photo-card .photo-fields div {
+    display: flex; justify-content: space-between; gap: 4px;
+    min-width: 0; font-size: var(--fs-xs);
+  }
+  .photo-card .photo-fields dt { color: var(--muted); flex: none; }
+  .photo-card .photo-fields dd {
+    margin: 0; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .photo-card .photo-hash {
+    display: flex; align-items: center; gap: 6px; margin-top: 5px;
+    font-size: 11px; color: var(--muted);
+  }
+  .photo-card .photo-hash code { font-size: 11px; background: none; padding: 0; }
+  .photo-card .photo-hash button { margin-left: auto; padding: 1px 8px; font-size: 11px; }
+  .photo-card .photo-verify { color: var(--ok); white-space: nowrap; }
+  .photo-card .photo-verify.bad { color: var(--err); }
+  .photo-card .photo-note {
+    margin-top: 4px; font-size: 11px; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .photo-card .photo-actions { display: flex; gap: 6px; padding: 6px 10px 8px; }
   .photo-card .photo-actions button { padding: 3px 10px; font-size: var(--fs-xs); }
   .photo-empty { grid-column: 1 / -1; color: var(--muted); font-size: var(--fs-xs); padding: 6px 0; }
   /* 摄像头实时画面（直播）：大图 + 状态元信息；未推流时显示占位提示 */
@@ -734,38 +798,129 @@
     <code>GET /api/v1/live/frame</code> 刷新 <code>&lt;img&gt;</code>，即得到实时画面。直播是连续流：<b>丢一帧下一帧立刻补上</b>，
     不做逐帧 ACK；超过 <span id="liveTimeoutS">5</span> s 没有新帧即视为「未推流」（板端按停止 /
     断网 / 掉电），画面停在最后一帧而不是报错。<br>
-    直播与「拍一张照片」共用相机，板端用互斥锁串行化（单帧拍照最多等多一帧的时间）；
+    直播与远程抓拍共用相机，板端用互斥锁串行化（单帧拍照最多等多一帧的时间）；
     不占用 IMU 采样器、不暂停周期上报。
   </p>
 </section>
 
-<section id="photoCard" class="card">
-  <h2>实时拍照（单帧 JPEG）<span id="photoBadge" class="badge off">暂无照片</span>
-      <span id="photoInfo" class="poll-hint"></span></h2>
-  <div class="photo-controls">
-    <button id="photoBtn" type="button" class="primary" disabled>拍一张照片</button>
+<section id="captureConsoleCard" class="card">
+  <h2>相机远程抓拍控制台
+      <span id="captureConsoleBadge" class="badge off">待下发</span>
+      <span id="captureConsoleInfo" class="poll-hint"></span></h2>
+  <div class="capture-form">
+    <label class="capture-field" for="captureTtl">指令有效期（TTL 秒）
+      <input id="captureTtl" type="number" min="30" max="600" step="10" value="120"
+             inputmode="numeric" title="板端每 3 s 轮询一次；下限 30 s，默认 120 s">
+    </label>
+    <label class="capture-field" for="captureRetention">云端保留时长
+      <select id="captureRetention" title="只作用于这一次拍出的照片">
+        <option value="">跟随全局策略</option>
+        <option value="1">1 天（调试）</option>
+        <option value="7" selected>7 天（推荐）</option>
+        <option value="30">30 天</option>
+        <option value="90">90 天</option>
+      </select>
+    </label>
+    <button id="photoBtn" type="button" class="primary" disabled>立即下发抓拍指令</button>
     <button id="previewBtn" type="button" disabled>切换本地预览</button>
     <span id="photoStatus">—</span>
   </div>
+  <p class="hint">
+    「立即下发」= 建一条 <code>kind=camera</code> 任务（<code>POST /api/v1/tasks</code>，
+    带 <code>timeout_s</code> 与 <code>retention_days</code>）→ 板端 ≤3 s 轮询领取
+    <code>GET /api/v1/tasks/next</code> → 拍一帧 JPEG 上传。<br>
+    <b>TTL</b> 是这条指令的寿命：板端每 3 s 才轮询一次，所以下限设 30 s（服务端允许 5 s，
+    但 5 s 会还没领到就 <code>timeout</code>），默认 120 s。<br>
+    <b>保留时长</b>只作用于这一次拍出的照片：到期后删除 JPEG 字节，库里留下
+    <code>purged_at</code> 墓碑与 sha256，画廊显示「已自动清理」；选「跟随全局策略」
+    则沿用 <span id="captureRetentionGlobal">7</span> 天 + 每设备至少保留 10 张的规则。<br>
+    拍照不占用 IMU 采样器、不暂停周期上报；板端没有相机/未启用
+    <code>CONFIG_CAMERA_OV2640</code> 时会以 <code>POST /fail</code> 明确回执。
+  </p>
+
+  <div class="timer-block">
+    <h3 class="timer-head">定时轮拍（服务端调度，固件不用改）
+        <span id="timerBadge" class="badge off">未启用</span>
+        <span id="timerInfo" class="poll-hint"></span></h3>
+    <div class="capture-form">
+      <label class="capture-field" for="timerInterval">间隔（分钟）
+        <input id="timerInterval" type="number" min="1" max="1440" step="1" value="5"
+               inputmode="numeric" title="1-1440 分钟；到点服务端就建一条拍照任务">
+      </label>
+      <label class="capture-field" for="timerBatch">本批张数
+        <input id="timerBatch" type="number" min="1" max="1000" step="1" value="10"
+               inputmode="numeric" title="拍满这么多张自动停（1-1000）">
+      </label>
+      <label class="capture-field" for="timerRetention">本批保留
+        <select id="timerRetention" title="只作用于这一批拍出的照片">
+          <option value="">跟随全局策略</option>
+          <option value="1">1 天（调试）</option>
+          <option value="7" selected>7 天（推荐）</option>
+          <option value="30">30 天</option>
+          <option value="90">90 天</option>
+        </select>
+      </label>
+      <button id="timerStartBtn" type="button" class="primary" disabled>启用定时轮拍</button>
+      <button id="timerStopBtn" type="button" disabled>停止</button>
+      <span id="timerStatus">—</span>
+    </div>
+    <p class="hint">
+      「启用」= 服务端每 <b>N 分钟</b>替这台设备建一条 <code>kind=camera</code> 任务
+      （<code>POST /api/v1/photo-timer</code>），板端照常 ≤3 s 轮询领取，
+      <b>固件一行都不用改</b>；单条指令的 TTL 沿用上方控制台的
+      <span id="timerTtlHint">120</span> 秒（每条任务单独计时，与间隔无关）。<br>
+      改了间隔/张数之后再点一次「启用」就按新配置重开一批（计数归零），参数没变则
+      进度原样保留。拍满张数自动停（<code>exhausted</code>），也可以随时点「停止」；
+      服务端重启或断网期间<b>漏掉的拍次不补</b>，只从当前时刻继续 ——
+      断网补拍要靠板端 SD 队列，是另一件事。<br>
+      定时任务用独立的 <code>source=web_timer</code> 排队：与「立即下发」的
+      <code>web_manual</code> 互不顶掉，两者可以同时存在。
+    </p>
+  </div>
+</section>
+
+<section id="photoCard" class="card">
+  <h2>照片画廊与完整性检验
+      <span id="photoBadge" class="badge off">暂无照片</span>
+      <span id="photoInfo" class="poll-hint"></span></h2>
   <div id="photoGrid" class="photo-grid">
-    <div class="photo-empty">—（该设备还没有照片，点「拍一张照片」触发板端拍摄）</div>
+    <div class="photo-empty">—（该设备还没有照片，点上方「立即下发抓拍指令」触发板端拍摄）</div>
   </div>
   <p class="hint">
-    点击「拍一张照片」= 建一条 <code>kind=camera</code> 任务（<code>POST /api/v1/tasks</code>）→
-    板端 ≤3 s 轮询领取（<code>GET /api/v1/tasks/next</code>）→ 用 esp_video/DVP 拍一帧
-    <b>640×480 JPEG</b>（板端不重新编码，原始字节直传）→
-    <code>POST /api/v1/photos?device_id=…&amp;request_id=…</code> → 服务端把图片落盘到
-    <code>server/photos/&lt;device_id&gt;/&lt;id&gt;.jpg</code>，并在<b>同一事务</b>里把任务置
-    <code>completed</code>（幂等：同一 request_id 重传不会存第二张）。<br>
-    画廊读取 <code>GET /api/v1/photos?device_id=…&amp;limit=12</code>，缩略图直接是
-    <code>GET /api/v1/photos/{id}</code>；点图或「原图」在新标签页看原尺寸，点「删除」
-    （<code>DELETE /api/v1/photos/{id}</code>）会同时删掉数据库记录与磁盘 JPEG 文件。<br>
-    <b>隐私保留</b>：照片默认只保留 <b>7 天</b>（<code>SENSOR_PHOTO_RETENTION_DAYS</code>，设 0 关闭），
-    且每台设备<b>至少保留最近 10 张</b>（<code>SENSOR_PHOTO_MIN_KEEP</code>）；超期照片在
-    读列表 / 取图 / 上传成功时被惰性清理，<b>库行与磁盘 JPEG 一起删除</b>。<br>
-    拍照不占用 IMU 采样器、不暂停周期上报；板端没有相机/未启用
-    <code>CONFIG_CAMERA_OV2640</code> 时会以 <code>POST /fail</code> 明确回执，
-    任务卡片会显示原因而不是静默超时。
+    每张卡片带<b>来源</b>（<code>web_manual</code> / <code>agent</code> / <code>device</code>）、
+    尺寸、大小、拍摄时间与入库 sha256。点「校验」会重读磁盘 JPEG 重新算哈希，再与入库值比对
+    （<code>GET /api/v1/photos/{id}/verify</code>）——一致才说明这张图没被换过。<br>
+    保留期到点的照片显示「已自动清理」：<b>JPEG 字节删掉，元数据与哈希仍在</b>，
+    所以还能回答「它曾经是什么、什么时候没的」；要连历史行一起抹掉走「彻底删除」。
+  </p>
+</section>
+
+<section id="captureAuditCard" class="card">
+  <h2>采集权限与审计
+      <span id="captureAuthBadge" class="badge off">—</span>
+      <span id="captureAuthInfo" class="poll-hint"></span></h2>
+  <div class="photo-controls">
+    <input id="captureToken" type="password" class="capture-token"
+           placeholder="operator Token（token 模式）" autocomplete="off">
+    <button id="captureTokenSave" type="button">保存到本次会话</button>
+    <button id="captureTokenClear" type="button">清除</button>
+    <span id="captureTokenHint">—</span>
+  </div>
+  <table>
+    <caption>最近 12 次按需拍照（请求人 / 权限依据 / 时间 / 状态）</caption>
+    <thead>
+      <tr><th>请求时间</th><th>设备</th><th>请求人</th><th>权限依据</th>
+          <th>状态</th><th>采集时间</th><th>照片</th><th>原因</th></tr>
+    </thead>
+    <tbody id="captureAuditBody"><tr><td colspan="8">—</td></tr></tbody>
+  </table>
+  <p class="hint">
+    「请求人 / 权限依据」来自服务端权限决策：<code>open</code> 模式只记录不拦截，
+    <code>token</code> 模式要求 <code>Authorization: Bearer &lt;operator Token&gt;</code>；
+    Agent 走 <code>agent-whitelist</code>，设备上传走 <code>device-token</code>。<br>
+    每条采集都有 <code>request_id</code>，详细审计流水见
+    <code>GET /api/v1/captures/{request_id}</code>。Token 只存
+    <code>sessionStorage</code>，关闭标签即失效，适合局域网演示，不要当生产级登录。
   </p>
 </section>
 
@@ -814,7 +969,7 @@
   <div id="visionBuckets" class="vision-buckets"></div>
 
   <div id="visionTableWrap" class="vision-table-wrap">
-    <div class="photo-empty">—（还没有推理结果：先拍一张照片）</div>
+    <div class="photo-empty">—（还没有推理结果：先在「摄像头」下发一次抓拍，入库后会自动推理）</div>
   </div>
 
   <p class="hint">

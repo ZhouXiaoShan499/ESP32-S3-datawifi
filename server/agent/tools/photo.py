@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """拍照工具 —— 创建 camera 任务并等待照片上传。"""
-import time, uuid
+import time
 from typing import Dict, Any
 from .base import (
     BaseTool, ToolResult, ToolResultStatus, make_evidence,
@@ -17,12 +17,20 @@ class TakePhotoTool(BaseTool):
         if not did:
             return False, "device_id 是必填参数"
         if not self.check_permission(did):
-            return False, f"设备 {did} 不在授权范围内"
+            reason = f"设备 {did} 不在授权范围内"
+            # 第 7 周：在工具执行前就被白名单挡下，也要落一条 denied 审计；
+            # 否则「被拒绝的拍照尝试」在 Web/Agent 两条路径上只有一条可查。
+            try:
+                from .. import _import_main
+                _import_main().record_agent_denied(did, reason)
+            except Exception:
+                pass
+            return False, reason
         return True, None
 
     def execute(self, params: Dict[str, Any]) -> ToolResult:
         from .. import _import_main
-        from ..config import PHOTO_POLL_TIMEOUT_S, PHOTO_POLL_INTERVAL_S
+        from ..config import PHOTO_POLL_TIMEOUT_S, PHOTO_POLL_INTERVAL_S, ALLOWED_DEVICES
         main = _import_main()
         did = params.get("device_id", "").strip()
         agent_request_id = params.get("_agent_request_id", "")
@@ -30,53 +38,31 @@ class TakePhotoTool(BaseTool):
         if cancellation_requested(params):
             return cancelled_result(agent_request_id)
 
-        payload = {"device_id": did, "kind": "camera"}
-        ok, result = main.validate_task_request(payload)
-        if not ok:
-            return ToolResult(status=ToolResultStatus.FAILURE,
-                              error=result, message=f"参数错误: {result}")
-
-        conn = main._connect()
+        # 走 main.create_agent_camera_task：鉴权依据 = AGENT_ALLOWED_DEVICES，
+        # 并写 capture_sessions / capture_audit（不再直接 INSERT tasks）。
         try:
-            main._expire_stale_tasks(conn, result["device_id"])
-            existing = conn.execute(
-                "SELECT * FROM tasks WHERE device_id=? AND source=? AND kind=?"
-                " AND status NOT IN ('completed','failed','timeout')"
-                " ORDER BY created_at ASC LIMIT 1",
-                (result["device_id"], result["source"], result["kind"]),
-            ).fetchone()
-            if existing:
-                conn.commit()
-                task = main._task_view(existing)
-                # 同 capture.py：任务被接受 ≠ 拍到了照片，不能算成功
-                return ToolResult(
-                    status=ToolResultStatus.NO_EVIDENCE,
-                    data={"task": task, "duplicate": True,
-                          "task_accepted": True},
-                    message=(f"设备 {did} 已有待执行的拍照任务"
-                             f"（状态 {task.get('status')}），本次未重复创建；"
-                             f"该任务尚未回传照片，还不能算拍照完成。"))
-
-            request_id = uuid.uuid4().hex
-            now = time.time()
-            conn.execute(
-                "INSERT INTO tasks (request_id, device_id, source, unit,"
-                " sample_rate_hz, sample_count, trigger, kind, duration_s,"
-                " status, created_at, expires_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (request_id, result["device_id"], result["source"],
-                 result["unit"], result["sample_rate_hz"],
-                 result["sample_count"], "manual", result["kind"],
-                 result["duration_s"], "submitted", now,
-                 now + result["timeout_s"]))
-            conn.commit()
+            task_row, duplicate = main.create_agent_camera_task(did, ALLOWED_DEVICES)
+            task = main._task_view(task_row)
+            request_id = task_row["request_id"]
+        except PermissionError as e:
+            return ToolResult(status=ToolResultStatus.FAILURE,
+                              error="forbidden", message=f"权限不足: {e}")
+        except ValueError as e:
+            return ToolResult(status=ToolResultStatus.FAILURE,
+                              error=str(e), message=f"参数错误: {e}")
         except Exception as e:
-            conn.rollback()
             return ToolResult(status=ToolResultStatus.FAILURE,
                               error=str(e), message=f"创建失败: {e}")
-        finally:
-            try: conn.close()
-            except Exception: pass
+
+        if duplicate:
+            # 同 capture.py：任务被接受 ≠ 拍到了照片，不能算成功
+            return ToolResult(
+                status=ToolResultStatus.NO_EVIDENCE,
+                data={"task": task, "duplicate": True,
+                      "task_accepted": True},
+                message=(f"设备 {did} 已有待执行的拍照任务"
+                         f"（状态 {task.get('status')}），本次未重复创建；"
+                         f"该任务尚未回传照片，还不能算拍照完成。"))
 
         # 轮询等待照片上传
         poll_start = time.time()

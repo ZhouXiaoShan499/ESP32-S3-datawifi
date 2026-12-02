@@ -9,6 +9,7 @@ server/data/test_photos/），不污染正式库与 server/photos/。
 运行：python server/test_photos.py
 """
 
+import hashlib
 import os
 import shutil
 import sys
@@ -552,8 +553,264 @@ def main_run():
     assert second_id != first_id, (first_id, second_id)
     tomb = client.get("/api/v1/photos", params={"device_id": TOMB_DEV}).json()
     assert tomb["purged_total"] == 1 and tomb["total"] == 1, tomb
+
+    # 23d) 照片去向台账：自动失效与手动删除两条路径都要能回答「这张照片怎么没了」。
+    #      台账只增不改，且必须和 photos 行分开——行删了，理由还得在。
+    ret_aud = client.get("/api/v1/photos/deletions",
+                         params={"device_id": RET_DEV, "reason": "retention"}).json()
+    assert ret_aud["count"] == 3 and ret_aud["total"] == 3, ret_aud
+    for d in ret_aud["deletions"]:
+        assert d["reason"] == "retention", d
+        assert d["actor_ip"] is None, d            # 不是人删的，没有发起方
+        assert d["purged_before"] is False, d      # 失效前还是有效照片
+        assert d["file_deleted"] is True, d        # 磁盘 JPEG 确实被删掉了
+        assert d["deleted_at_str"], d
+    man_aud = client.get("/api/v1/photos/deletions",
+                         params={"device_id": RET_DEV, "reason": "manual"}).json()
+    assert man_aud["count"] == 1, man_aud
+    man = man_aud["deletions"][0]
+    assert man["photo_id"] == ret_ids[0], man
+    assert man["purged_before"] is True, man       # 删的是墓碑行（历史记录）
+    assert man["file_deleted"] is False, man       # 失效时字节已被清理删掉
+    assert man["actor_ip"], man                    # 记下是谁发起的删除
+    # 按照片号回查：同一张照片会留下完整去向——先过期失效，再被彻底删行。
+    by_photo = client.get("/api/v1/photos/deletions",
+                          params={"photo_id": ret_ids[0]}).json()
+    assert by_photo["count"] == 2, by_photo
+    assert [d["reason"] for d in by_photo["deletions"]] == ["manual", "retention"], by_photo
+    assert client.get("/api/v1/photos/deletions",
+                      params={"photo_id": "abc"}).status_code == 400
+    before = client.get("/api/v1/photos/deletions").json()["total"]
+    assert client.delete("/api/v1/photos/999999").status_code == 404
+    assert client.get("/api/v1/photos/deletions").json()["total"] == before
+    assert client.get("/api/v1/photos/deletions",
+                      params={"reason": "bogus"}).status_code == 400
+    assert client.get("/api/v1/photos/deletions",
+                      params={"limit": 0}).status_code == 400
+
     print("[PASS] 失效历史：JPEG 删、库行留 purged 墓碑可查；取图/推理/反馈 404；"
-          "同 request_id 失效后可重传；DELETE 彻底抹掉历史")
+          "同 request_id 失效后可重传；DELETE 彻底抹掉历史；"
+          "去向台账记下 manual/retention 两种理由与发起方 IP")
+
+    # 23e) 第 13 周 P1：来源 / 按张保留期 / sha256 完整性检验
+    META_DEV = "esp32s3-eye-meta"
+    r = client.post("/api/v1/tasks", json={
+        "device_id": META_DEV, "kind": "camera",
+        "timeout_s": 120, "retention_days": 1})
+    assert r.status_code == 201, r.text
+    meta_task = r.json()["task"]
+    assert meta_task["origin"] == "web_manual", meta_task
+    assert meta_task["origin_cn"] == "网页单拍", meta_task
+    assert meta_task["retention_days"] == 1, meta_task
+    meta_rid = meta_task["request_id"]
+    assert claim_task(META_DEV).json()["found"] is True
+    meta_body = jpeg_bytes(96, marker=0x5a)
+    r = post_photo(META_DEV, body=meta_body, request_id=meta_rid, w=320, h=240,
+                   ts_ms=int(time.time() * 1000))
+    assert r.status_code == 201, r.text
+    meta = r.json()["photo"]
+    meta_pid = r.json()["photo_id"]
+    expect = hashlib.sha256(meta_body).hexdigest()
+    assert meta["origin"] == "web_manual" and meta["origin_cn"] == "网页单拍", meta
+    assert meta["sha256"] == expect and meta["sha256_short"] == expect[:12] + "…", meta
+    assert meta["expires_at_str"], meta
+    assert 86390 <= meta["expires_in_s"] <= 86410, meta
+    print("[PASS] camera 任务带 retention_days=1 → 照片 origin=web_manual、"
+          "sha256 入库、expires_in≈24 h")
+
+    # 校验：一致 → OK；磁盘字节被改 → MISMATCH（仍 200，结论在 ok/code）
+    v = client.get("/api/v1/photos/%d/verify" % meta_pid).json()
+    assert v["ok"] is True and v["code"] == "OK" and v["stored"] == expect, v
+    with open(photo_abs_path(META_DEV, meta_pid), "ab") as fh:
+        fh.write(b"\x00")
+    v = client.get("/api/v1/photos/%d/verify" % meta_pid).json()
+    assert v["ok"] is False and v["code"] == "MISMATCH", v
+    assert v["size_ok"] is False, v
+    print("[PASS] 完整性核验：一致 → OK；磁盘被追加字节 → MISMATCH（HTTP 仍 200）")
+
+    # 按张保留期到期：不受 min_keep 豁免，字节删、哈希留
+    conn = main._connect()
+    try:
+        conn.execute("UPDATE photos SET expires_at=? WHERE id=?",
+                     (time.time() - 10, meta_pid))
+        conn.commit()
+    finally:
+        conn.close()
+    body = client.post("/api/v1/photos/cleanup").json()
+    assert body["deleted"] == 1 and body["files_deleted"] == 1, body
+    lst = client.get("/api/v1/photos", params={"device_id": META_DEV}).json()
+    assert lst["purged_total"] == 1 and lst["total"] == 0, lst
+    tomb = [p for p in lst["photos"] if p["id"] == meta_pid][0]
+    assert tomb["purged"] is True and tomb["sha256"] == expect, tomb
+    v = client.get("/api/v1/photos/%d/verify" % meta_pid).json()
+    assert v["ok"] is False and v["code"] == "PURGED", v
+    assert v["stored"] == expect, v
+    print("[PASS] 按张保留期：到期即失效（不看 min_keep），墓碑保留 sha256")
+
+    # 直接上传（无任务号）：origin=device，没有按张过期时间，哈希照算
+    r = post_photo(DIRECT_DEV)
+    assert r.status_code == 201, r.text
+    direct = r.json()["photo"]
+    assert direct["origin"] == "device", direct
+    assert direct["expires_at_str"] is None, direct
+    assert direct["sha256"] and len(direct["sha256"]) == 64, direct
+
+    # 历史照片（sha256=NULL）：首次核验补算并写回，第二次起才是真比对
+    conn = main._connect()
+    try:
+        conn.execute("UPDATE photos SET sha256=NULL WHERE id=?", (direct["id"],))
+        conn.commit()
+    finally:
+        conn.close()
+    v = client.get("/api/v1/photos/%d/verify" % direct["id"]).json()
+    assert v["ok"] is True and v["code"] == "BACKFILLED", v
+    assert len(v["stored"]) == 64, v
+    assert client.get("/api/v1/photos/%d/verify" % direct["id"]).json()["code"] == "OK"
+    print("[PASS] 历史照片无哈希：首次校验 BACKFILLED 补算，第二次起 OK")
+
+    # retention_days 校验：越界 / 小数 / 布尔 / 非数字 → 400
+    for bad in (0, 366, 1.5, True, "abc"):
+        r = client.post("/api/v1/tasks", json={
+            "device_id": META_DEV, "kind": "camera", "retention_days": bad})
+        assert r.status_code == 400, (bad, r.text)
+        assert "retention_days" in r.json()["error"], (bad, r.text)
+    print("[PASS] retention_days 校验：0/366/1.5/true/abc 全部 400")
+
+    # 清掉这张直接上传的照片，保持设备内计数干净
+    assert client.delete("/api/v1/photos/%d" % direct["id"]).status_code == 200
+
+    # 25) 定时轮拍：服务端按间隔替设备建 kind=camera 任务，固件完全不参与。
+    #     覆盖 参数校验 / 幂等复启 / 到点才拍 / 拍满自停 / 跳过多拍只补一张 /
+    #     去重不计数 / 手动单拍与定时任务互不顶掉。
+    TMR_DEV = "esp32s3-eye-timer"
+
+    def timer_state():
+        return client.get("/api/v1/photo-timer",
+                          params={"device_id": TMR_DEV}).json()["timer"]
+
+    def board_shot(marker):
+        """模拟板端：领一条任务并上传一帧，返回照片视图。"""
+        nx = client.get("/api/v1/tasks/next", params={"device_id": TMR_DEV}).json()
+        assert nx.get("found"), nx
+        rid = nx["task"]["request_id"]
+        r = post_photo(TMR_DEV, request_id=rid, body=jpeg_bytes(24, marker))
+        assert r.status_code == 201, r.text
+        return r.json()["photo"]
+
+    # 未配置时返回完整骨架，页面不必区分「404」与「没开」
+    empty = client.get("/api/v1/photo-timer",
+                       params={"device_id": "esp32s3-eye-nobody"}).json()["timer"]
+    assert empty["exists"] is False and empty["enabled"] is False, empty
+    assert client.get("/api/v1/photo-timer").status_code == 400
+
+    for bad, why in (
+        ({"interval_s": 30, "batch_limit": 3}, "interval<60"),
+        ({"interval_s": 86401, "batch_limit": 3}, "interval>86400"),
+        ({"interval_s": 60, "batch_limit": 0}, "batch 0"),
+        ({"interval_s": 60, "batch_limit": 1001}, "batch 1001"),
+        ({"interval_s": 60, "batch_limit": 3, "ttl_s": 5}, "ttl<30"),
+        ({"interval_s": 60, "batch_limit": 3, "ttl_s": 601}, "ttl>600"),
+        ({"interval_s": 60, "batch_limit": 3, "retention_days": 0}, "ret 0"),
+        ({"interval_s": 60, "batch_limit": 3, "retention_days": 1.5}, "ret 1.5"),
+    ):
+        r = client.post("/api/v1/photo-timer", json=dict(bad, device_id=TMR_DEV))
+        assert r.status_code == 400, (why, r.text)
+    r = client.post("/api/v1/photo-timer",
+                    json={"device_id": "bad id!", "interval_s": 60, "batch_limit": 3})
+    assert r.status_code == 400 and "device_id" in r.json()["error"], r.text
+    print("[PASS] 定时轮拍参数校验：间隔/张数/TTL/保留期/设备号 越界全部 400")
+
+    t0 = time.time()
+    r = client.post("/api/v1/photo-timer", json={
+        "device_id": TMR_DEV, "interval_s": 60, "batch_limit": 3,
+        "ttl_s": 120, "retention_days": 2})
+    assert r.status_code == 201, r.text
+    tm = r.json()["timer"]
+    assert tm["enabled"] is True and tm["shot_count"] == 0, tm
+    assert tm["config_tag"].startswith("timer-v1-"), tm
+    assert tm["retention_days"] == 2 and tm["interval_min"] == 1.0, tm
+    tag = tm["config_tag"]
+    # 同一配置重复提交：duplicate，进度不清零（连点两次不会把 3/10 打回 0/10）
+    r = client.post("/api/v1/photo-timer", json={
+        "device_id": TMR_DEV, "interval_s": 60, "batch_limit": 3,
+        "ttl_s": 120, "retention_days": 2})
+    assert r.status_code == 200 and r.json()["duplicate"] is True, r.text
+    assert r.json()["timer"]["config_tag"] == tag
+
+    # 到点前不拍
+    main._photo_timer_tick(now=t0 - 1)
+    assert timer_state()["shot_count"] == 0
+    # 到点：建第一条任务，source/origin/retention 全对
+    main._photo_timer_tick(now=t0 + 1)
+    st = timer_state()
+    assert st["shot_count"] == 1 and st["enabled"] is True, st
+    tasks = client.get("/api/v1/tasks", params={"device_id": TMR_DEV}).json()["tasks"]
+    assert len(tasks) == 1, tasks
+    assert tasks[0]["source"] == "web_timer" and tasks[0]["origin"] == "web_timer"
+    assert tasks[0]["retention_days"] == 2, tasks[0]
+    # 定时任务拍出的照片：来源 web_timer + 按张过期时间
+    photo1 = board_shot(0x51)
+    assert photo1["origin"] == "web_timer" and photo1["origin_cn"] == "定时轮拍", photo1
+    assert photo1["expires_at_str"], photo1
+
+    # 未到点（+30 s）不拍；+62 s 拍第二张
+    main._photo_timer_tick(now=t0 + 30)
+    assert timer_state()["shot_count"] == 1
+    main._photo_timer_tick(now=t0 + 62)
+    assert timer_state()["shot_count"] == 2
+    board_shot(0x52)
+
+    # 第三拍后拍满 3 张，自动停并写明原因
+    main._photo_timer_tick(now=t0 + 130)
+    st = timer_state()
+    assert st["shot_count"] == 3 and st["enabled"] is False, st
+    assert st["stop_reason"] == "exhausted" and st["stop_reason_cn"], st
+    board_shot(0x53)
+    # 已停的定时器再 tick 不会再拍（也不会改写停止原因）
+    main._photo_timer_tick(now=t0 + 900)
+    st = timer_state()
+    assert st["shot_count"] == 3 and st["stop_reason"] == "exhausted", st
+    print("[PASS] 定时轮拍：到点才拍、拍满 3 张自动停（exhausted），"
+          "照片带 origin=web_timer 与按张过期时间")
+
+    # 跳过多拍只补一张：服务重启/机器休眠期间漏掉的拍次不补
+    r = client.post("/api/v1/photo-timer", json={
+        "device_id": TMR_DEV, "interval_s": 60, "batch_limit": 10})
+    assert r.status_code == 201 and r.json()["timer"]["shot_count"] == 0
+    assert r.json()["timer"]["retention_days"] is None
+    t1 = time.time()
+    main._photo_timer_tick(now=t1 + 1)
+    board_shot(0x54)
+    assert timer_state()["shot_count"] == 1
+    main._photo_timer_tick(now=t1 + 250)      # 跳过 4 拍
+    st = timer_state()
+    assert st["shot_count"] == 2, "跳过多拍只能补 1 张：%s" % st["shot_count"]
+
+    # 上一拍没被领走时再拍 → duplicate：不计入批次，只记 skipped
+    main._photo_timer_tick(now=t1 + 302)
+    st = timer_state()
+    assert st["shot_count"] == 2, st
+    assert st["skipped_count"] >= 1, st
+    board_shot(0x55)                          # 领走排队的那条，清干净
+    print("[PASS] 定时轮拍：跳过多拍只补 1 张（不补拍），"
+          "上一拍未领取时记 skipped 而不虚增 shot_count")
+
+    # 手动单拍与定时任务互不顶掉：去重键带 source，两条队列各自独立
+    r = client.post("/api/v1/tasks", json={"device_id": TMR_DEV, "kind": "camera"})
+    assert r.status_code == 201, r.text
+    assert r.json()["duplicate"] is False, r.json()
+    assert r.json()["task"]["source"] != "web_timer", r.json()["task"]
+    print("[PASS] 定时任务（source=web_timer）与手动单拍不互相顶掉")
+
+    # 停止幂等：第一次 true，第二次 false，停止原因固定为 stopped
+    assert client.post("/api/v1/photo-timer/stop",
+                       json={"device_id": TMR_DEV}).json()["stopped"] is True
+    assert client.post("/api/v1/photo-timer/stop",
+                       json={"device_id": TMR_DEV}).json()["stopped"] is False
+    st = timer_state()
+    assert st["enabled"] is False and st["stop_reason"] == "stopped", st
+    assert st["next_due_at"] is None and st["next_due_in_s"] is None, st
+    print("[PASS] 定时轮拍停止：幂等（true → false），停止后 next_due 清空")
 
     # 24) 清理临时库与临时照片目录（正式库/正式 photos 目录从未被写入）
     shutil.rmtree(_TEST_PHOTO_DIR, ignore_errors=True)

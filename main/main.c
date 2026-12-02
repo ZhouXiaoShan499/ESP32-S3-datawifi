@@ -70,6 +70,7 @@
 #include "jpeg_decoder.h"      /* esp_jpeg 软解：把 JPEG 解成 RGB565（本地 LCD 预览用） */
 #include <stdlib.h>
 #include "freertos/queue.h"
+#include "freertos/idf_additions.h"   /* xTaskCreateWithCaps：把工作线程的栈放到 PSRAM */
 /* 相机 mmap 缓冲在 PSRAM（esp_video 用 MALLOC_CAP_SPIRAM|CACHE_ALIGNED 分配），
  * 在「还给驱动之前把缓冲写 0」时必须做 C2M cache 同步（见 camera_wipe_map_locked()）。 */
 #include "esp_cache.h"
@@ -465,6 +466,31 @@ static void log_heap(const char *where)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
+/* 应用任务统一用 PSRAM 栈；只有 sampler_task 留在内部 RAM。
+ *
+ * 为什么：
+ *  - ESP-IDF 的 xTaskCreate() 把栈固定分配在 MALLOC_CAP_INTERNAL（heap_idf.c），
+ *    摄像头/WiFi/多个常驻任务起来后，内部 RAM 只剩几 KB，8 KB 连续块拿不到；
+ *  - 下面这些任务不调用 nvs_* / SPI flash 操作，PSRAM 栈在 flash 写期间不会被
+ *    调度（IDF 会停调度并停另一核），因此安全；
+ *  - sampler 是 100 Hz 硬节拍，保留内部栈，避免 PSRAM 访问带来任何抖动；
+ *  - 内部 RAM 留给 WiFi/LWIP、DMA、LVGL 这些必须内部的部分，给后续动态分配
+ *    留出连续块。
+ *
+ * 失败只打日志，由调用方决定是否降级；不要在这里 abort —— 旁路任务失败不应
+ * 拖垮采样。 */
+static bool app_task_create(TaskFunction_t fn, const char *name, uint32_t stack_bytes,
+                            UBaseType_t prio, TaskHandle_t *out)
+{
+    if (xTaskCreateWithCaps(fn, name, stack_bytes, NULL, prio, out,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "[task] %s create failed (stack %u B in PSRAM)",
+                 name, (unsigned)stack_bytes);
+        return false;
+    }
+    return true;
+}
+
 /* ================================================================
  *  CSV 文件静态 stdio 缓冲
  *
@@ -559,13 +585,23 @@ static char s_status_text[UI_TEXT_LEN];
 static char s_file_path[FILE_PATH_LEN];
 static char s_time_str[64];
 
-/* 摄像头实时直播（长按 Button A 切换，见「实时直播」一节）：
- * 状态在 UI / 按键回调 / 推流任务之间共享，故放在全局状态里；
- * 推流任务由长按按键按需创建、结束时自删，任务句柄不外传。 */
+/* 摄像头实时直播 / 本地 LCD 预览（长按 Button A 三态切换，见「实时直播」一节）：
+ * 状态在 UI / 按键回调 / 工作线程之间共享，故放在全局状态里。
+ *
+ * 两个工作线程在 app_main 里用 xTaskCreateWithCaps() **常驻创建**（栈在 PSRAM），
+ * 按键只置位 + 发任务通知；不再「按下时建任务、结束时自删」。原因见
+ * camera_workers_init()：FreeRTOS 动态分配的栈只能来自内部 RAM，摄像头/WiFi/
+ * 其它任务起来后已经拿不到 8 KB 连续内部块（2026-11-29 现场：int_largest=1.5 KB，
+ * xTaskCreate 直接失败 → 按键看起来「没反应」）。 */
 static volatile bool s_live_streaming = false;    /* 正在推流？ */
 static volatile uint32_t s_live_frames = 0;       /* 本次推流已成功上传的帧数 */
 static volatile int s_live_last_status = 0;       /* 最近一帧的 HTTP 状态（0 = 网络层失败） */
 static volatile bool s_preview_active = false;    /* 本地 LCD 相机预览中？ */
+static TaskHandle_t s_live_worker = NULL;         /* 常驻推流线程 */
+static TaskHandle_t s_preview_worker = NULL;      /* 常驻预览线程 */
+/* 每次「开」自增：旧任务收尾时若发现代数已变，说明新请求已接管，不能把新状态清掉。 */
+static volatile uint32_t s_live_gen = 0;
+static volatile uint32_t s_preview_gen = 0;
 
 /* ================================================================
  *  闭环事件状态（见上方「闭环事件 config」与 loop_task 一节）
@@ -615,6 +651,31 @@ static volatile bool s_scan_probe_pending;
 #if STATIC_IP_FALLBACK_ENABLED
 static bool s_static_ip_warned;             /* Kconfig 里的静态地址非法时只报错一次 */
 #endif
+
+/* 串口网络快照：HTTP 超时的时候先看「关联/信号/IP」是否正常，避免把链路问题
+ * 误判成服务端问题。只在 housekeeping 里 10 s 调一次，不参与采样路径。 */
+static void log_net_snapshot(void)
+{
+    wifi_ap_record_t ap = {0};
+    bool assoc = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    esp_netif_ip_info_t ip = {0};
+    bool have_ip = (s_sta_netif != NULL &&
+                    esp_netif_get_ip_info(s_sta_netif, &ip) == ESP_OK &&
+                    ip.ip.addr != 0);
+    char ip_buf[16];
+    if (have_ip) {
+        snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&ip.ip));
+    } else {
+        snprintf(ip_buf, sizeof(ip_buf), "--");
+    }
+
+    if (assoc) {
+        ESP_LOGI(TAG, "[net] rssi=%d ch=%u ip=%s",
+                 (int)ap.rssi, (unsigned)ap.primary, ip_buf);
+    } else {
+        ESP_LOGW(TAG, "[net] not associated (ip=%s)", ip_buf);
+    }
+}
 
 /* Accelerometer handle (new I2C master driver, shared BSP bus) */
 static i2c_master_dev_handle_t s_accel = NULL;
@@ -760,6 +821,7 @@ static void refresh_ui(void);
 /* 摄像头实时直播（长按 Button A 切换）：实现在「实时直播」一节，
  * 按键回调放在 Button 一节，因此这里先声明。 */
 static void live_streaming_toggle(void);
+static void live_set_status(const char *text);
 static void button_a_long_press_cb(void *arg, void *data);
 /* 闭环事件（详见「闭环事件」一节）：按键回调交给 init_buttons() 注册，
  * 但实现放在 HTTP 辅助函数之后（那里才有 http_post_text），故先声明。 */
@@ -1430,7 +1492,8 @@ static void initialize_sntp(void)
 
     ESP_LOGI(TAG, "Initializing SNTP (non-blocking): server=%s, first request waits for an IP",
              SNTP_SERVER);
-    xTaskCreate(sntp_sync_task, "sntp_sync", SNTP_TASK_STACK, NULL, SNTP_TASK_PRIO, NULL);
+    /* SNTP 是低频旁路（UDP/DNS + LCD 刷时间），栈放 PSRAM，别再占内部连续块。 */
+    app_task_create(sntp_sync_task, "sntp_sync", SNTP_TASK_STACK, SNTP_TASK_PRIO, NULL);
 }
 
 /* ================================================================
@@ -2693,36 +2756,57 @@ static void camera_preview_ui_create(void)
 static void camera_preview_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "[prev] preview started (240x240 RGB565)");
-    while (s_preview_active) {
-        jpeg_frame_t frame = { 0 };
-        /* 预览按 50 ms 节拍连续取帧 → 走 live 入口：会话保持打开，
-         * DQBUF 上限 800 ms，坏帧快速失败重试（见「Camera — 持久会话」）。 */
-        if (app_camera_capture_jpeg_live(&frame) == ESP_OK) {
-            if (camera_preview_decode(&frame)) {
-                /* 锁内只做「拷贝 + 标脏」：解码已在锁外完成，显示锁的持有时间只剩
-                 * 115 KB memcpy 的量级（毫秒级），不会卡住 LVGL 的刷新节拍。 */
-                if (bsp_display_lock(0)) {
-                    camera_preview_blit(s_preview_canvas_buf);
-                    lv_obj_invalidate(s_preview_canvas);
-                    bsp_display_unlock();
+    for (;;) {
+        /* 常驻任务：按键/Web 只置 s_preview_active 并通知，任务自己不删除。
+         * 8 KB 栈在 PSRAM（见 camera_workers_init）；堆上反复建/删只会制造碎片。 */
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!s_preview_active) {
+            /* 通知可能是「刚开又立刻关」留下的：不能把 canvas 留在屏上。 */
+            if (bsp_display_lock(0)) {
+                if (s_preview_canvas) {
+                    lv_obj_set_hidden(s_preview_canvas, true);
                 }
+                bsp_display_unlock();
             }
-            jpeg_frame_free(&frame);
+            continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(CAMERA_PREVIEW_FRAME_INTERVAL_MS));
-    }
-    if (bsp_display_lock(0)) {
-        if (s_preview_canvas) {
-            lv_obj_set_hidden(s_preview_canvas, true);
+        const uint32_t gen = s_preview_gen;
+
+        ESP_LOGI(TAG, "[prev] preview started (240x240 RGB565)");
+        while (s_preview_active && gen == s_preview_gen) {
+            jpeg_frame_t frame = { 0 };
+            /* 预览按 50 ms 节拍连续取帧 → 走 live 入口：会话保持打开，
+             * DQBUF 上限 800 ms，坏帧快速失败重试（见「Camera — 持久会话」）。 */
+            if (app_camera_capture_jpeg_live(&frame) == ESP_OK) {
+                if (camera_preview_decode(&frame)) {
+                    /* 锁内只做「拷贝 + 标脏」：解码已在锁外完成，显示锁的持有时间只剩
+                     * 115 KB memcpy 的量级（毫秒级），不会卡住 LVGL 的刷新节拍。 */
+                    if (bsp_display_lock(0)) {
+                        camera_preview_blit(s_preview_canvas_buf);
+                        lv_obj_invalidate(s_preview_canvas);
+                        bsp_display_unlock();
+                    }
+                }
+                jpeg_frame_free(&frame);
+            }
+            vTaskDelay(pdMS_TO_TICKS(CAMERA_PREVIEW_FRAME_INTERVAL_MS));
         }
-        bsp_display_unlock();
+        /* 只有「这一代仍是当前代」才收尾；否则说明新的预览请求已经接管，
+         * 此时把 canvas 藏掉/把状态清零会把新请求一起关掉。 */
+        if (gen != s_preview_gen) {
+            continue;
+        }
+        if (bsp_display_lock(0)) {
+            if (s_preview_canvas) {
+                lv_obj_set_hidden(s_preview_canvas, true);
+            }
+            bsp_display_unlock();
+        }
+        s_preview_active = false;
+        refresh_ui();
+        log_heap("preview: task done");
+        ESP_LOGI(TAG, "[prev] preview stopped");
     }
-    s_preview_active = false;
-    refresh_ui();
-    log_heap("preview: task done");
-    ESP_LOGI(TAG, "[prev] preview stopped");
-    vTaskDelete(NULL);
 }
 
 static bool camera_preview_start(void)
@@ -2734,6 +2818,10 @@ static bool camera_preview_start(void)
         ESP_LOGW(TAG, "[prev] camera not initialized - cannot preview");
         return false;
     }
+    if (!s_preview_worker) {
+        ESP_LOGE(TAG, "[prev] worker not created at boot - cannot preview");
+        return false;
+    }
     camera_preview_ui_create();
     if (!s_preview_canvas || !s_preview_canvas_buf || !s_preview_decode_buf) {
         return false;
@@ -2742,13 +2830,9 @@ static bool camera_preview_start(void)
         lv_obj_set_hidden(s_preview_canvas, false);
         bsp_display_unlock();
     }
+    s_preview_gen++;
     s_preview_active = true;
-    if (xTaskCreate(camera_preview_task, "preview_task", CAMERA_PREVIEW_TASK_STACK,
-                    NULL, CAMERA_PREVIEW_TASK_PRIORITY, NULL) != pdPASS) {
-        s_preview_active = false;
-        ESP_LOGE(TAG, "[prev] task create failed (heap?)");
-        return false;
-    }
+    xTaskNotifyGive(s_preview_worker);
     refresh_ui();
     return true;
 }
@@ -4735,94 +4819,158 @@ static bool live_post_frame(const jpeg_frame_t *frame, uint64_t ts_ms, int *stat
 }
 
 /* 推流任务：循环「拍一帧 → 上传」，直到 s_live_streaming 被长按清零、WiFi 掉线
- * 或连续失败达到上限。结束时自己 vTaskDelete(NULL)：按键回调只负责置位/清零，
- * 绝不做 vTaskDelete，避免与「任务正在删自己」的竞态。 */
+ * 或连续失败达到上限。任务常驻（栈在 PSRAM）、不删除：停止后回到通知等待，
+ * 下次长按直接复用，既不会每次按键都申请 8 KB 连续内部块，也不会把
+ * xTaskCreateWithCaps 的栈留给 vTaskDeleteWithCaps 的临时任务去回收。 */
 static void live_stream_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "[live] streaming started (%d ms/frame, POST %s)",
-             LIVE_FRAME_INTERVAL_MS, LIVE_API_PATH);
-    s_live_frames = 0;
-    s_live_last_status = 0;
-    refresh_ui();
-
-    int fail_streak = 0;
-    while (s_live_streaming) {
-        if (!s_wifi_connected) {
-            ESP_LOGW(TAG, "[live] stopped: WiFi disconnected");
-            break;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!s_live_streaming) {
+            continue;
         }
+        const uint32_t gen = s_live_gen;
 
-        jpeg_frame_t frame = { 0 };
-        /* 直播走 live 入口：会话保持打开（不再每帧 STREAMON/STREAMOFF），
-         * DQBUF 上限 800 ms，坏帧快速失败重试。 */
-        esp_err_t ret = app_camera_capture_jpeg_live(&frame);
-        if (ret != ESP_OK) {
-            /* 相机忙（按需拍照正在用）也走这里，下一轮自然重试 */
-            fail_streak++;
-            ESP_LOGW(TAG, "[live] capture failed: %s (streak=%d)",
-                     esp_err_to_name(ret), fail_streak);
-        } else {
-            const unsigned flen = (unsigned)frame.len;
-            int status = 0;
-            bool ok = live_post_frame(&frame, (uint64_t)manual_now_epoch_ms(), &status);
-            s_live_last_status = status;
-            jpeg_frame_free(&frame);
-            if (ok) {
-                fail_streak = 0;
-                s_live_frames++;
-                ESP_LOGI(TAG, "[live] frame %" PRIu32 " sent (%u B, http=%d)",
-                         s_live_frames, flen, status);
-            } else {
-                fail_streak++;
-                ESP_LOGW(TAG, "[live] upload failed: http=%d (streak=%d)",
-                         status, fail_streak);
+        ESP_LOGI(TAG, "[live] streaming started (%d ms/frame, POST %s)",
+                 LIVE_FRAME_INTERVAL_MS, LIVE_API_PATH);
+        s_live_frames = 0;
+        s_live_last_status = 0;
+        refresh_ui();
+
+        int fail_streak = 0;
+        while (s_live_streaming && gen == s_live_gen) {
+            if (!s_wifi_connected) {
+                ESP_LOGW(TAG, "[live] stopped: WiFi disconnected");
+                break;
             }
+
+            jpeg_frame_t frame = { 0 };
+            /* 直播走 live 入口：会话保持打开（不再每帧 STREAMON/STREAMOFF），
+             * DQBUF 上限 800 ms，坏帧快速失败重试。 */
+            esp_err_t ret = app_camera_capture_jpeg_live(&frame);
+            if (ret != ESP_OK) {
+                /* 相机忙（按需拍照正在用）也走这里，下一轮自然重试 */
+                fail_streak++;
+                ESP_LOGW(TAG, "[live] capture failed: %s (streak=%d)",
+                         esp_err_to_name(ret), fail_streak);
+            } else {
+                const unsigned flen = (unsigned)frame.len;
+                int status = 0;
+                bool ok = live_post_frame(&frame, (uint64_t)manual_now_epoch_ms(), &status);
+                s_live_last_status = status;
+                jpeg_frame_free(&frame);
+                if (ok) {
+                    fail_streak = 0;
+                    s_live_frames++;
+                    ESP_LOGI(TAG, "[live] frame %" PRIu32 " sent (%u B, http=%d)",
+                             s_live_frames, flen, status);
+                } else {
+                    fail_streak++;
+                    ESP_LOGW(TAG, "[live] upload failed: http=%d (streak=%d)",
+                             status, fail_streak);
+                }
+            }
+
+            if (fail_streak >= LIVE_FAIL_LIMIT) {
+                ESP_LOGW(TAG, "[live] stopped after %d consecutive failures", fail_streak);
+                break;
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(LIVE_FRAME_INTERVAL_MS));
+            refresh_ui();        /* LCD 的帧数 / 状态栏随推流实时更新 */
         }
 
-        if (fail_streak >= LIVE_FAIL_LIMIT) {
-            ESP_LOGW(TAG, "[live] stopped after %d consecutive failures", fail_streak);
-            break;
+        /* 代数变了 = 停止后立刻又按了「开」：新请求已接管，直接把通知留给
+         * 下一轮 while 顶部消费，别在这里把 s_live_streaming 清掉。 */
+        if (gen != s_live_gen) {
+            continue;
         }
-
-        vTaskDelay(pdMS_TO_TICKS(LIVE_FRAME_INTERVAL_MS));
-        refresh_ui();        /* LCD 的帧数 / 状态栏随推流实时更新 */
+        s_live_streaming = false;
+        live_set_status("Live: OFF");
+        ESP_LOGI(TAG, "[live] streaming stopped (%" PRIu32 " frames sent, last http=%d)",
+                 s_live_frames, s_live_last_status);
+        log_heap("live: task done");
+        refresh_ui();
     }
-
-    s_live_streaming = false;
-    ESP_LOGI(TAG, "[live] streaming stopped (%" PRIu32 " frames sent, last http=%d)",
-             s_live_frames, s_live_last_status);
-    log_heap("live: task done");
-    refresh_ui();
-    vTaskDelete(NULL);
 }
 
-/* 长按 Button A（2 s）→ 切换直播。按键回调只做「置位 + 建任务」/「清零」这类轻活；
- * LCD 刷新交给 live_stream_task 的起止点，按键上下文不碰 LVGL。 */
+/* 直播/预览常驻工作线程：启动时各建一次，8 KB 栈放 PSRAM。
+ *
+ * 为什么必须这样：ESP-IDF 的 FreeRTOS 动态分配（xTaskCreate 的栈 + TCB）只走
+ * MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT（components/freertos/heap_idf.c），
+ * 即使开了 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY 也不会自动落到 PSRAM。
+ * 本机现场内部堆只剩 5.5 KB、最大连续块 1.5 KB（甚至 128 B），
+ * xTaskCreate(..., 8192) 必然 pdFAIL —— 按键回调确实执行了，但推流线程起不来，
+ * Web 端就一直显示「未推流」。xTaskCreateWithCaps 用 heap_caps_malloc(PSRAM)
+ * 分配栈再 xTaskCreateStatic，绕开内部堆；TCB 仍只占内部 RAM 的一百多字节。 */
+static void camera_workers_init(void)
+{
+    if (!s_live_worker) {
+        if (xTaskCreateWithCaps(live_stream_task, "live_task", LIVE_TASK_STACK,
+                                NULL, LIVE_TASK_PRIORITY, &s_live_worker,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            s_live_worker = NULL;
+            ESP_LOGE(TAG, "[live] worker create failed (PSRAM stack)");
+        }
+    }
+    if (!s_preview_worker) {
+        if (xTaskCreateWithCaps(camera_preview_task, "preview_task",
+                                CAMERA_PREVIEW_TASK_STACK, NULL,
+                                CAMERA_PREVIEW_TASK_PRIORITY, &s_preview_worker,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            s_preview_worker = NULL;
+            ESP_LOGE(TAG, "[prev] worker create failed (PSRAM stack)");
+        }
+    }
+    ESP_LOGI(TAG, "[cam] workers: live=%s preview=%s | int_free=%u int_largest=%u",
+             s_live_worker ? "up" : "FAIL",
+             s_preview_worker ? "up" : "FAIL",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
+/* 直播启动失败时给 LCD 留一行（housekeeping 每秒刷一次），不再只有串口日志。
+ * 按键回调上下文不直接调 refresh_ui：只改状态文本，让 housekeeping 去画。 */
+static void live_set_status(const char *text)
+{
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        set_status_locked("%s", text);
+        xSemaphoreGive(s_state_mutex);
+    }
+}
+
+/* 长按 Button A（2 s）→ 切换直播。按键回调只做「置位 + 发通知 + 改状态文本」
+ * 这类轻活；LCD 刷新交给 housekeeping / live_stream_task，按键上下文不碰 LVGL。 */
 static void live_streaming_toggle(void)
 {
     if (s_live_streaming) {
         s_live_streaming = false;    /* 任务在下一轮循环检查时收尾（≤ 一次上传的时间） */
+        live_set_status("Live: OFF");
         ESP_LOGI(TAG, "[live] stop requested (long press Button A)");
         return;
     }
 
     if (!s_camera_ready) {
+        live_set_status("Live: no camera");
         ESP_LOGW(TAG, "[live] camera not initialized - cannot stream");
         return;
     }
     if (!s_wifi_connected) {
+        live_set_status("Live: no WiFi");
         ESP_LOGW(TAG, "[live] WiFi not connected - cannot stream");
         return;
     }
-
-    s_live_streaming = true;
-    if (xTaskCreate(live_stream_task, "live_task", LIVE_TASK_STACK, NULL,
-                    LIVE_TASK_PRIORITY, NULL) != pdPASS) {
-        s_live_streaming = false;    /* 任务没起来就回到「未推流」，避免状态骗人 */
-        ESP_LOGE(TAG, "[live] task create failed (heap?)");
+    if (!s_live_worker) {
+        live_set_status("Live: no mem");
+        ESP_LOGE(TAG, "[live] worker not created at boot - cannot stream");
         return;
     }
+
+    s_live_gen++;
+    s_live_streaming = true;
+    xTaskNotifyGive(s_live_worker);
+    live_set_status("Live: ON");
     ESP_LOGI(TAG, "[live] streaming enabled: long press Button A again to stop");
 }
 
@@ -4836,6 +4984,7 @@ static void camera_mode_toggle(void)
     }
     if (s_live_streaming) {
         s_live_streaming = false;    /* Web 直播 → 本地预览（直播任务下一轮收尾） */
+        live_set_status("Live: OFF");
         ESP_LOGI(TAG, "[live] stop requested, switching to local preview");
         camera_preview_start();
         return;
@@ -5058,17 +5207,30 @@ static void task_poll_task(void *arg)
     if (!server_api_url(base_url, sizeof(base_url), TASK_API_PATH_NEXT)) {
         ESP_LOGW(TAG, "[task] cannot derive API base from '%s' - polling disabled",
                  CONFIG_SENSOR_SERVER_URL);
-        vTaskDelete(NULL);
-        return;
+        /* 任务栈在 PSRAM（app_task_create），不能 vTaskDelete(NULL)：
+         * 静态栈不会由 idle 释放，会白丢一块 PSRAM。配置错误时就地空转。 */
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(60000));
+        }
     }
     snprintf(url, sizeof(url), "%s?device_id=%s", base_url,
              CONFIG_SENSOR_DEVICE_ID);
 
-    char *resp = malloc(TASK_RESP_BUF_LEN);
+    /* 2 KB 响应缓冲优先放 PSRAM；PSRAM 不可用再退回内部。拿不到就每 5 s 重试，
+     * 不删除任务（同上的静态栈原因），也不让轮询永久消失。 */
+    char *resp = heap_caps_malloc(TASK_RESP_BUF_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!resp) {
-        ESP_LOGE(TAG, "[task] no heap for response buffer - polling disabled");
-        vTaskDelete(NULL);
-        return;
+        resp = malloc(TASK_RESP_BUF_LEN);
+    }
+    while (!resp) {
+        ESP_LOGE(TAG, "[task] no heap for %u B response buffer - retry in 5 s",
+                 (unsigned)TASK_RESP_BUF_LEN);
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        resp = heap_caps_malloc(TASK_RESP_BUF_LEN,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!resp) {
+            resp = malloc(TASK_RESP_BUF_LEN);
+        }
     }
 
     ESP_LOGI(TAG, "[task] polling %s every %d ms", url, TASK_POLL_INTERVAL_MS);
@@ -5543,9 +5705,9 @@ static void loop_module_init(void)
 
     s_led_blink_queue = xQueueCreate(LOOP_BLINK_QUEUE_LEN, sizeof(uint8_t));
     assert(s_led_blink_queue != NULL);
-    xTaskCreate(loop_led_task, "loop_led", 2560, NULL, 2, NULL);
+    app_task_create(loop_led_task, "loop_led", 2560, 2, NULL);
 
-    xTaskCreate(loop_task, "loop_task", LOOP_TASK_STACK, NULL, LOOP_TASK_PRIO, NULL);
+    app_task_create(loop_task, "loop_task", LOOP_TASK_STACK, LOOP_TASK_PRIO, NULL);
 
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         snprintf(s_loop_status_text, sizeof(s_loop_status_text), "LOOP:IDLE");
@@ -5846,6 +6008,7 @@ static void wifi_health_check(void)
 #define HK_UI_PERIOD_US         1000000      /* refresh_ui / refresh_time_str */
 #define HK_HEAP_PERIOD_US       2000000      /* log_heap */
 #define HK_WIFI_PERIOD_US       5000000      /* wifi_health_check */
+#define HK_NET_PERIOD_US       10000000      /* [net] RSSI/信道/IP 快照 */
 #define HK_CAM_PERIOD_US        500000      /* 相机会话空闲回收（相机锁用 0 超时，很便宜） */
 
 static void housekeeping_task(void *arg)
@@ -5855,6 +6018,7 @@ static void housekeeping_task(void *arg)
     int64_t last_ui_us   = 0;
     int64_t last_heap_us = 0;
     int64_t last_wifi_us = 0;
+    int64_t last_net_us  = 0;
     int64_t last_cam_us  = 0;
 
     while (true) {
@@ -5879,6 +6043,12 @@ static void housekeeping_task(void *arg)
         if (now_us - last_wifi_us >= HK_WIFI_PERIOD_US) {
             last_wifi_us = now_us;
             wifi_health_check();
+        }
+
+        /* 网络快照：10 s 一条，HTTP 超时时能直接对照 RSSI/信道/IP。 */
+        if (now_us - last_net_us >= HK_NET_PERIOD_US) {
+            last_net_us = now_us;
+            log_net_snapshot();
         }
 
         /* 相机会话空闲回收：直播/预览停了、或者上一次拍照之后没人再用相机，
@@ -6055,8 +6225,10 @@ static void obs_report_task(void *arg)
     if (!server_api_url(url, sizeof(url), OBS_API_PATH)) {
         ESP_LOGW(TAG, "[obs] cannot derive API base from '%s' - reporting disabled",
                  CONFIG_SENSOR_SERVER_URL);
-        vTaskDelete(NULL);
-        return;
+        /* 栈在 PSRAM（app_task_create），自删会漏掉静态栈；配置错误就地空转。 */
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(60000));
+        }
     }
     ESP_LOGI(TAG, "[obs] reporting network/clock/imu every %d ms",
              OBS_REPORT_PERIOD_MS);
@@ -7347,9 +7519,10 @@ static void voice_module_init(void)
         s_voice_pcm = NULL;
         return;
     }
-    if (xTaskCreate(voice_task, "voice_task", VOICE_TASK_STACK, NULL,
-                    VOICE_TASK_PRIO, &s_voice_task_handle) != pdPASS) {
-        ESP_LOGE(TAG, "[voice] task create failed");
+    /* 语音是旁路功能：栈放 PSRAM，别和采样/上传/直播抢内部 RAM。
+     * 160 KB PCM 缓冲本来就在 PSRAM，栈放这里不会改变实时性（不碰 flash）。 */
+    if (!app_task_create(voice_task, "voice_task", VOICE_TASK_STACK,
+                         VOICE_TASK_PRIO, &s_voice_task_handle)) {
         vQueueDelete(s_voice_queue);
         s_voice_queue = NULL;
         heap_caps_free(s_voice_pcm);
@@ -7455,7 +7628,12 @@ void app_main(void)
     }
     log_heap("after camera init");
 
-    /* 5c. 闭环事件模块（LED + loop_task）。
+    /* 5c. 直播/预览常驻工作线程（栈在 PSRAM）。
+     *     必须在 init_buttons() 之前：长按回调只发任务通知，句柄要先存在。
+     *     建好后两个线程都阻塞在任务通知上，不占 CPU。 */
+    camera_workers_init();
+
+    /* 5d. 闭环事件模块（LED + loop_task）。
      *     必须排在 init_buttons() 之前：按键回调会往 LED 闪烁队列里丢东西，
      *     队列得先存在。它只依赖 s_state_mutex（步骤 0 已建）与 HTTP 辅助函数，
      *     不碰采样器 / 上传 / 直播，是纯旁路。 */
@@ -7481,26 +7659,26 @@ void app_main(void)
     xTaskCreate(sampler_task, "sampler_task", 6144, NULL, 8, NULL);
 
     /* 8b. Housekeeping (UI 刷新 / 堆遥测 / WiFi 自愈) —— 从采样器里搬出来的
-     *     所有抖动源都在这里，优先级最低。 */
-    xTaskCreate(housekeeping_task, "housekeeping", 5120, NULL, 2, NULL);
+     *     所有抖动源都在这里，优先级最低。栈放 PSRAM，见 app_task_create()。 */
+    app_task_create(housekeeping_task, "housekeeping", 5120, 2, NULL);
 
     /* 9. Real-sensor upload queue + task (lower priority than sampler) */
     s_upload_queue = xQueueCreate(UPLOAD_QUEUE_LEN, sizeof(upload_batch_t *));
     assert(s_upload_queue != NULL);
-    xTaskCreate(uploader_task, "upload_task", 8192, NULL, 4, NULL);
+    app_task_create(uploader_task, "upload_task", 8192, 4, NULL);
 
     /* 10. On-demand task polling (Web "capture once" / "photo" buttons).
      *     The mutex is created first: task_poll_task uses it as its
      *     "module is up" guard. The stack covers both the sample tasks and an
-     *     inline camera capture + JPEG upload (10 KB). */
+     *     inline camera capture + JPEG upload (10 KB) — now in PSRAM. */
     s_task_mutex = xSemaphoreCreateMutex();
     assert(s_task_mutex != NULL);
-    xTaskCreate(task_poll_task, "task_poll", 10240, NULL, 3, NULL);
+    app_task_create(task_poll_task, "task_poll", 10240, 3, NULL);
 
     /* 10b. 多源观测上报（第 10 周）：network/clock/imu 健康事实，每 60 s 一次。
      *      优先级 2（与 housekeeping 同级，最低）：三条阻塞 HTTP 最坏 15 s，
-     *      绝不能让它抢采样(8)/上报(4)/领任务(3)的 CPU。 */
-    xTaskCreate(obs_report_task, "obs_report", OBS_TASK_STACK, NULL, 2, NULL);
+     *      绝不能让它抢采样(8)/上报(4)/领任务(3) 的 CPU。栈放 PSRAM。 */
+    app_task_create(obs_report_task, "obs_report", OBS_TASK_STACK, 2, NULL);
 
     /* (sizeof(upload_batch_t) + 100 samples) x UPLOAD_QUEUE_LEN is the worst-case
      * heap held by in-flight periodic batches; one on-demand capture adds
@@ -7513,6 +7691,21 @@ void app_main(void)
              (unsigned)(sizeof(upload_batch_t)
                         + sizeof(upload_sample_t) * TASK_MAX_SAMPLES));
     log_heap("system ready");
+
+    /* 启动预算检查：xTaskCreate 的栈只能来自内部 RAM，且必须连续。
+     * 现场（2026-11-29）内部最大块只剩 1.5 KB，长按 Button A 时
+     * xTaskCreate(..., 8192) 静默失败；这条日志让同类回归在启动时就可见。
+     * 目标 >=16 KB：非采样任务都已搬到 PSRAM，内部堆只留 WiFi/LWIP/DMA/LVGL
+     * 和后续动态分配，16 KB 连续块够一次 8 KB 栈 + 余量。 */
+    size_t int_largest_at_boot = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (int_largest_at_boot < 16 * 1024) {
+        ESP_LOGW(TAG, "[HEAP] int_largest=%u B < 16 KB target: dynamic 8 KB task"
+                      " creation is fragile; check PSRAM stack migration",
+                 (unsigned)int_largest_at_boot);
+    } else {
+        ESP_LOGI(TAG, "[HEAP] int_largest=%u B >= 16 KB target: internal heap healthy",
+                 (unsigned)int_largest_at_boot);
+    }
 
     ESP_LOGI(TAG, "System ready. Button A: start/stop normal IMU logging");
     ESP_LOGI(TAG, "Button A long press (2s): toggle camera live streaming"
