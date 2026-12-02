@@ -32,6 +32,12 @@ jobs:
           python -m compileall -q server
           node --check server/static/app.js
 
+      # 硬门禁：真实 WiFi 口令 / 内网服务器地址不得回到源码默认值。
+      # 下面的 secret-scan（gitleaks）因历史泄漏暂时是 continue-on-error，
+      # 拦不住新提交；这里用精确黑名单做真正的拦截（零误报，命中即红）。
+      - name: 机密回归检查（check_secrets.py）
+        run: python check_secrets.py
+
       # 十一个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
       # 互不干扰；任何一个失败都直接让 job 红。
       - name: 接收 / 校验 / 存储 / 查询（test_receive.py）

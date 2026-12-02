@@ -411,7 +411,7 @@ conn.commit()
 
 > 注：`server/agent/` 为**未跟踪新增**目录，所以本文件内的一切改动（含 §七 的 `QueryHealthTool` 与 `router.py` 修复）在 `git diff` 里都看不到。
 
-- 与 AI Agent 无关的工作区改动（本次未触碰）：`README.md` 的既有重写、`main/Kconfig.projbuild` 与 `main/main.c` 里的本机 WiFi / 服务器 IP（`192.168.100.199`）默认值。最后一项属于**本机联调配置**，别误提交到远端。
+- 与 AI Agent 无关的工作区改动（本次未触碰）：`README.md` 的既有重写、`main/Kconfig.projbuild` 与 `main/main.c` 里的本机 WiFi / 服务器 IP（`<本机内网 IP>`）默认值。最后一项属于**本机联调配置**，别误提交到远端（现已由根目录 `check_secrets.py` 拦门）。
 - 本次会话创建的临时脚本 / 临时库（`_fl2.py`、`_st.py`、`_*.txt`、`_*.db*`）全部已删除，工作区无残留。
 
 ---
