@@ -79,14 +79,21 @@
 
 ### 三档口径（`server/vision/decision.py`）
 
-| decision | 条件 | 页面文案 | 建议动作 |
+| decision | 条件 | 页面文案 | 建议动作（`action_code`） |
 |---|---|---|---|
-| `ok` | score ≥ **0.75** | 「画面可用」 | 无需处理 |
-| `low` | 0.55 ≤ score < 0.75 | 「把握不足」 | 建议重拍 |
-| `rejected` | score < **0.55** | 「未知」 | 重拍或人工标注 |
+| `ok` + `clear` | score ≥ **0.75** | 「画面可用」 | 无需处理（`accept`） |
+| `ok` + `blocked` | score ≥ **0.75** | 「镜头被遮挡」 | **确认并重拍（`recapture`）** |
+| `ok` + `degraded` | score ≥ **0.75** | 「画面不可用」 | **重新采集（`recapture`）** |
+| `low` | 0.55 ≤ score < 0.75 | 「把握不足」 | 建议重拍（`recapture`） |
+| `rejected` | score < **0.55** | 「未知」 | 重拍或人工标注（`human_review`） |
 
 **拒识时 `label` 一律为 `NULL`**——宁可不给答案，也不给一个 51% 的答案让人误会。
 阈值是闭区间下界，写死在 `labels.json` 里，换模型即换阈值，服务端不硬编码。
+
+> `action` 是给人看的中文话术；`action_code` 是给页面/Agent 做分支的稳定枚举
+> （`accept` / `recapture` / `human_review`）。不要用正则去匹配中文。
+> 特别地，`blocked/degraded` 即使 `decision=ok` 也不能给「无需处理」——
+> 这是早期实现里真实出现过的反馈错误。
 
 ---
 
@@ -242,7 +249,7 @@ start_server.bat
 | 文件 | 变更 |
 |---|---|
 | `server/vision/engine.py` | 懒加载推理引擎：TorchScript 优先、ONNX 回退、预/后处理与训练一致 |
-| `server/vision/decision.py` | 三档阈值 + 人话话术（拒识不给标签） |
+| `server/vision/decision.py` | 三档阈值 + 人话 + `action_code`（blocked/degraded 即使高分也建议重拍） |
 | `server/vision/__init__.py` | 对外只暴露 `predict / status / decide / describe …` |
 | `server/train/vision_dataset.py` | 底图划分 + 三类合成退化（现场合成，不落盘） |
 | `server/train/train_vision.py` | 双头网络、训练/评估、TorchScript 导出、真机抽样、报告 |
@@ -253,6 +260,11 @@ start_server.bat
 | `server/e2e_ui_check.py` | 补一组「视觉」tab 断言（深链激活 / 汇总条 / 四类按钮 / 信息行 / 结果行） |
 | `server/requirements-vision.txt` | torch / torchvision / numpy / Pillow |
 | `.github/workflows/ci.yml` | 新增 `vision-tests` job（torch 走 CPU 轮子，模型在仓库里，不需要训练） |
+
+> 2026-11-29 补记：`describe()` 原来只看 `decision`，导致 `blocked 95%` 也输出
+> `action=无需处理`。已改为按 `(label, decision)` 给出 `accept/recapture/human_review`
+> 的 `action_code`；真实数据/微调/主动学习的后续方案见
+> `docs/vision_model_upgrade_plan.md`。
 
 ---
 

@@ -43,7 +43,7 @@
 | 服务端 | `upload_live_frame()` → `_live_frames[device_id]` | 只保留最新一帧；`_live_lock` 保护；上限 `LIVE_MAX_FRAME_BYTES` = 512 KiB |
 | 状态 | `live_status()`：`active = now - received_at <= LIVE_TIMEOUT_S`（默认 5 s） | 超时即判定「已停止推流」，页面显示徽章而不是报错 |
 | 展示 | `refreshLive()` + `renderLiveOff()` + `<img id="liveImg">` | seq 变化才换 `src`（附 `&seq=&t=`），`Cache-Control: no-store` |
-| 停止 | 再长按一次（进下一态）/ WiFi 掉线 / 连续失败 5 次 | 任务自己 `vTaskDelete(NULL)`，按键回调只置标志，不做 `vTaskDelete` |
+| 停止 | 再长按一次（进下一态）/ WiFi 掉线 / 连续失败 5 次 | 任务**常驻**，停止后回到任务通知等待，不自删；8 KB 栈在 PSRAM（见 `camera_workers_init()`） |
 
 ---
 
@@ -70,12 +70,16 @@
 
 | 符号 | 作用 |
 |------|------|
-| `LIVE_API_PATH` / `LIVE_FRAME_INTERVAL_MS` / `LIVE_HTTP_TIMEOUT_MS` / `LIVE_FAIL_LIMIT` / `LIVE_TASK_STACK` / `LIVE_TASK_PRIORITY` | 直播参数（250 ms 节拍、8 s 单帧超时、连续 5 次失败自动停、8 KB 栈、优先级 2） |
+| `LIVE_API_PATH` / `LIVE_FRAME_INTERVAL_MS` / `LIVE_HTTP_TIMEOUT_MS` / `LIVE_FAIL_LIMIT` / `LIVE_TASK_STACK` / `LIVE_TASK_PRIORITY` | 直播参数（250 ms 节拍、8 s 单帧超时、连续 5 次失败自动停、8 KB 栈**在 PSRAM 且常驻**、优先级 2） |
 | `s_live_streaming` / `s_live_frames` / `s_live_last_status` | 推流标志、已发送帧数（LCD 显示）、最近一帧 HTTP 状态 |
 | `s_camera_mutex` | 相机串行化（在 `app_camera_init()` 里创建，`app_camera_capture_jpeg_ex()` 内获取/归还，成功与失败路径都归还） |
 | `live_post_frame()` | 流式 POST 一帧到 `/api/v1/live`，返回是否 2xx，并回传状态码 |
-| `live_stream_task()` | 推流循环；结束自删任务并 `refresh_ui()` |
-| `live_streaming_toggle()` / `button_a_long_press_cb()` | 长按开关（只置位/清零 + 建任务） |
+| `live_stream_task()` | 常驻推流循环；停止后回到通知等待（不删除任务），起止点 `refresh_ui()` |
+| `live_streaming_toggle()` / `button_a_long_press_cb()` | 长按开关（只置位/清零 + 发任务通知） |
+
+> 2026-11-29 修复：直播 / 预览线程改为启动时 `xTaskCreateWithCaps()` 常驻创建
+> （栈在 PSRAM），不再在按键回调里 `xTaskCreate()`。现场原因与堆数据见
+> `live_button_heap_fix.md`。
 
 LCD 状态：状态栏显示 `… Live:ON/OFF`（240 px 宽的屏只留诊断信息：
 `SD:OK 100Hz:OK Live:OFF`），第一行状态在推流时变为 `LIVE <n> fr`

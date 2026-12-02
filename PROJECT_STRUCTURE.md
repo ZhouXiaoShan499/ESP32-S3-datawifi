@@ -74,6 +74,7 @@ data_capture_sim/                  # 仓库根目录
     ├── check_microphone.ps1       # 检查 Windows 输入端点、隐私与 Edge 策略
     ├── test_receive.py            # 本地联调自测脚本（含按需采集任务全流程）
     ├── test_photos.py             # 拍照链路自测脚本（临时库 + 临时照片目录）
+    ├── test_capture_permission.py # 按需拍照权限/审计自测（open/token/agent/超时/遮挡/回填）
     ├── test_events.py             # 闭环事件自测脚本（临时库，27 项断言）
     ├── test_voice.py              # 板端语音自测脚本（合成音频 + mock 识别，不依赖 vosk）
     ├── test_vision.py             # 视觉推理与反馈闭环自测（分档阈值 / 反馈幂等 / 重拍 / 降级，需 torch）
@@ -131,6 +132,7 @@ data_capture_sim/                  # 仓库根目录
 | `check_microphone.ps1` | 只读诊断 Windows 麦克风隐私、活动输入端点与 Edge 企业策略，帮助定位 `not-allowed`。 |
 | `test_receive.py` | 本地联调自测：用独立临时库验证「接收 → 校验 → 存储 → 查询」全流程，含可选鉴权分支与任务全流程（创建/领取/回执/回传/幂等/去重/超时/失败/控制任务 applied/暂停状态惰性归零），43 项断言。 |
 | `test_photos.py` | 拍照链路自测（临时库 + 临时照片目录）：JPEG 上传校验/落盘/取图/列表/404+410/删除/camera 任务收尾/幂等，16 项断言。 |
+| `test_capture_permission.py` | 按需拍照权限/审计自测（临时库 + 临时照片目录）：open 模式 actor/auth_mode/state、next→ack→photo 生命周期与幂等、fail/timeout、视觉 blocked、token 模式 401/403/operator 201、拒绝留痕、Agent 白名单与拒绝、历史回填，39 项断言。 |
 | `test_events.py` | 闭环事件自测（临时库）：触发校验/板端重试幂等/状态机单向性（accept→ack、cancel→cancelled、confirm→completed）/终态不可回退/超 TTL 惰性过期/列表过滤与分页/设备侧鉴权/health 汇总，27 项断言。 |
 | `test_voice.py` | 板端语音自测（临时库 + 临时音频目录，不需要 vosk/麦克风）：合成 WAV 上传、裸 PCM、幂等重试、`latest` 游标、回放、参数与体积闸门、缺引擎降级，17 项断言。 |
 | `test_agent.py` | AI Agent 自测（临时库、不联网）：安全意图回退/强制 keyword 模式/设备白名单/防幻觉/澄清闭环/多轮上下文/慢 NLU 与在飞任务 `request_id` 取消/异常输入/意图映射（含第 11 周「为什么没有数据」→ `query_context`），24 项断言。 |
@@ -140,22 +142,24 @@ data_capture_sim/                  # 仓库根目录
 | `e2e_server_check.py` | 以子进程真实启动 uvicorn，用标准库 urllib 走真实 HTTP 完成端到端自检（含任务创建-领取-ack-回传-幂等，pause/resume 的 `/applied` 收尾与 `/devices` 暂停标注，以及闭环事件「触发 → 幂等重试 → 轮询 → 回应 → 确认完成 → 终态不可回退」9 项），23 项断言。 |
 | `test_context.py` | 交互上下文自测（临时库 + 临时照片目录，**不需要 torch**）：空库六源全 `never` → 6 条事实 + 6 条追问 + 0 冲突且缺参/非法 `device_id` 400/三层引用链（L1 `表名#主键` ↔ L2 `evidence_refs` ↔ L3 `decision_id`）/各源独立时间窗（照片窗口内 + 400 s 前的上传窗口外）/`ts_ms` 未对时不可信 → 可信/四条冲突 C1–C4 各自的触发与处置（C1「观测更晚」与「照片更晚」两个方向都钉）/主动暂停的陈旧进豁免而非冲突、恢复后豁免消失/缺失输入不算故障/每条记录都带 `rule_version`/重复读取冲突留档去重/留档按规则过滤与 `limit` 边界/待办任务进 L3 且惰性超时后移出（与 `/tasks` 口径一致）/设备隔离（证据 ID 无交集）/**`/devices` 字段集一字未变**/`reply` 含每条冲突原文/超保留期样例惰性清理，18 项断言。 |
 | `test_reminders.py` | 提醒与纠错自测（临时库 + 临时照片目录，**不需要 torch**）：打桩推理结果直接调 `_ask_vision_inquiry`，只钉偏好与反馈口径。默认版 = 环境变量口径且 version 0 不落库/显式 `patch` 只认三字段、越界与未知键 400/**五道闸门顺序**（冷却 → 回默认放行 → 同类型未收口）/`confirm` 收口并真的建重拍任务且偏好不变/`correct` 写人工纠正 + 该类型静默、同类型再问被 `quiet` 挡住/`ignore` 冷却翻倍有上限/`later` 不终态 + 全局静默 + 有效期顺延/反馈进第 11 周已知事实（`R7`）且静默期内不再追问/`reset_default` 清静默与稍后且不动任何提醒/`enabled=false` 是最高优先级闸门/配置逐版留档带 `diff` 与原因、倒序翻页/**回退写新版本、内容等于旧版、历史不删、同版幂等、未知版 404、负数 400**/前后等长窗口 + 重复提醒次数 + 任务结果 + 六源证据增量（直播无历史给 `null`）/关闭提醒后提醒数为 0（抑制效果可量化）/非 `vision_*` 拒收 + 未知提醒 404 + 缺 `request_id` 400/设备隔离/**`/devices` 字段集一字未变**/反馈过滤与分页边界，18 项断言。 |
-| `e2e_ui_check.py` | 可选：用无头 Edge/Chrome 打开页面并 dump DOM（24 次），断言页面 JS 真正执行（设备下拉、trigger/request_id、波形点数、三维视图、任务与历史、控制与事件闭环，以及**语音分区的文字→Agent→结果/耗时链路、解析模式、麦克风权限、录音/停止/播报入口和 request_id 时序**、照片失效墓碑卡片、**视觉 tab 的汇总/四类按钮/结果行与主动询问卡片：徽标、冷却与有效期策略行、确认并重拍/忽略两个动作、历史行、结果表「询问」列、确认后真的下发重拍任务且终态保留记录**、**多源状态 tab：徽标「1 个源失败」、四态计数、六张源卡片的 `data-source`/`data-state`、失败原因与未对时标注、「陈旧不等于失败」提示、板端观测历史行**、**交互上下文 tab：造两条真冲突（刚入库照片 vs 板端报摄像头失败、报未对时 vs 上传带可信 epoch）后渲染规则条 R1–R6、`reply` 原文、三层对照表每源一行、已知事实/待确认追问/冲突/豁免四块列表、原始明细的「未对时，不可用」标注与冲突留档表；并断言重复读取不重复留档、`/devices` 字段集依旧没变**、**提醒与纠错 tab：改偏好写出第 1 版 → 四条待回应提醒各走一种反馈（纠正/稍后/忽略/确认）→ 恢复默认 → 回退到第 1 版 → 前后等长窗口对照；页面侧断言偏好 chip、四个动作按钮与纠正下拉、版本 diff 表与回退按钮、反馈流水表、七行指标表与六行多源增量表；并断言终态提醒拒收二次反馈（409）、同版回退幂等、未知版 404、`/devices` 字段集仍没变**），211 项断言；未装浏览器时打印 SKIP。 |
+| `e2e_ui_check.py` | 可选：用无头 Edge/Chrome 打开页面并 dump DOM（24 次），断言页面 JS 真正执行（设备下拉、trigger/request_id、波形点数、三维视图、任务与历史、控制与事件闭环，以及**语音分区的文字→Agent→结果/耗时链路、解析模式、麦克风权限、录音/停止/播报入口和 request_id 时序**、照片失效墓碑卡片、**视觉 tab 的汇总/四类按钮/结果行与主动询问卡片：徽标、冷却与有效期策略行、确认并重拍/忽略两个动作、历史行、结果表「询问」列、确认后真的下发重拍任务且终态保留记录**、**多源状态 tab：徽标「1 个源失败」、四态计数、六张源卡片的 `data-source`/`data-state`、失败原因与未对时标注、「陈旧不等于失败」提示、板端观测历史行**、**交互上下文 tab：造两条真冲突（刚入库照片 vs 板端报摄像头失败、报未对时 vs 上传带可信 epoch）后渲染规则条 R1–R6、`reply` 原文、三层对照表每源一行、已知事实/待确认追问/冲突/豁免四块列表、原始明细的「未对时，不可用」标注与冲突留档表；并断言重复读取不重复留档、`/devices` 字段集依旧没变**、**提醒与纠错 tab：改偏好写出第 1 版 → 四条待回应提醒各走一种反馈（纠正/稍后/忽略/确认）→ 恢复默认 → 回退到第 1 版 → 前后等长窗口对照；页面侧断言偏好 chip、四个动作按钮与纠正下拉、版本 diff 表与回退按钮、反馈流水表、七行指标表与六行多源增量表；并断言终态提醒拒收二次反馈（409）、同版回退幂等、未知版 404、`/devices` 字段集仍没变**），213 项断言；未装浏览器时打印 SKIP。 |
 | `e2e_full_task.py` | 中期完整任务测试（真实 uvicorn + 真实 HTTP + **真模型**，需要 torch）：A 冷启动 → B 周期上报 → C 按需采集 → D 暂停/恢复 → E 按需拍照 → F 视觉推理 → G 主动询问（确认重拍/问题仍在再问/忽略）→ H 人工纠正 → I 板端按键 → J Agent 采集 → K 删除联动 → L 收尾汇总，35 项断言、53 次 HTTP 往返；跑完打印**逐条原始记录表**与**阶段归因清单**（即 `docs/midterm_full_task_test.md` 第四/五节）。 |
 | `e2e_live_check.py` | 摄像头直播自检（临时库 + 真实 uvicorn，`SENSOR_LIVE_TIMEOUT_S=1`）：推帧 201/单调 `seq`、状态 `active/尺寸/帧龄`、`/live/frame` 原样取回、只保留最新一帧、错误路径（400/413/404）、**不落盘不入库**（`photos` 总数 0 + 照片目录为空）、超时后 `active=false` 但仍可取最后一帧；有 Edge/Chrome 时再 dump 两次 DOM，断言实时卡片 `<img>`、「推流中 · 640×480」徽章与超时后的「已停止（保留最后一帧）」，28 项断言。 |
 | `e2e_device_check.py` | 真机（上板）脚本化验收：起真实服务（默认 `0.0.0.0:8000`），等板端周期上报出现后跑「建任务 → 领取 → ack → 采集窗口内周期上报为 0 → completed + upload_id → 周期恢复 → 历史可见」+「暂停周期（板端 applied → device_control 停止中 → 观察窗内 0 新周期批次 → 暂停中手动采集仍可用）→ 恢复周期」28 项断言；板端不在场时打印 `[SKIP]` 并以 0 退出。 |
 | `static/index.html` | 监控页面结构（顶部常驻设备下拉 + 仅刷新、**10 个功能分区按钮（实时数据 / 历史记录 / 语音助手 / 采集任务 / 周期控制 / 摄像头 / 事件闭环 / 视觉 / 多源状态 / 交互上下文）**、采集参数表单、暂停时长 + 暂停周期/恢复周期按钮、数据卡片、样本表、波形画布、历史记录批次表 + 单批详情、**语音输入/录音/停止/播报控件 + 澄清选项 + request_id 时序**、任务卡片、周期控制卡片、手动/周期对照表、任务历史表、摄像头实时画面、拍照画廊、三维视图画布、**视觉 tab：汇总条 + 四类样例按钮 + 结果表（含「询问」列）+ 主动询问卡片（策略行 / 询问队列 / 历史表）**、**多源状态 tab：四态计数条 + 六张源卡片（状态徽标 / 数据年龄 / 判据说明）+「陈旧不等于失败」提示 + 板端观测历史表**、**交互上下文 tab：规则条 + `reply` 原文块 + 三层数据对照表（原始证据 ID / 派生四态 / 交互决策 / 时间窗 / 规则号）+ 已知事实·待确认·冲突·豁免四块列表 + 原始观测明细表 + 冲突样例留档表**）。 |
 | `static/app.js` | 轮询逻辑（设备列表 / 最新数据 / 波形 / 三维视图 / 暂停状态 / 直播 / 闭环事件）、任务历史与数据历史、照片画廊与 Canvas、分区切换，以及**语音助手：Web Speech 识别/合成、文字与语音共用 Agent、澄清/重输、Abort + request_id 取消及服务端确认、迟到结果 generation 隔离、本地反馈/Agent 完成分段耗时与时序日志**、**视觉：结果表渲染与纠正弹层、主动询问队列（确认并重拍 / 忽略 / 受理，确认后跟踪重拍任务）、询问策略行与历史表；询问接口自带 try/catch，挂了不会把结果表一起清空**、**多源状态：六张源卡片与四态计数、板端观测历史；`/sources` 与 `/observations` 各自 try/catch，且只在切到该 tab 时按节流刷新，不进 800 ms 主轮询**、**交互上下文：三层对照表与四块列表（`ctxItem` 统一建 DOM）、原始明细与冲突留档表；`/context` 与 `/context/conflicts` 各自 try/catch，同样只在该 tab 可见时节流跟刷 —— 它会往审计表写留档，绝不能每 800 ms 打一次**、**提醒与纠错：偏好表单与闸门 chip、待回应提醒的四个动作按钮（纠正带标签下拉）、版本 diff 表与回退、反馈流水表、前后对照两张表；五个接口各自 try/catch，节流刷新**不回填表单**（否则用户正在输入的冷却值会被覆盖）**。 |
 
-#### 服务端数据库（SQLite，十四张表）
+#### 服务端数据库（SQLite，十五张表）
 
 | 表 | 说明 |
 |----|------|
 | `uploads` | 每个上传批次一行，记录设备、来源、单位、起始时间戳、接收时间、样本数、来源 IP、原始 JSON（`payload`）、任务号（`request_id`）与触发方式（`trigger`）。 |
 | `samples` | 每批内的每个采样点一行，记录 `ax/ay/az` 三轴加速度与相对时间偏移。 |
-| `tasks` | 任务：`request_id`（主键，uuid4 hex）、设备、来源、单位、采样率/样本数、**类型 `kind`（`capture`/`pause`/`resume`）与暂停时长 `duration_s`**、状态、各状态时间戳、`expires_at`、关联 `upload_id` 与失败原因。 |
+| `tasks` | 任务：`request_id`（主键，uuid4 hex）、设备、来源、单位、采样率/样本数、**类型 `kind`（`capture`/`pause`/`resume`/`camera`/`preview`）与暂停时长 `duration_s`**、**拍照来源 `origin`（`web_manual`/`web_timer`/`agent`/`device`）与按张保留期 `retention_days`**、状态、各状态时间戳、`expires_at`、关联 `upload_id` 与失败原因。 |
 | `device_control` | 周期上报暂停状态（`device_id + source` 主键）：`periodic_paused`、`paused_until`、`request_id`、`updated_at`——「是否真的暂停」的真相源，由板端 `POST /tasks/{id}/applied` 写入。 |
-| `photos` | 照片数据（`id` 主键、`device_id`、`request_id`、`ts_ms`、`received_at`、`bytes`、`width`、`height`、`ip`、`path`、`note`）：图片字节不入库，文件落在 `server/photos/<device_id>/<id>.jpg`。**隐私保留**：超过 `SENSOR_PHOTO_RETENTION_DAYS`（默认 7 天）的行与文件会被惰性删除，但每台设备至少保留最近 `SENSOR_PHOTO_MIN_KEEP`（默认 10）张。 |
+| `photos` | 照片数据（`id` 主键、`device_id`、`request_id`、`ts_ms`、`received_at`、`bytes`、`width`、`height`、`ip`、`path`、`note`、**`origin`（快门来源）、`sha256`（入库指纹）、`expires_at`（按张过期时刻）**）：图片字节不入库，文件落在 `server/photos/<device_id>/<id>.jpg`。**隐私保留**：超过 `SENSOR_PHOTO_RETENTION_DAYS`（默认 7 天）**且**同设备已有 ≥`SENSOR_PHOTO_MIN_KEEP`（默认 10）张更新照片时，磁盘 JPEG 删除、库行转 `purged_at` 失效墓碑（画廊显示「已自动清理」，哈希与元数据保留）；显式 `expires_at` 到期则**无条件**失效；超 `SENSOR_PHOTO_MAX_AGE_DAYS`（默认 30 天）同样无条件失效。只有 `DELETE` 才物理删行。 |
+| `photo_deletions` | 照片去向台账：一行 = 一次「照片从画廊消失」（`photo_id`、`device_id`、`request_id`、`bytes`/`width`/`height`、`reason`=`manual`/`retention`、`purged_before`（删前是否已是墓碑）、`file_deleted`（磁盘 JPEG 是否真的删掉）、`actor_ip`/`user_agent`（`retention` 无发起方）、`deleted_at`）。**为什么要独立成表**：`photos` 行被 `DELETE` 后库里再无痕迹，墓碑只证明「过期自动销毁」，不证明「有人点了删除」；台账与 `photos` 分离、只追加，`GET /api/v1/photos/deletions` 可按设备/照片号/理由回查。 |
+| `photo_timers` | 定时轮拍调度（`device_id` 主键 = 一台设备一份配置）：`enabled`、`interval_s`（60–86400）、`batch_limit`（1–1000）、`ttl_s`（每条任务的 `timeout_s`）、`retention_days`（本批按张保留期）、`config_tag`（`timer-v1-<配置指纹>`，参数变则变）、`shot_count`/`skipped_count`/`failed_streak`、`last_error`、`next_due_at`、`expires_at`、`stop_reason`（`exhausted`/`stopped`/`expired`/`error`）、`actor`/`auth_mode`。**表里只是调度意图**：到点由后台线程建普通的 `kind=camera` 任务（`source=web_timer`、`origin=web_timer`），所以板端/画廊/保留策略走的是同一条链路，固件零改动。 |
 | `events` | 闭环事件：`request_id` 主键（板端按键事件**由板端生成**；视觉主动询问由服务端生成）、`device_id`、`source`、`kind`（`alert` / `vision_blocked` / `vision_degraded` / `vision_unknown` / `vision_low`）、`status`（`pending`/`ack`/`cancelled`/`completed`/`expired`）、`created_at`、`device_ts_ms`、`responded_at`/`response`/`responded_by`、`closed_at`、`expires_at`、`ip`、`note`、**`photo_id`（视觉询问指向的照片，按键事件为 NULL）**。与 `tasks` **刻意分表**：`tasks` 的语义是「服务端派发、板端执行」，事件塞进去会被 `/tasks/next` 领回来形成回环。第 9 周的主动询问**复用本表与同一套状态机**，因此 TTL 过期、幂等响应、终态保护全部继承，不另造系统。 |
 | `voice_notes` | 板端语音记录：`request_id`（唯一，板端生成，重试幂等）、`device_id`、`source`（`device`/`upload`）、采样率/时长/字节数、识别文字 `text`、`status`（`ok`/`no_speech`/`asr_unavailable`/…）、`engine`、`error`、`audio_path`（相对 `server/data/voice/`）、`ip`、`created_at`。音频字节不入库，文件按 `<request_id>.wav` 落盘。 |
 | `vision_results` | 视觉结论（`photo_id` 主键 = `photos.id` ⇒ **一张照片永远只有一条结论**，重跑是 UPSERT）：`device_id`、`label`（`clear`/`blocked`/`degraded`，**拒识时 NULL**）、`score`、`decision`（`ok`/`low`/`rejected`）、`scene_label`/`scene_score`、`probabilities`（JSON）、`model_name`/`model_version`/`backend`、`latency_ms`、`error`（推理失败原因，照片本身照常入库）、`created_at`。列表与汇总都 `JOIN photos`：照片删了结论跟着消失。 |
@@ -201,7 +205,7 @@ data_capture_sim/                  # 仓库根目录
 | `GET` | `/api/v1/voice/latest?device_id=…&after_id=…&limit=…` | 网页按 `id > after_id` 游标轮询新的识别记录（升序，最多 50 条）。 |
 | `GET` | `/api/v1/voice/status` | 识别引擎状态（`vosk` 是否安装、模型目录、是否就绪、缺什么）+ 最近一条记录。 |
 | `GET` | `/api/v1/voice/{id}/audio` | 回放该条录音（`audio/wav`）；未知 id 或文件丢失 404。 |
-| `POST` | `/api/v1/tasks` | 创建任务（`kind=capture`/`pause`/`resume`；同 `device+source+kind` 已有未完成任务时复用，返回 `duplicate=true`；控制任务返回 `superseded` 计数）。 |
+| `POST` | `/api/v1/tasks` | 创建任务（`kind=capture`/`pause`/`resume`/`camera`/`preview`；同 `device+source+kind` 已有未完成任务时复用，返回 `duplicate=true`；控制任务返回 `superseded` 计数）。`kind=camera` 另接受 `retention_days`（1–365，按张保留期，落 `photos.expires_at`）。 |
 | `GET` | `/api/v1/tasks` | 任务列表（`?device_id=…&limit=n`）。 |
 | `GET` | `/api/v1/tasks/next?device_id=…` | 板端领取任务（原子 `UPDATE … WHERE status='submitted'`；声明在 `/tasks/{request_id}` 之前）。 |
 | `GET` | `/api/v1/tasks/{request_id}` | 任务详情 + 关联上传摘要。 |
@@ -212,8 +216,13 @@ data_capture_sim/                  # 仓库根目录
 | `POST` | `/api/v1/photos?device_id=…&request_id=…` | 板端上传一帧 JPEG（body 即图片字节）：校验 SOI 魔数与 512 KiB 上限，落盘 + 写 `photos` 表，带 `request_id` 时同事务把 `kind=camera` 任务置 `completed`（同号重传幂等）。 |
 | `GET` | `/api/v1/photos?device_id=…&limit=12` | 照片列表（新的在前，`limit` 1–200），供页面画廊渲染缩略图与删除按钮。 |
 | `GET` | `/api/v1/photos/{id}` | 取一张照片的 JPEG 字节（画廊 `<img src>` 用它）；不存在 404，元数据在而文件丢失 410。 |
-| `DELETE` | `/api/v1/photos/{id}` | 删除一张照片（先删库行再删文件，返回 `file_deleted`）；重复删除 404。 |
+| `GET` | `/api/v1/photos/{id}/verify` | 完整性核验：重读磁盘、重算 SHA-256 与入库值比对。返回 `code`=`OK`/`MISMATCH`/`BACKFILLED`（历史照片首次补算）/`PURGED`/`FILE_MISSING`；校验失败也返回 200，结论在 `ok`。 |
+| `DELETE` | `/api/v1/photos/{id}` | 删除一张照片（先删库行再删文件，返回 `file_deleted`）；重复删除 404。删完往 `photo_deletions` 写一行台账（`reason=manual`，带发起方 IP / UA）。 |
+| `GET` | `/api/v1/photos/deletions?device_id=…&photo_id=…&reason=manual\|retention&limit=50` | 照片去向台账（只读、新的在前，`limit` 1–200）：回答「这张照片是什么时候、被谁、以什么理由消失的」。路由必须声明在 `/photos/{id}` 之前，否则 `deletions` 会被 `{photo_id}` 吃掉。 |
 | `POST` | `/api/v1/photos/cleanup` | 手动触发一次**隐私保留清理**：删掉超过 `SENSOR_PHOTO_RETENTION_DAYS` 天的照片（库行 + 磁盘 JPEG），但每台设备至少保留最近 `SENSOR_PHOTO_MIN_KEEP` 张；列表 / 取图 / health / 上传成功时本来就会惰性清理一次。 |
+| `GET` | `/api/v1/photo-timer?device_id=…` | 定时轮拍配置与批次进度（`enabled`/`interval_s`/`batch_limit`/`shot_count`/`skipped_count`/`next_due_in_s`/`stop_reason`/`config_tag`）；未配置返回 200 + `exists=false`，页面不必区分 404。 |
+| `POST` | `/api/v1/photo-timer` | 启用/改配置：`interval_s` 60–86400、`batch_limit` 1–1000、`ttl_s` 30–600（默认 120）、可选 `retention_days` 1–365。同配置重复提交返回 200 + `duplicate=true` 且**不清零进度**；任一参数变了就按新 `config_tag` 重开一批（`shot_count` 归零）。权限与手动拍照共用 `capture.request`。 |
+| `POST` | `/api/v1/photo-timer/stop` | 停止定时轮拍（只影响后续拍次，已下发的任务仍会执行完）。幂等：`stopped` 只在真的从运行中转停时为 `true`，停止原因写 `stopped`。 |
 | `POST` | `/api/v1/live?device_id=…&ts_ms=…&w=…&h=…` | 板端直播推一帧 JPEG（body 即图片字节）：校验 `device_id` / SOI 魔数 / 512 KiB 上限，**只写内存**（不落盘、不入库、不建任务），成功 201 + 全局单调 `seq`。 |
 | `GET` | `/api/v1/live?device_id=…` | 直播状态：`active`（超过 `SENSOR_LIVE_TIMEOUT_S`，默认 5 s 无新帧即 false）/ `seq` / `age_ms` / 分辨率 / 字节数 / 时间戳 / `devices[]`；从未推流的设备返回 200 + `active=false`。 |
 | `GET` | `/api/v1/live/frame?device_id=…` | 最新一帧 JPEG（页面 `<img src>` 用它；`Cache-Control: no-store`）；从未推流 404。 |

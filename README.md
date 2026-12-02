@@ -80,7 +80,9 @@ data_capture_sim/
     ├── ai_agent_work_log.md
     ├── manual_capture_task.md
     ├── realtime_photo_capture.md
+    ├── capture_permission_design.md
     ├── camera_live_stream.md
+    ├── live_button_heap_fix.md
     ├── loop_trigger_callback.md
     └── …（崩溃修复、上传修复等工作记录）
 ```
@@ -376,8 +378,13 @@ stand,1767123456789,0.02,-0.15,9.81
 | `GET` | `/api/v1/tasks/next?device_id=…` | 板端领取任务 |
 | `POST` | `/api/v1/photos` | 板端上传照片（body = JPEG 字节） |
 | `GET` | `/api/v1/photos/{id}` | 取照片 |
-| `DELETE` | `/api/v1/photos/{id}` | 彻底删除照片（库行 + 文件同时删，含失效历史行） |
+| `GET` | `/api/v1/photos/{id}/verify` | 完整性核验：重读磁盘 JPEG、重算 SHA-256 与入库指纹比对（`OK`/`MISMATCH`/`BACKFILLED`/`PURGED`/`FILE_MISSING`） |
+| `DELETE` | `/api/v1/photos/{id}` | 彻底删除照片（库行 + 文件同时删，含失效历史行）；删完写去向台账 |
 | `POST` | `/api/v1/photos/cleanup` | 手动触发一次照片保留期清理（**隐私**：超期照片删 JPEG，库行转失效历史） |
+| `GET` | `/api/v1/photos/deletions?device_id=…&reason=manual\|retention&limit=50` | 照片去向台账：每次「照片消失」一行，含理由、发起方 IP、删前是否已是墓碑 |
+| `GET` | `/api/v1/photo-timer?device_id=…` | 定时轮拍配置与当前批次进度（未配置也返回 `exists=false` 的骨架） |
+| `POST` | `/api/v1/photo-timer` | 启用/改配置定时轮拍（`interval_s` 60–86400、`batch_limit` 1–1000、`ttl_s` 30–600、可选 `retention_days`；同配置重复提交返回 `duplicate` 且不清零进度） |
+| `POST` | `/api/v1/photo-timer/stop` | 停止定时轮拍（幂等：`stopped` 只在真的从运行中转停时为 `true`） |
 | `POST` | `/api/v1/agent/chat` | AI Agent：一句中文 → 意图 → 受限工具 |
 | `POST` | `/api/v1/agent/clarify` | 回答 AI 的反问（选完候选意图继续执行） |
 | `POST` | `/api/v1/agent/cancel` | 按 Agent `request_id` 取消仍在等待设备回执的请求 |
@@ -397,12 +404,25 @@ stand,1767123456789,0.02,-0.15,9.81
 > 完整接口文档（含闭环事件、直播推流、控制状态等）见 `PROJECT_STRUCTURE.md`。
 >
 > **照片隐私保留**：照片默认只保留 7 天（`SENSOR_PHOTO_RETENTION_DAYS`，设 `0` 关闭），
-> 且每台设备至少保留最近 10 张（`SENSOR_PHOTO_MIN_KEEP`）；超期照片在列表 / 取图 /
-> health / 上传成功时惰性清理，**磁盘 JPEG 删除、库行转失效墓碑**（`purged_at`），
-> 画廊里显示灰色「已失效」卡片留历史，`POST /api/v1/photos/cleanup` 可立刻清一次。
-> 超过硬上限 30 天（`SENSOR_PHOTO_MAX_AGE_DAYS`）的照片无条件失效；服务端常驻线程每
-> 3600 秒（`SENSOR_PHOTO_CLEANUP_INTERVAL_S`）自动清一次，不开页面也会定时删。
+> 且每台设备至少保留最近 10 张（`SENSOR_PHOTO_MIN_KEEP`）——注意这两条是**与**的关系：
+> 只有当同设备已有 ≥10 张更新的照片时，超期的那张才会失效，所以照片很少时不会被自动清掉。
+> 超期照片在列表 / 取图 / health / 上传成功时惰性清理，**磁盘 JPEG 删除、库行转失效墓碑**
+> （`purged_at`），画廊里显示灰色「已自动清理」卡片，**元数据与 sha256 仍保留**，
+> `POST /api/v1/photos/cleanup` 可立刻清一次。拍照任务还可带 `retention_days`（1–365）：
+> 这一张按 `expires_at` 到期即失效，**不受**「至少保留 10 张」豁免。
+> 超过硬上限 30 天（`SENSOR_PHOTO_MAX_AGE_DAYS`）的照片**无条件**失效（不看张数）；服务端常驻
+> 线程每 3600 秒（`SENSOR_PHOTO_CLEANUP_INTERVAL_S`）自动清一次，不开页面也会定时删。
 > 失效行取图返回 404 `PURGED`，不再参与视觉推理/反馈与计数；只有 `DELETE` 才把历史行彻底抹掉。
+> 两类「照片消失」都会往 `photo_deletions` 台账追加一行（`GET /api/v1/photos/deletions` 可查），
+> 所以事后能分清「过期自动销毁」和「有人点了删除」。
+>
+> **定时轮拍**：`POST /api/v1/photo-timer` 让服务端每隔 `interval_s`（60 s–24 h）替这台设备
+> 建一条 `kind=camera` 任务，最多 `batch_limit` 张（1–1000），拍满自动停（`exhausted`）；
+> 也可以随时 `POST /api/v1/photo-timer/stop`。**固件完全不参与** —— 板端只是照常轮询领任务，
+> 所以断网/关机期间漏掉的拍次**不补拍**，只从当前时刻继续。定时任务用独立的
+> `source=web_timer` 排队，不会和「立即下发」（`web_manual`）互相顶掉；照片 `origin=web_timer`，
+> 画廊里能区分「人点的」和「定时拍的」。调度间隔由
+> `SENSOR_PHOTO_TIMER_TICK_S`（默认 2 秒）控制。
 
 ---
 
@@ -488,7 +508,11 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 | `SENSOR_HOST` | `0.0.0.0` | 监听地址 |
 | `SENSOR_PORT` | `8000` | 端口 |
 | `SENSOR_DB` | `server/data/upload.db` | SQLite 路径 |
-| `SENSOR_TOKEN` | 空（不鉴权） | 可选上传鉴权 |
+| `SENSOR_TOKEN` | 空（不鉴权） | 可选上传鉴权（设备侧） |
+| `SENSOR_AUTH_MODE` | `open` | 拍照权限模式：`open` 只记录不拦截；`token` 要求 Bearer |
+| `SENSOR_OPERATOR_TOKEN` | 空 | token 模式：可发起按需拍照的角色 Token |
+| `SENSOR_ADMIN_TOKEN` | 空 | token 模式：admin 角色（可拍照；删除权限预留，当前与 operator 同权） |
+| `SENSOR_VIEWER_TOKEN` | 空 | token 模式：只读，拍照返回 403 |
 | `SENSOR_PHOTO_DIR` | `server/photos` | 照片目录 |
 | `SENSOR_PHOTO_RETENTION_DAYS` | `7` | 照片保留天数（**隐私**：超期自动失效、JPEG 删除留历史；`0` = 关闭自动清理） |
 | `SENSOR_PHOTO_MIN_KEEP` | `10` | 每台设备至少保留的最近照片张数（即使全部超期也不删） |
@@ -497,7 +521,7 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 | `SENSOR_VOICE_DIR` | `server/data/voice` | 板端语音音频目录（`<request_id>.wav`） |
 | `VOICE_MODEL_DIR` | `server/models/vosk-model-small-cn-0.22` | 离线识别模型目录，换模型时指这里 |
 
-数据库共 14 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（板端多源观测：网络/时钟/惯性自检）、`context_conflicts`（证据冲突样例留档，带规则版本）、`reminder_prefs`（每台设备当前生效的提醒偏好）、`reminder_pref_versions`（配置逐版留档，只追加）、`reminder_feedback`（用户反馈流水，带版本变化）。
+数据库共 17 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`photo_deletions`（照片去向台账：每次删除/自动失效一行，只追加）、`capture_sessions`（一次按需拍照一行：请求人/权限/时间/状态/照片）、`capture_audit`（采集权限事件流水，只追加）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（板端多源观测：网络/时钟/惯性自检）、`context_conflicts`（证据冲突样例留档，带规则版本）、`reminder_prefs`（每台设备当前生效的提醒偏好）、`reminder_pref_versions`（配置逐版留档，只追加）、`reminder_feedback`（用户反馈流水，带版本变化）。
 
 ---
 
@@ -506,6 +530,7 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 ```bash
 python server/test_receive.py      # 单元自测（校验/入库/查询/任务全流程）
 python server/test_photos.py       # 拍照链路自测
+python server/test_capture_permission.py  # 按需拍照权限/审计（39 项；open/token/agent/超时/遮挡/回填）
 python server/test_events.py       # 闭环事件自测（27 项）
 python server/test_agent.py        # AI Agent 自测（24 项；不需要 openai、不联网）
 python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克风，合成音频 + mock 识别）
@@ -515,7 +540,7 @@ python server/test_sources.py      # 多源状态区分（18 项；四态判据 
 python server/test_context.py      # 交互上下文（18 项；三层对照 + 冲突规则 + 留档，不需要 torch）
 python server/test_reminders.py    # 提醒与纠错（18 项；偏好 + 五种反馈 + 回退 + 前后对照，不需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（211 项；可选，无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（213 项；可选，无浏览器则 SKIP）
 python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
@@ -530,12 +555,15 @@ python server/e2e_live_check.py    # 直播自检
 - **代码结构、Git 流程、CI 说明** → `PROJECT_STRUCTURE.md`
 - **按需采集 + Web/三维视图** → `docs/manual_capture_task.md`
 - **实时拍照** → `docs/realtime_photo_capture.md`
+- **按需拍照权限 / 采集审计（第 7 周补齐）** → `docs/capture_permission_design.md`
 - **摄像头直播** → `docs/camera_live_stream.md`
+- **长按 Button A 没反应（8 KB 推流栈 / 内部 RAM 耗尽）** → `docs/live_button_heap_fix.md`
 - **闭环事件** → `docs/loop_trigger_callback.md`
 - **AI Agent（需求 · 修复 · 验证记录）** → `docs/ai_agent_work_log.md`
 - **语音任务助手（入口 · 状态 · 取消 · 验收）** → `docs/voice_assistant_ui.md`
 - **无 API Key 语音流程与麦克风权限排查** → `docs/local_no_key_voice.md`
 - **视觉推理与反馈闭环（第 8 周：遮挡/可用性判别 · 拒识 · 人工纠正 · 高分误判）** → `docs/vision_week8.md`
+- **视觉模型现状与升级方案（真实数据 · 微调 · 主动学习 · 结构化反馈）** → `docs/vision_model_upgrade_plan.md`
 - **视觉事件 → 主动询问（第 9 周：登记 · 去重 · 冷却 · 确认重拍 · 忽略）** → `docs/vision_week9.md`
 - **中期完整任务测试（原始记录 53 条 + 归因清单）** → `docs/midterm_full_task_test.md`
 - **多源状态区分（第 10 周：未尝试 · 失败 · 成功 · 陈旧 · 数据年龄 · 板端观测）** → `docs/multi_source_week10.md`
