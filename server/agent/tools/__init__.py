@@ -14,7 +14,7 @@ from .query_history import QueryHistoryTool, QueryLatestTool, QueryDevicesTool, 
 from .capture import StartCaptureTool
 from .photo import TakePhotoTool
 from .task import QueryTasksTool, PausePeriodicTool, ResumePeriodicTool
-from .events import QueryEventsTool
+from .events import QueryEventsTool, RespondInquiryTool
 from .context import QueryContextTool
 
 __all__ = [
@@ -31,5 +31,6 @@ __all__ = [
     "PausePeriodicTool",
     "ResumePeriodicTool",
     "QueryEventsTool",
+    "RespondInquiryTool",
     "QueryContextTool",
 ]

@@ -4243,6 +4243,33 @@ def vision_inquiries(request: Request):
     )
 
 
+def latest_vision_inquiry(device_id=None):
+    """最新一条未终态视觉询问（events 视图）；没有则返回 None。
+
+    这是第 9 周语音协同的唯一判据：Agent 只有在「确实有一条在等人回答的
+    询问」时，才允许把「好 / 确认」解释成 confirm——否则一句「好，查一下
+    昨天的数据」会被当成确认重拍。板端 15 s 轮询也走这里，两处口径一致。
+
+    先惰性过期再取：一条早就过了 TTL 的询问不该继续挡着新一轮提问。
+    """
+    conn = _connect()
+    try:
+        _expire_stale_events(conn, device_id or None)
+        sql = ("SELECT * FROM events WHERE kind IN (%s)"
+               " AND status IN ('pending','ack')"
+               % ",".join("?" * len(VISION_INQUIRY_KINDS)))
+        args = list(VISION_INQUIRY_KINDS)
+        if device_id:
+            sql += " AND device_id=?"
+            args.append(device_id)
+        sql += " ORDER BY created_at DESC LIMIT 1"
+        row = conn.execute(sql, args).fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    return _event_view(row) if row is not None else None
+
+
 @app.get("/api/v1/vision/summary")
 def vision_summary(request: Request):
     """四类样例计数 + 混淆矩阵 + 高分误判率 —— 第 8 周结论就出在这里。"""
@@ -7186,63 +7213,52 @@ def list_reminder_feedback(request: Request):
     })
 
 
-@app.post("/api/v1/reminders/feedback")
-async def reminder_feedback(request: Request):
-    """五种有限反馈：确认 / 纠正 / 忽略 / 稍后 / 恢复默认。
+def _reminder_feedback_apply(device_id, action, request_id=None,
+                             corrected_label=None, snooze_s=None,
+                             note=None, by="web", principal=None):
+    """执行一次提醒反馈；返回 (http_status, payload)。
 
-    body: {device_id, action, request_id?, corrected_label?, snooze_s?, note?, by?}
+    第 12 周的反馈状态机只有这一份实现：Web 端点与第 9 周的 Agent 工具
+    （respond_inquiry）都调它，避免「网页点确认」和「语音说确认」在冷却翻倍、
+    静默、重拍任务这些副作用上慢慢分叉。校验也放在这里——两个入口的入参形状
+    一致（都是 JSON 字段），端点再校验一遍只会让两份规则迟早不一致。
 
-    每种动作对「后续提醒」的影响是写死的，不是模型现场发挥：
-
-      confirm       提醒收口 completed + 建重拍任务；不改偏好
-      correct       提醒收口 completed + 写人工纠正 + 该类型静默 REMINDER_QUIET_S
-      ignore        提醒收口 cancelled + 该设备冷却翻倍（上限 3600 s）
-      later         提醒转 ack（不终态）+ 全局静默 snooze_s，有效期顺延
-      reset_default 偏好整体回默认（写新版本），不动任何提醒
-
-    只有 vision_* 询问能收这五种动作：板端按键事件的语义仍由 /events/respond 承担，
-    两套闭环刻意不混。
+    payload 就是响应体；端点只负责包成 JSONResponse，工具直接读字段。
     """
-    payload, bad = await _read_json_limited(request)
-    if bad is not None:
-        return bad
-    device_id = str(payload.get("device_id") or "").strip()
+    device_id = str(device_id or "").strip()
     if not device_id or len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
-        return JSONResponse(status_code=400, content={
-            "code": "INVALID", "ok": False, "error": "missing or invalid 'device_id'"})
-    action = str(payload.get("action") or "").strip().lower()
+        return 400, {"code": "INVALID", "ok": False,
+                     "error": "missing or invalid 'device_id'"}
+    action = str(action or "").strip().lower()
     if action not in REMINDER_ACTIONS:
-        return JSONResponse(status_code=400, content={
-            "code": "INVALID", "ok": False,
-            "error": f"'action' must be one of {list(REMINDER_ACTIONS)}"})
-    by = str(payload.get("by") or "web").strip().lower()
-    if by not in ("device", "web"):
+        return 400, {"code": "INVALID", "ok": False,
+                     "error": f"'action' must be one of {list(REMINDER_ACTIONS)}"}
+    # agent = 语音/Agent 入口：审计上必须和 device/web 分开，
+    # 否则事后查不出「这次确认是人点的网页，还是说出来的」。
+    by = str(by or "web").strip().lower()
+    if by not in ("device", "web", "agent"):
         by = "web"
-    note = payload.get("note")
     note = note.strip()[:EVENT_MAX_NOTE_LEN] if isinstance(note, str) else None
 
     corrected = None
     if action == "correct":
-        corrected = str(payload.get("corrected_label") or "").strip()
+        corrected = str(corrected_label or "").strip()
         if corrected not in VISION_LABEL_CN:
-            return JSONResponse(status_code=400, content={
-                "code": "INVALID", "ok": False,
-                "error": f"corrected_label 必须是 {list(VISION_LABEL_CN)}"})
-    snooze_s = REMINDER_SNOOZE_S
-    if action == "later" and payload.get("snooze_s") is not None:
-        v = payload["snooze_s"]
+            return 400, {"code": "INVALID", "ok": False,
+                         "error": f"corrected_label 必须是 {list(VISION_LABEL_CN)}"}
+    snooze = REMINDER_SNOOZE_S
+    if action == "later" and snooze_s is not None:
+        v = snooze_s
         if isinstance(v, bool) or not isinstance(v, (int, float)) \
                 or not 1.0 <= float(v) <= REMINDER_SNOOZE_MAX_S:
-            return JSONResponse(status_code=400, content={
-                "code": "INVALID", "ok": False,
-                "error": f"'snooze_s' must be within [1, {REMINDER_SNOOZE_MAX_S}]"})
-        snooze_s = float(v)
+            return 400, {"code": "INVALID", "ok": False,
+                         "error": f"'snooze_s' must be within [1, {REMINDER_SNOOZE_MAX_S}]"}
+        snooze = float(v)
 
-    request_id = str(payload.get("request_id") or "").strip()
+    request_id = str(request_id or "").strip()
     if action != "reset_default" and not request_id:
-        return JSONResponse(status_code=400, content={
-            "code": "INVALID", "ok": False,
-            "error": f"action '{action}' requires 'request_id'"})
+        return 400, {"code": "INVALID", "ok": False,
+                     "error": f"action '{action}' requires 'request_id'"}
 
     now = time.time()
     conn = _connect()
@@ -7264,21 +7280,21 @@ async def reminder_feedback(request: Request):
                                (request_id,)).fetchone()
             if row is None or row["device_id"] != device_id:
                 conn.commit()
-                return JSONResponse(status_code=404, content={
+                return 404, {
                     "code": "NOT_FOUND", "ok": False,
-                    "error": f"unknown request_id '{request_id}'"})
+                    "error": f"unknown request_id '{request_id}'"}
             kind = str(row["kind"] or "")
             if not kind.startswith(VISION_INQUIRY_PREFIX):
                 conn.commit()
-                return JSONResponse(status_code=400, content={
+                return 400, {
                     "code": "INVALID", "ok": False,
-                    "error": "只对主动提醒（vision_*）生效；按键事件请用 /events/respond"})
+                    "error": "只对主动提醒（vision_*）生效；按键事件请用 /events/respond"}
             if row["status"] in EVENT_TERMINAL_STATES:
                 conn.commit()
-                return JSONResponse(status_code=409, content={
+                return 409, {
                     "code": "CONFLICT", "ok": False,
                     "error": f"提醒已经是 '{row['status']}'，不能再收反馈",
-                    "event": _event_view(row)})
+                    "event": _event_view(row)}
             kind_cn = EVENT_KIND_CN.get(kind, kind)
             if action == "confirm":
                 target = EVENT_STATUS_COMPLETED
@@ -7317,10 +7333,10 @@ async def reminder_feedback(request: Request):
                 reason = f"用户忽略「{kind_cn}」，冷却翻倍"
             else:                                   # later
                 target = EVENT_STATUS_ACK
-                cfg["snooze_until"] = now + snooze_s
-                detail = (f"稍后处理：{_fmt_age(snooze_s)}内不再提醒，"
+                cfg["snooze_until"] = now + snooze
+                detail = (f"稍后处理：{_fmt_age(snooze)}内不再提醒，"
                           "这条提醒保持未收口，有效期顺延。")
-                reason = f"用户选择稍后 {_fmt_age(snooze_s)}"
+                reason = f"用户选择稍后 {_fmt_age(snooze)}"
 
         changed = cfg != prefs["config"]
         if changed:
@@ -7333,7 +7349,7 @@ async def reminder_feedback(request: Request):
             terminal = target in EVENT_TERMINAL_STATES
             expires = row["expires_at"]
             if action == "later":
-                expires = now + snooze_s + float(cfg["ttl_s"])
+                expires = now + snooze + float(cfg["ttl_s"])
             conn.execute(
                 "UPDATE events SET status=?, responded_at=?, response=?,"
                 " responded_by=?, closed_at=?, expires_at=?,"
@@ -7344,7 +7360,7 @@ async def reminder_feedback(request: Request):
         if corrected:
             correction["corrected_label"] = corrected
         if action == "later":
-            correction["snooze_s"] = snooze_s
+            correction["snooze_s"] = snooze
         if vision_note:
             correction["vision_note"] = vision_note
         conn.execute(
@@ -7361,9 +7377,9 @@ async def reminder_feedback(request: Request):
             if row is not None else None
     except sqlite3.Error as e:
         conn.rollback()
-        return JSONResponse(status_code=500, content={
+        return 500, {
             "code": "DB_ERROR", "ok": False,
-            "error": f"record reminder feedback failed: {e}"})
+            "error": f"record reminder feedback failed: {e}"}
     finally:
         conn.close()
 
@@ -7371,8 +7387,7 @@ async def reminder_feedback(request: Request):
     recapture, recapture_error = None, None
     if action == "confirm":
         try:
-            trow = _create_recapture_task(
-                device_id, capture_svc.resolve_principal(request))
+            trow = _create_recapture_task(device_id, principal)
             recapture = _task_view(trow)
             conn = _connect()
             try:
@@ -7386,7 +7401,7 @@ async def reminder_feedback(request: Request):
             recapture_error = str(e)
             print(f"[sensor-server] reminder: 确认后建重拍任务失败: {e}")
 
-    return JSONResponse(status_code=200, content={
+    return 200, {
         "code": "OK", "ok": True,
         "device_id": device_id, "feedback_id": fb_id,
         "action": action, "action_cn": REMINDER_ACTION_CN[action],
@@ -7397,7 +7412,41 @@ async def reminder_feedback(request: Request):
         "event": event,
         "recapture_task": recapture,
         "recapture_error": recapture_error,
-    })
+    }
+
+
+@app.post("/api/v1/reminders/feedback")
+async def reminder_feedback(request: Request):
+    """五种有限反馈：确认 / 纠正 / 忽略 / 稍后 / 恢复默认。
+
+    body: {device_id, action, request_id?, corrected_label?, snooze_s?, note?, by?}
+
+    每种动作对「后续提醒」的影响是写死的，不是模型现场发挥：
+
+      confirm       提醒收口 completed + 建重拍任务；不改偏好
+      correct       提醒收口 completed + 写人工纠正 + 该类型静默 REMINDER_QUIET_S
+      ignore        提醒收口 cancelled + 该设备冷却翻倍（上限 3600 s）
+      later         提醒转 ack（不终态）+ 全局静默 snooze_s，有效期顺延
+      reset_default 偏好整体回默认（写新版本），不动任何提醒
+
+    只有 vision_* 询问能收这五种动作：板端按键事件的语义仍由 /events/respond
+    承担，两套闭环刻意不混。
+
+    状态机与校验都在 _reminder_feedback_apply 里，与 Agent 工具共用。
+    """
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    status, content = _reminder_feedback_apply(
+        payload.get("device_id"), payload.get("action"),
+        request_id=payload.get("request_id"),
+        corrected_label=payload.get("corrected_label"),
+        snooze_s=payload.get("snooze_s"),
+        note=payload.get("note"),
+        by=payload.get("by") or "web",
+        principal=capture_svc.resolve_principal(request),
+    )
+    return JSONResponse(status_code=status, content=content)
 
 
 @app.get("/api/v1/reminders/compare")

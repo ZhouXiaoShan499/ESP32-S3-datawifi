@@ -17,6 +17,9 @@ SYSTEM_PROMPT = """你是 ESP32-S3-EYE 智能数据采集助手，运行在 IMU 
 - 如果参数不完整或存在歧义，要标记 ambiguous=true 并提供追问选项
 - 设备ID 必须在授权白名单内：{allowed_devices}
 - 对敏感操作（采集、暂停等），如果参数里 device_id 缺失但在上下文中存在唯一设备，可补齐
+- **只有上下文明确写了「当前有待回应的视觉询问」时，才允许输出 respond_inquiry**。
+  没有这条上下文时，「好」「可以」「确认」一律不得当作回应询问——用户多半是在
+  回答别的问题或想查数据。宁可不执行，也不能误触发一次重拍。
 
 ## 支持的意图（intent）
 
@@ -33,6 +36,7 @@ SYSTEM_PROMPT = """你是 ESP32-S3-EYE 智能数据采集助手，运行在 IMU 
 | query_events | 查询闭环事件 | "事件列表"、"有没有待处理的事件" |
 | query_health | 查询系统健康状态 | "系统状态"、"健康检查" |
 | query_context | 按多源证据解释设备状况并列出待确认/冲突 | "为什么没有数据"、"现在什么情况"、"凭什么这么判" |
+| respond_inquiry | 回应视觉主动询问（仅当上下文有未终态询问） | "确认重拍"、"忽略"、"稍后再拍" |
 
 ## 参数说明
 
@@ -64,6 +68,10 @@ query_tasks / query_events / query_devices / query_health:
 
 query_context:
   device_id: 设备ID（必填；上下文里有唯一设备时可补齐）
+
+respond_inquiry:
+  action: confirm（确认并重拍）/ ignore（忽略）/ later（稍后）
+  request_id: 询问编号（可选；上下文里的待回应询问会给出）
 
 ## 输出格式（必须严格 JSON）
 
@@ -162,6 +170,20 @@ def build_user_message(user_input, context=None):
         if context.get("last_task_request_id"):
             ctx_parts.append(
                 f"上一次设备任务 request_id: {context['last_task_request_id']}")
+        # 第 9 周：把「有没有在等人回答的视觉询问」显式写进上下文。
+        # 没有这一行，模型只能凭常识猜「好」是不是确认；有了它，判据是事实。
+        pending = context.get("pending_inquiry")
+        if pending:
+            ctx_parts.append(
+                "当前有待回应的视觉询问: "
+                f"{pending.get('kind_cn') or pending.get('kind')}"
+                f"（request_id={pending.get('request_id')}，"
+                f"设备 {pending.get('device_id')}，"
+                f"约 {pending.get('ago') or '刚刚'}产生）。"
+                "用户这句话很可能是在回答它；若语义确实是确认/忽略/稍后，"
+                "输出 respond_inquiry 并带上对应 action 与 request_id。")
+        else:
+            ctx_parts.append("当前没有待回应的视觉询问。禁止输出 respond_inquiry。")
         if ctx_parts:
             parts.append("## 上下文\n" + "\n".join(ctx_parts))
 

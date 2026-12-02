@@ -5498,6 +5498,17 @@ async function refreshBoardVoiceStatus() {
   }
 }
 
+/** 有未终态视觉询问时，语音回答要立刻生效（第 9 周协同）。
+ *  说「确认重拍」本来就该等价于点按钮，不该再要求人回网页按发送。 */
+async function boardVoiceHasPendingInquiry() {
+  try {
+    const data = await apiGet('/api/v1/vision/inquiries?active=1&limit=1');
+    return !!(data && Number(data.count) > 0);
+  } catch (e) {
+    return false;   // 查询失败按「没有询问」处理：宁可不自动发，也不误执行
+  }
+}
+
 /** 处理一条新记录：填入输入框；勾选自动发送且空闲时直接执行 */
 function boardVoiceHandleNote(note) {
   boardVoiceRenderNote(note);
@@ -5505,15 +5516,26 @@ function boardVoiceHandleNote(note) {
     if ($.voiceInput) $.voiceInput.value = note.text;
     voiceLog('板端识别', note.text, note.request_id);
     boardVoiceSetLine('识别完成：' + note.text);
-    if ($.boardVoiceAutoSend && $.boardVoiceAutoSend.checked &&
-        !VOICE.busy && !VOICE.stopping && !VOICE.listening) {
+    const canSend = !VOICE.busy && !VOICE.stopping && !VOICE.listening;
+    if ($.boardVoiceAutoSend && $.boardVoiceAutoSend.checked && canSend) {
       voiceSubmit(note.text, { inputSource: '板端麦克风' });
-    } else if (VOICE.busy) {
+      return;
+    }
+    if (VOICE.busy) {
       voiceSetStage('板端识别完成', 'ok',
         '识别文字已填入输入框；当前任务还在执行，完成后可手动发送。');
       boardVoiceSetLine('已填入输入框（当前任务执行中，未自动发送）');
     } else {
       voiceSetStage('板端识别完成', 'ok', '识别文字已填入输入框，点击“发送任务”。');
+    }
+    // 未勾选自动发送时，只在「确实有询问在等人回答」这一种情况下自动提交：
+    // 这句语音大概率就是在回答那个提问。没有询问时保持原样，等人确认。
+    if (canSend) {
+      boardVoiceHasPendingInquiry().then((pending) => {
+        if (!pending || VOICE.busy || VOICE.stopping || VOICE.listening) return;
+        boardVoiceSetLine('有待回应的视觉询问，已自动提交这句回答');
+        voiceSubmit(note.text, { inputSource: '板端麦克风（回答视觉询问）' });
+      });
     }
   } else {
     const why = note.error || note.status || 'unknown';

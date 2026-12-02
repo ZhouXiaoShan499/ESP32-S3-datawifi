@@ -9,7 +9,7 @@ from .tools.query_history import (
 from .tools.capture import StartCaptureTool
 from .tools.photo import TakePhotoTool
 from .tools.task import QueryTasksTool, PausePeriodicTool, ResumePeriodicTool
-from .tools.events import QueryEventsTool
+from .tools.events import QueryEventsTool, RespondInquiryTool
 from .tools.context import QueryContextTool
 
 logger = logging.getLogger("agent.router")
@@ -26,11 +26,15 @@ INTENT_TOOL_MAP: Dict[str, Any] = {
     "pause_periodic": PausePeriodicTool,
     "resume_periodic": ResumePeriodicTool,
     "query_events": QueryEventsTool,
+    "respond_inquiry": RespondInquiryTool,
     "query_context": QueryContextTool,
 }
 
 MUTATING_INTENTS = {
     "start_capture", "take_photo", "pause_periodic", "resume_periodic",
+    # respond_inquiry 的 confirm 会真的下发一次拍照任务，属于有副作用动作；
+    # 置信度不足时必须先追问，不能凭一句含糊的「嗯」就重拍。
+    "respond_inquiry",
 }
 
 

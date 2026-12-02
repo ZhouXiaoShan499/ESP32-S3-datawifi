@@ -124,6 +124,25 @@ class NLUParser:
                 "clarification_options": options or [],
             }
 
+        # 第 9 周：只有「确实有一条未终态视觉询问」时，才把「好 / 确认」这类
+        # 短句当成回应；否则「好，查一下昨天的数据」会被判成确认重拍。
+        # 判据由 api.py 在解析前查库后放进 context["pending_inquiry"]。
+        if context.get("pending_inquiry"):
+            looks_like_query = any(w in t for w in (
+                "数据", "查询", "查一下", "看看", "任务", "历史", "状态", "多少", "列表"))
+            if any(w in t for w in ("忽略", "不用", "算了", "别拍", "不要拍")):
+                return out("respond_inquiry", 0.9, {"action": "ignore"})
+            if any(w in t for w in ("稍后", "等会", "等一下", "待会", "过会")):
+                return out("respond_inquiry", 0.88, {"action": "later"})
+            if not looks_like_query:
+                explicit = any(w in t for w in (
+                    "确认重拍", "确认并重拍", "重拍一张", "再拍一张", "再拍一次",
+                    "重新拍", "拍一张新的"))
+                short_confirm = len(t) <= 8 and any(w in t for w in (
+                    "确认", "重拍", "可以", "好的", "好", "行", "是的", "对", "嗯"))
+                if explicit or short_confirm:
+                    return out("respond_inquiry", 0.9, {"action": "confirm"})
+
         followups = ("再查一次", "再查一遍", "再看一次", "重新查询", "重复查询")
         if any(w in t for w in followups):
             last_intent = context.get("last_intent")

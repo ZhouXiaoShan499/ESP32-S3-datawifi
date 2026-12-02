@@ -242,6 +242,38 @@ async def agent_chat(request: Request):
         if req.device_id:
             sess["last_device_id"] = req.device_id
 
+    # 第 9 周：解析前先查一次「此刻有没有在等人回答的视觉询问」。
+    # 这个字段是防误触的判据——关键词回退只在它为真时才认「好/确认」，
+    # LLM 提示词也据此禁止凭空输出 respond_inquiry。查询放在锁外：
+    # 它要读库并做惰性过期，不该占着会话锁。
+    try:
+        from . import _import_main
+        probe_did = sess.get("last_device_id") or req.device_id or None
+        inquiry = _import_main().latest_vision_inquiry(probe_did)
+        pending_view = None
+        if inquiry:
+            created = inquiry.get("created_at") or 0
+            delta = max(0, int(time.time() - created)) if created else 0
+            ago = (f"{delta} 秒前" if delta < 60
+                   else f"{delta // 60} 分钟前" if delta < 3600
+                   else f"{delta // 3600} 小时前")
+            pending_view = {
+                "request_id": inquiry.get("request_id"),
+                "kind": inquiry.get("kind"),
+                "kind_cn": inquiry.get("kind_cn"),
+                "device_id": inquiry.get("device_id"),
+                "ago": ago,
+            }
+        with _lock:
+            sess["pending_inquiry"] = pending_view
+            _sessions[req.session_id] = sess
+    except Exception as exc:                      # noqa: BLE001
+        # 查不到询问不等于没有询问，但绝不能因此让整轮对话 500：
+        # 退化成「没有待回应询问」，最坏结果是要求用户说得更明确。
+        logger.warning("pending inquiry probe failed: %s", exc)
+        with _lock:
+            sess["pending_inquiry"] = None
+
     # NLU 解析与路由执行都改到工作线程里跑 —— 这两步都是**同步阻塞**调用：
     #   - nlu.parse() 同步调 LLM（超时 30s，见 config.AGENT_CONFIG[...]["timeout_s"]）；
     #   - router_.route() 里各工具要同步轮询设备证据，全是 time.sleep 死等

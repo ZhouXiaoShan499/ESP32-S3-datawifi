@@ -193,6 +193,35 @@
 #define LOOP_RESPOND_BUTTON      BSP_BUTTON_4
 #define LOOP_RESPOND_LONG_MS     2000     /* 长按 = 取消（与 Button A/B 的单击/长按惯例一致） */
 
+/* ----------------------------------------------------------------
+ * 视觉主动询问（第 9 周）config
+ *
+ * 服务端判出画面问题时登记一条 vision_* 事件等人回答。板子不在网页前也得
+ * 知道「系统在问我」，并且能用实体键回答——这是「语音 + 视觉 + 实体」三合一
+ * 里实体那一半。
+ *
+ *   inquiry_task（独立任务）每 15 s 拉一次 /vision/inquiries?active=1&limit=1
+ *     → 有：屏幕第 188 行显示 "ASK:遮挡 3f2a"，绿灯慢闪两下
+ *     → 无：清掉提示，恢复原来的闭环/状态显示
+ *   Button D 单击 = 确认重拍（POST /events/respond action=confirm）
+ *   Button D 长按 = 忽略（action=cancel）
+ *
+ * 为什么独立任务而不是塞进 task_poll_task：后者的 3 s 节拍是「领采集任务」的
+ * 生命线，多一个 15 s 的 HTTP 会拖慢它；而且询问与采集在语义上互不相关。
+ * 按键回调仍只置标志——iot_button 的任务栈很小，绝不能在那里发请求。
+ * ---------------------------------------------------------------- */
+#define INQUIRY_API_PATH         "/api/v1/vision/inquiries"
+#define INQUIRY_POLL_INTERVAL_MS 15000
+#define INQUIRY_TASK_STACK       4096
+#define INQUIRY_TASK_PRIO        2        /* 低于 loop_task(3)：询问不该抢闭环的时序 */
+#define INQUIRY_RESP_BUF_LEN     1024
+#define INQUIRY_TEXT_LEN         40
+/* 闪烁字节高位置 1 = 慢闪：低 7 位仍是次数。用它把「有询问」与闭环的
+ * 1/2/3/4 次快闪区分开，不必再造一个队列或第二个 LED 状态机。 */
+#define LOOP_BLINK_SLOW_FLAG     0x80
+#define LOOP_BLINK_SLOW_ON_MS    500
+#define LOOP_BLINK_SLOW_OFF_MS   500
+
 /* 实时拍照任务（kind=camera）config。
  * Web 点「拍一张照片」→ 建 camera 任务 → 本板拍一帧 JPEG → POST /api/v1/photos，
  * 服务端在同一事务里存图并把任务置 completed。不占用采样器、不暂停周期上报。 */
@@ -629,6 +658,19 @@ static volatile int64_t s_loop_deadline_ms = 0;
 static volatile int64_t s_loop_done_at_ms = 0;
 static QueueHandle_t s_led_blink_queue = NULL;    /* 元素 uint8_t：还要闪几下 */
 
+/* ----------------------------------------------------------------
+ * 视觉主动询问状态（第 9 周）
+ *
+ * 与闭环共用同一把 s_state_mutex：refresh_ui 会在锁内一起读它们，
+ * 按键回调 / inquiry_task 也会改，分成两把锁只会多一个死锁机会。
+ * ---------------------------------------------------------------- */
+static volatile bool s_inquiry_active = false;      /* 屏幕是否有 ASK 提示 */
+static char     s_inquiry_text[INQUIRY_TEXT_LEN] = "";        /* "ASK:遮挡 3f2a" */
+static char     s_inquiry_request_id[LOOP_REQUEST_ID_LEN] = "";
+/* 按键回调只置标志，HTTP 由 inquiry_task 发 */
+static volatile bool s_inquiry_need_confirm = false;
+static volatile bool s_inquiry_need_ignore = false;
+
 /* WiFi event group */
 static EventGroupHandle_t s_wifi_event_group;
 static int s_retry_num;
@@ -1006,6 +1048,11 @@ static void refresh_ui(void)
                 snprintf(status_buf, sizeof(status_buf), "%s", s_stairs_display);
             } else if (s_stand_protocol_active) {
                 snprintf(status_buf, sizeof(status_buf), "%s", s_stand_display);
+            } else if (s_inquiry_active && s_inquiry_text[0]) {
+                /* 第 9 周：视觉询问优先于闭环与普通状态——这是「系统正在等人
+                 * 回答」，必须先看得见。五种动作协议运行时这一行仍归协议：
+                 * 那是用户主动开启的现场会话，进度被打断比晚几秒看到 ASK 更糟。 */
+                snprintf(status_buf, sizeof(status_buf), "%s", s_inquiry_text);
             } else if (s_loop_state != LOOP_IDLE && s_loop_status_text[0]) {
                 /* 闭环事件进行中：这一行让给闭环状态（LOOP:TRIG / WAIT / DONE…）。
                  * 优先于 s_status_text，是因为闭环状态是"用户刚刚按了按键"的直接
@@ -5301,11 +5348,17 @@ static void loop_led_task(void *arg)
         if (xQueueReceive(s_led_blink_queue, &times, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        for (uint8_t i = 0; i < times; i++) {
+        /* 高位 = 慢闪（视觉询问），低位 = 次数（闭环反馈）。
+         * 同一个队列、同一份节拍循环，不再造第二个 LED 状态机。 */
+        bool slow = (times & LOOP_BLINK_SLOW_FLAG) != 0;
+        uint8_t count = times & (uint8_t)~LOOP_BLINK_SLOW_FLAG;
+        uint32_t on_ms = slow ? LOOP_BLINK_SLOW_ON_MS : LOOP_BLINK_ON_MS;
+        uint32_t off_ms = slow ? LOOP_BLINK_SLOW_OFF_MS : LOOP_BLINK_OFF_MS;
+        for (uint8_t i = 0; i < count; i++) {
             loop_led_apply(true);
-            vTaskDelay(pdMS_TO_TICKS(LOOP_BLINK_ON_MS));
+            vTaskDelay(pdMS_TO_TICKS(on_ms));
             loop_led_apply(false);
-            vTaskDelay(pdMS_TO_TICKS(LOOP_BLINK_OFF_MS));
+            vTaskDelay(pdMS_TO_TICKS(off_ms));
         }
         loop_led_apply(LOOP_LED_REST_ON ? true : false);
         /* 两组反馈之间留空隙，避免连按事件时糊成一片看不出次数 */
@@ -5416,6 +5469,24 @@ static void loop_respond_button_cb(void *arg, void *data)
 {
     (void)arg; (void)data;
 
+    /* 第 9 周：屏幕上正显示 ASK 时，这一下是回答视觉询问（确认重拍），
+     * 不是闭环回应。判据与屏幕显示同源（s_inquiry_active），不会出现
+     * 「屏幕显示 ASK、按下去却回应了闭环」这种串台。 */
+    bool has_inquiry = false;
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        has_inquiry = s_inquiry_active && s_inquiry_request_id[0] != '\0';
+        if (has_inquiry) {
+            s_inquiry_need_confirm = true;
+            s_inquiry_need_ignore = false;
+        }
+        xSemaphoreGive(s_state_mutex);
+    }
+    if (has_inquiry) {
+        loop_led_flash(LOOP_BLINK_RESPOND);
+        ESP_LOGI(TAG, "[inquiry] Button D click -> confirm queued");
+        return;
+    }
+
     loop_state_t st = loop_snapshot(NULL, 0);
     if (st != LOOP_TRIGGERED && st != LOOP_WAITING_ACK) {
         ESP_LOGI(TAG, "[loop] respond ignored: nothing to respond to (state=%s)",
@@ -5435,6 +5506,22 @@ static void loop_respond_button_cb(void *arg, void *data)
 static void loop_respond_long_press_cb(void *arg, void *data)
 {
     (void)arg; (void)data;
+
+    /* 有视觉询问时长按 = 忽略（不重拍）；无询问时保持原来的闭环取消语义。 */
+    bool has_inquiry = false;
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        has_inquiry = s_inquiry_active && s_inquiry_request_id[0] != '\0';
+        if (has_inquiry) {
+            s_inquiry_need_ignore = true;
+            s_inquiry_need_confirm = false;
+        }
+        xSemaphoreGive(s_state_mutex);
+    }
+    if (has_inquiry) {
+        loop_led_flash(LOOP_BLINK_CANCEL);
+        ESP_LOGI(TAG, "[inquiry] Button D long press -> ignore queued");
+        return;
+    }
 
     loop_state_t st = loop_snapshot(NULL, 0);
     if (st != LOOP_TRIGGERED && st != LOOP_WAITING_ACK) {
@@ -5683,6 +5770,178 @@ static void loop_task(void *arg)
     }
 }
 
+/* ---------- 视觉询问：轮询 + 实体按键回答（第 9 周） ---------- */
+
+static const char *inquiry_kind_short(const char *kind)
+{
+    if (kind == NULL) {
+        return "异常";
+    }
+    if (strcmp(kind, "vision_blocked") == 0)  return "遮挡";
+    if (strcmp(kind, "vision_degraded") == 0) return "画面";
+    if (strcmp(kind, "vision_unknown") == 0)  return "未知";
+    if (strcmp(kind, "vision_low") == 0)      return "低分";
+    return "异常";
+}
+
+/* 更新提示并在状态变化时立刻重绘。text/rid 传 NULL = 当前没有询问。 */
+static void inquiry_set_state(bool active, const char *text, const char *rid)
+{
+    bool changed = false;
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        changed = (s_inquiry_active != active) ||
+                  (text != NULL && strcmp(s_inquiry_text, text) != 0);
+        s_inquiry_active = active;
+        snprintf(s_inquiry_text, sizeof(s_inquiry_text), "%s", text ? text : "");
+        snprintf(s_inquiry_request_id, sizeof(s_inquiry_request_id), "%s",
+                 rid ? rid : "");
+        if (!active) {
+            s_inquiry_need_confirm = false;
+            s_inquiry_need_ignore = false;
+        }
+        xSemaphoreGive(s_state_mutex);
+    }
+    if (changed) {
+        refresh_ui();
+    }
+}
+
+/* 拉一次未终态询问。返回 1=有（写入 out），0=确实没有，-1=请求/解析失败。
+ * 三态是必需的：网络失败时不能把已有的 ASK 清掉，否则「正在等人回答」
+ * 会在断网期间静默消失，人回来时根本不知道系统问过。 */
+static int inquiry_fetch(char *rid_out, size_t rid_len,
+                         char *text_out, size_t text_len)
+{
+    char base[192];
+    char url[288];
+
+    if (!server_api_url(base, sizeof(base), INQUIRY_API_PATH)) {
+        return -1;
+    }
+    snprintf(url, sizeof(url), "%s?device_id=%s&active=1&limit=1",
+             base, CONFIG_SENSOR_DEVICE_ID);
+
+    /* 响应缓冲优先 PSRAM：1 KB 放在任务栈里会挤掉 HTTP 客户端的余量 */
+    char *resp = heap_caps_malloc(INQUIRY_RESP_BUF_LEN,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (resp == NULL) {
+        resp = malloc(INQUIRY_RESP_BUF_LEN);
+    }
+    if (resp == NULL) {
+        ESP_LOGW(TAG, "[inquiry] no heap for response buffer");
+        return -1;
+    }
+
+    int result = -1;
+    if (http_get_text(url, resp, INQUIRY_RESP_BUF_LEN)) {
+        cJSON *root = cJSON_Parse(resp);
+        if (root != NULL) {
+            cJSON *arr = cJSON_GetObjectItem(root, "inquiries");
+            cJSON *first = cJSON_IsArray(arr) ? cJSON_GetArrayItem(arr, 0) : NULL;
+            if (first == NULL) {
+                result = 0;
+            } else {
+                cJSON *j_rid = cJSON_GetObjectItem(first, "request_id");
+                cJSON *j_kind = cJSON_GetObjectItem(first, "kind");
+                cJSON *j_status = cJSON_GetObjectItem(first, "status");
+                const char *rid = cJSON_IsString(j_rid) ? j_rid->valuestring : NULL;
+                const char *kind = cJSON_IsString(j_kind) ? j_kind->valuestring : NULL;
+                const char *status = cJSON_IsString(j_status) ? j_status->valuestring : NULL;
+                bool still_open = (status == NULL ||
+                                   strcmp(status, "pending") == 0 ||
+                                   strcmp(status, "ack") == 0);
+                if (rid != NULL && rid[0] != '\0' && still_open) {
+                    snprintf(rid_out, rid_len, "%s", rid);
+                    snprintf(text_out, text_len, "ASK:%s %.4s",
+                             inquiry_kind_short(kind), rid);
+                    result = 1;
+                } else {
+                    result = 0;
+                }
+            }
+            cJSON_Delete(root);
+        } else {
+            ESP_LOGW(TAG, "[inquiry] JSON parse failed");
+        }
+    }
+    free(resp);
+    return result;
+}
+
+/* 询问主循环：15 s 一跳。先处理按键回答（HTTP 在这里发），再拉最新询问。 */
+static void inquiry_task(void *arg)
+{
+    (void)arg;
+    char rid[LOOP_REQUEST_ID_LEN];
+    char text[INQUIRY_TEXT_LEN];
+    char prev_rid[LOOP_REQUEST_ID_LEN] = "";
+    bool showing = false;
+
+    ESP_LOGI(TAG, "[inquiry] task started: poll %d ms, D click=confirm,"
+                  " D long=ignore", INQUIRY_POLL_INTERVAL_MS);
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(INQUIRY_POLL_INTERVAL_MS));
+
+        /* 1) 按键置下的回答 —— 回调里只置标志，HTTP 只能在这里发 */
+        bool do_confirm = false, do_ignore = false;
+        char target[LOOP_REQUEST_ID_LEN] = "";
+        if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            do_confirm = s_inquiry_need_confirm;
+            do_ignore = s_inquiry_need_ignore;
+            s_inquiry_need_confirm = false;
+            s_inquiry_need_ignore = false;
+            if ((do_confirm || do_ignore) && s_inquiry_active) {
+                snprintf(target, sizeof(target), "%s", s_inquiry_request_id);
+            }
+            xSemaphoreGive(s_state_mutex);
+        }
+        if (do_confirm || do_ignore) {
+            if (target[0] == '\0') {
+                ESP_LOGW(TAG, "[inquiry] answer dropped: no active inquiry");
+            } else if (!s_wifi_connected) {
+                loop_led_flash(LOOP_BLINK_FAIL);
+                ESP_LOGW(TAG, "[inquiry] answer not sent: WiFi down");
+            } else if (loop_post_respond(target, do_ignore ? "cancel" : "confirm")) {
+                /* 收口成功：先收起提示，下一轮轮询再和服务端对一次账 */
+                inquiry_set_state(false, NULL, NULL);
+                prev_rid[0] = '\0';
+                showing = false;
+                loop_led_flash(LOOP_BLINK_DONE);
+                ESP_LOGI(TAG, "[inquiry] %s sent, ASK cleared",
+                         do_ignore ? "ignore" : "confirm");
+            } else {
+                loop_led_flash(LOOP_BLINK_FAIL);
+                ESP_LOGW(TAG, "[inquiry] answer send failed; keep ASK for retry");
+            }
+        }
+
+        if (!s_wifi_connected) {
+            continue;       /* 断网不清提示：问题还在，只是问不出去 */
+        }
+
+        /* 2) 拉最新一条未终态询问 */
+        int got = inquiry_fetch(rid, sizeof(rid), text, sizeof(text));
+        if (got > 0) {
+            bool is_new = (!showing) || strcmp(rid, prev_rid) != 0;
+            inquiry_set_state(true, text, rid);
+            snprintf(prev_rid, sizeof(prev_rid), "%s", rid);
+            showing = true;
+            if (is_new) {
+                /* 慢闪两下：新询问到了，与闭环的 1/2/3/4 次快闪一眼可分 */
+                loop_led_flash(LOOP_BLINK_SLOW_FLAG | 2);
+                ESP_LOGI(TAG, "[inquiry] pending: %s", text);
+            }
+        } else if (got == 0 && showing) {
+            inquiry_set_state(false, NULL, NULL);
+            prev_rid[0] = '\0';
+            showing = false;
+            ESP_LOGI(TAG, "[inquiry] no pending inquiry; ASK cleared");
+        }
+        /* got < 0：请求/解析失败，保持现状，下一轮再试 */
+    }
+}
+
 /* ---------- 闭环模块初始化（LED + 任务；按键在 init_buttons 里注册） ---------- */
 
 static void loop_module_init(void)
@@ -5708,6 +5967,10 @@ static void loop_module_init(void)
     app_task_create(loop_led_task, "loop_led", 2560, 2, NULL);
 
     app_task_create(loop_task, "loop_task", LOOP_TASK_STACK, LOOP_TASK_PRIO, NULL);
+
+    /* 第 9 周：视觉询问轮询独立成任务。失败只丢提示，不影响采集/闭环。 */
+    app_task_create(inquiry_task, "inquiry", INQUIRY_TASK_STACK,
+                    INQUIRY_TASK_PRIO, NULL);
 
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         snprintf(s_loop_status_text, sizeof(s_loop_status_text), "LOOP:IDLE");
