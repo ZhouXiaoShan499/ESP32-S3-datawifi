@@ -222,10 +222,11 @@ CI 里 `test_vision_inquiry.py` 放在 **server-tests** job（不装 torch，改
    多台设备各自独立计数，互不压制。
 3. **`accept`（受理）不建任务**。它只表示「我看到了，还没决定」，与板端按键的
    单击受理同义。要重拍必须 `confirm`。
-4. **询问现在会到板端**（2026-12-02 补齐，见 `docs/voice_vision_device_synergy.md`）。
-   板端 `inquiry_task` 每 15 s 拉一次 `/vision/inquiries?active=1`，屏幕第 188 行
-   显示 `ASK:<原因> <编号>`，Button D 单击确认 / 长按忽略。五种动作协议运行时
-   这一行仍归协议，协议结束后恢复显示 ASK。
+4. **询问现在会到板端，而且排在协议之前**（2026-12-02 补齐，见
+   `docs/voice_vision_device_synergy.md` §六）。板端 `inquiry_task` 每 15 s 拉一次
+   `/vision/inquiries?active=1`，屏幕第 188 行显示 `ASK:<原因> <编号>`，Button D
+   单击确认 / 长按忽略。五种动作协议运行时**这一行让给 ASK**：询问有 TTL、过期
+   不补问，而协议进度是连续量，晚几分钟看不会丢（取舍见第十一节）。
 5. **照片删了，询问记录还在**。`/vision/inquiries` 的视觉上下文靠 `JOIN photos`，
    照片行被彻底删除后 `label/score_pct` 变空、`photo_purged` 为 `null`，
    但 events 行保留 —— 询问是「问过什么、人怎么答的」的历史，不该随照片消失。
@@ -246,6 +247,10 @@ CI 里 `test_vision_inquiry.py` 放在 **server-tests** job（不装 torch，改
 | `.github/workflows/ci.yml` | server-tests job 增加 `test_vision_inquiry.py` |
 | `docs/vision_week9.md` | 本文件 |
 
+**2026-12-02 补（可见性整改，详见第十一节）**：`app.js` / `index.html` 加全局询问
+信号、tab 角标、顶部横幅、可选播报；`main.c` 把 ASK 提到动作协议之前、绿灯改常亮；
+新增 `server/demo_inquiry.py`；`e2e_ui_check.py` 补 4 项、`test_synergy.py` 补 2 项。
+
 ---
 
 ## 十、与第 8 周的对应关系
@@ -260,3 +265,96 @@ CI 里 `test_vision_inquiry.py` 放在 **server-tests** job（不装 torch，改
 
 第 9 周要求的「中期完整任务测试原始记录与归因清单」见
 `docs/midterm_full_task_test.md`。
+---
+
+## 十一、补：让它真的被看见（2026-12-02）
+
+### 起因
+
+第 9 周的链路是通的（跑一次真机遮挡能在库里看到 `vision_blocked` 询问），但现场
+「看不到」。实测定位到三个结构性缺口，都不是 bug，是入口设计问题：
+
+| 缺口 | 现象 | 根因 |
+|---|---|---|
+| G1 | 停在实时数据 / 事件闭环页时，完全不知道有询问 | `refreshVision()` 只在 `#tab=vision` 激活时调用（`app.js` 的 `refreshTab`），主轮询根本不查询问 |
+| G2 | 没有任何全局提示 | 徽章只在卡片内部；没有 tab 角标、没有横幅、没有声音 |
+| G3 | 板端 ASK 被动作协议盖住 | 屏幕第 188 行优先级：五种协议 → ASK → 闭环 → 状态，跑协议时 ASK 看不见；绿灯只慢闪两下（1 秒） |
+
+### 改动
+
+**1. 前端：一份信号驱动三处提示**（`server/static/app.js`）
+
+- `refreshInquirySignal()` 挂在主轮询里，**与当前分区无关**；3 s 节流，
+  查 `GET /vision/inquiries?active=1&limit=3`。
+  - 为什么是 3 s：这条接口要跑惰性过期 + `JOIN photos`，比 `/devices` 重；
+    而「有没有人等我」晚 2 秒知道没有区别。
+  - 为什么 `limit=3` 而不是 1：`active=1` 同时包含 `pending` 和 `ack`（已受理），
+    最新那条可能是 ack，取 3 条再 `find(status === 'pending')` 才不会漏。
+  - 为什么不带 `device_id`：切设备不该让提示消失，询问属于这台机器上的任意设备。
+- `renderInquiryBadge()`：视觉 tab 按钮上加红点数字（`pending` 全量 COUNT）。
+- `renderInquiryBanner()`：顶部非模态横幅 —— `镜头被遮挡 · 照片 #42 · 剩 4 分 12 秒`，
+  外加「去处理 / 忽略 / ×」。**不弹模态、不抢焦点、不自动切页。**
+  - 「去处理」只切到视觉分区并滚动到询问卡，**不改询问状态**（人还没回答）；
+  - 「忽略」走 `/events/respond` 的 `cancel`，与卡片里的按钮同一条路径（`askRespond`
+    加了 `opts.confirmed`，避免二次 confirm）；
+  - 「×」只收起横幅，角标还在 —— 收起 ≠ 取消。
+- 倒计时由本地 `expires_at` 算，1 s 走一格，不额外请求。
+
+**2. 语音播报（默认关）**
+
+复用已有的 `voiceSpeak()`，但默认不播：
+
+- 答辩 / 会议室里突然出声比「看不见」更糟，所以只在视觉询问卡上给一个
+  `inquirySpeakToggle`（记住上次选择）；
+- 播之前先 `getVoices()` 找 `zh-*` 且优先 `localService` 的 voice；找不到就
+  **只显示横幅不播报**，`console.warn` 一次（否则会用英文音色硬念中文）。
+
+**3. 固件（`main/main.c`，已 `BUILD_EXIT=0`，未烧录）**
+
+- 第 188 行优先级改为 **ASK → 五种动作协议 → 闭环 → 状态**。
+  取舍：询问有 TTL（默认 300 s）且过期不补问；协议进度是连续量，晚几分钟看不会丢。
+  两者的损失不对等，所以协议临时让位（协议本身照常在跑）。
+- 绿灯从「慢闪两下」改为**常亮直到询问收口**：闪 1 秒，人背对板子就错过。
+  实现上给闪灯字节再借一位：`0x80` = slow（次数 0 = 常亮）、`0x40` = 回静息，
+  低 6 位仍是次数；闭环闪灯结束时若 `s_inquiry_active` 为真，灯保持亮，
+  不会被闭环反馈顶掉。
+
+**4. 演示脚本（`server/demo_inquiry.py`，新增）**
+
+不需要真机遮挡，10 秒造一条**链路完全一致**的询问：
+
+```bash
+python server/demo_inquiry.py                    # 造一条（已有则复用）
+python server/demo_inquiry.py --json             # 机器可读
+python server/demo_inquiry.py --base http://127.0.0.1:8000 --token <SENSOR_TOKEN>
+```
+
+它做的事：`POST /api/v1/photos`（全黑 JPEG）→ 服务端本地推理判 blocked →
+登记 `vision_blocked` → 轮询 `active=1` 直到出现。失败时按顺序给出四个可能原因
+（模型判了 ok / 冷却期 / 同类型未终态或被偏好静默 / 总开关关闭），不让人瞎猜。
+纯标准库（urllib），Pillow 缺失时退回内置 16×16 黑图。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `e2e_ui_check.py` | **228 项**（新增 4 项：视觉 tab 上横幅可见、角标带数字、切到实时数据页横幅仍在、角标不丢） |
+| `test_synergy.py` | **44 项**（新增 2 项：ASK 分支 index 在 `s_fall_protocol_active` 之前；绿灯常亮且不再慢闪两下） |
+| `test_events.py` / `test_vision_inquiry.py` | 33 / 15 项，无回归 |
+| `demo_inquiry.py` | 连跑三次：新建 → 复用 → JSON，退出码 0/0/0 |
+| 固件 | `build_log.txt` 末尾 `BUILD_EXIT=0`，产物 0x17dc00 |
+
+> e2e 顺手修了一处测试自身的坑：脚本里 5 处裸 `sqlite3.connect(_DB)` 改为
+> `main._connect()`。裸连接绕过 `_wal_attach_lock`，在 `-wal` 刚被删掉的瞬间会拿到
+> 只读视图（Windows + SQLite 必现），把一次正常断言变成 500 —— 与功能无关，
+> 是测试与服务端抢同一个库的竞态。
+
+### 已知边界
+
+- **页面不开着就不会提示**。横幅与播报都在浏览器里；服务端没有推送通道（无 WebSocket），
+  关掉页面只剩板端屏幕与绿灯。
+- **中文语音包**。Windows 的 Chrome 一般自带 Microsoft Huihui/Xiaoxiao；没有时按上面
+  的降级走，不会报错。
+- **常亮不区分程度**。`blocked` / `degraded` / `unknown` 都是常亮，屏幕文本才区分原因
+  （240 px 放不下更多，也不想再占一行）。
+- **真机未验**。固件改动只到编译通过，屏幕优先级与灯语的现场观感仍待上板。

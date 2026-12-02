@@ -670,7 +670,10 @@ def main_run():
     #        登记询问：只验 UI 渲染与回应链路。登记/去重/冷却/过期由
     #        test_vision_inquiry.py 用打桩推理覆盖，两边不重复。
     ask_rid = uuid.uuid4().hex
-    conn = sqlite3.connect(_DB)
+    # 用 main._connect() 而不是裸 sqlite3.connect：服务端此刻还在跑 photo_timer
+    # 后台线程 + 800 ms 轮询，裸连接会绕过 _wal_attach_lock，在 -wal 刚被删掉的
+    # 瞬间拿到只读视图（Windows 上必现），把一次正常的断言变成 500。
+    conn = main._connect()
     try:
         conn.execute(
             "UPDATE vision_results SET label='blocked', score=0.93, decision='ok',"
@@ -714,6 +717,31 @@ def main_run():
           "待处理" in any_text(doma, "visionTableWrap"),
           any_text(doma, "visionTableWrap")[:220])
 
+    # 16'') 全局可见性（第 9 周补）：询问不能只在「视觉结果」tab 里可见。
+    #      横幅挂在分区之外，任何 tab 都该看到；角标挂在视觉按钮上，切页不丢。
+    #      这条断言专门盯 G1：原先 refreshVision 只在 #tab=vision 激活时才跑，
+    #      人停在别的分区就完全不知道板端在等回答。
+    banner_cls = elem_class(doma, "inquiryBanner")
+    banner_txt = any_text(doma, "inquiryBannerText")
+    check("inquiry banner shows on the vision tab",
+          "hidden" not in banner_cls and "镜头被遮挡" in banner_txt
+          and ("照片 #%d" % photo_id) in banner_txt and "剩" in banner_txt,
+          "%s | %s" % (banner_cls, banner_txt[:160]))
+    check("vision tab button carries a pending badge",
+          "tab-badge" in inner_html(doma, "tab-vision"),
+          inner_html(doma, "tab-vision")[:200])
+
+    # 切到「实时数据」：询问与这个分区毫无关系，但横幅和角标必须还在。
+    domd = dump_dom(browser, BASE + "/ui/#tab=data")
+    banner_d = any_text(domd, "inquiryBannerText")
+    check("inquiry banner follows the user to another tab",
+          "hidden" not in elem_class(domd, "inquiryBanner")
+          and "镜头被遮挡" in banner_d and "去处理" in inner_html(domd, "inquiryBanner"),
+          "%s | %s" % (elem_class(domd, "inquiryBanner"), banner_d[:160]))
+    check("pending badge survives tab switch",
+          "tab-badge" in inner_html(domd, "tab-vision"),
+          inner_html(domd, "tab-vision")[:200])
+
     st, body = post_json("/api/v1/events/respond",
                          {"request_id": ask_rid, "action": "confirm", "by": "web"})
     check("confirming the inquiry dispatches a recapture task",
@@ -726,7 +754,7 @@ def main_run():
 
     # 17'') 失效历史：把这张照片倒推过硬上限 → 清理只删 JPEG，库行转墓碑。
     #       画廊必须留灰色「已自动清理」占位卡片与「彻底删除」，而不是假装照片没存在过。
-    conn = sqlite3.connect(_DB)
+    conn = main._connect()
     try:
         conn.execute("UPDATE photos SET received_at=? WHERE id=?",
                      (time.time() - 40 * 86400, photo_id))
@@ -1122,7 +1150,7 @@ def main_run():
 
     rm_kinds = ("vision_blocked", "vision_degraded", "vision_unknown", "vision_low")
     rm_rids = [uuid.uuid4().hex for _ in rm_kinds]
-    conn = sqlite3.connect(_DB)
+    conn = main._connect()
     try:
         for rid, kind in zip(rm_rids, rm_kinds):
             conn.execute(
@@ -1166,14 +1194,14 @@ def main_run():
           st == 200 and body["version_after"] == 2
           and body["event"]["status"] == "completed"
           and "vision_blocked" in body["config"]["quiet_active"], str(body)[:240])
-    conn = sqlite3.connect(_DB)
+    conn = main._connect()
     try:
         vf = conn.execute("SELECT verdict, corrected_label FROM vision_feedback"
                           " WHERE photo_id=?", (rm_photo,)).fetchone()
     finally:
         conn.close()
     check("correct feedback also records the human verdict on the photo",
-          vf == ("wrong", "clear"), str(vf))
+          tuple(vf or ()) == ("wrong", "clear"), str(tuple(vf or ())))
 
     st, body = post_json("/api/v1/reminders/feedback", {
         "device_id": DEV, "action": "later", "request_id": rm_rids[1],

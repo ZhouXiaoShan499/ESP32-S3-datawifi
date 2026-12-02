@@ -372,6 +372,20 @@ check("固件：Button D 在有询问时确认 / 长按忽略",
 check("固件：询问任务独立创建，不塞进 3 s 的任务轮询",
       'app_task_create(inquiry_task, "inquiry"' in fw)
 
+# 第 9 周补：ASK 必须排在五种动作协议之前。原来协议优先，现场一边跑
+# 站立/上下楼一边等回答时，ASK 被压在这行下面 —— 等于没提示。
+# 用 index 比较而不是"包含"，否则把顺序调回去这条也不会红。
+_idx_ask = fw.find("if (s_inquiry_active && s_inquiry_text[0])")
+_idx_fall = fw.find("if (s_fall_protocol_active)")
+check("固件：ASK 分支排在五种动作协议之前（跑协议时也看得见）",
+      0 <= _idx_ask < _idx_fall, "ask=%d fall=%d" % (_idx_ask, _idx_fall))
+
+# 绿灯：慢闪两下只有 1 秒，人背对板子就错过；改成常亮直到收口，
+# 收口用 REST 标志回静息。三条一起断言，避免只改一半。
+check("固件：绿灯常亮到询问收口（不再慢闪两下）",
+      "LOOP_BLINK_REST_FLAG" in fw and "loop_led_hold(active)" in fw
+      and "loop_led_flash(LOOP_BLINK_SLOW_FLAG | 2)" not in fw)
+
 print("\n全部通过：%d 项断言" % checks)
 
 _remove_db_files(_TEST_DB)
