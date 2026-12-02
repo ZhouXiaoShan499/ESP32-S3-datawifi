@@ -793,6 +793,17 @@ def main_run():
           ev_rid[:12] in tbody_html(dom10, "eventHistoryBody"),
           tbody_html(dom10, "eventHistoryBody")[:200])
 
+    # 两类事件隔离：同一台设备早前造过 vision_blocked 询问（第 11 步），
+    # 它必须只出现在「视觉结果」tab 的询问卡里，不能混进这张按键流水，
+    # 也不能混进它的计数 —— 混排时人只能靠按钮文案反推这是不是视觉事件。
+    ev_hist = tbody_html(dom10, "eventHistoryBody")
+    check("event history excludes vision inquiries",
+          "镜头被遮挡" not in ev_hist and "画面不可用" not in ev_hist,
+          ev_hist[:260])
+    check("event caption separates shown vs total",
+          "共 " in any_text(dom10, "eventHistoryCaption"),
+          any_text(dom10, "eventHistoryCaption"))
+
     # 模拟板端按「回应键」（单击 = accept）：卡片应转成「已回应」
     st, body = post_json("/api/v1/events/respond",
                          {"request_id": ev_rid, "action": "accept", "by": "device"})

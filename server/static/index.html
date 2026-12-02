@@ -634,7 +634,7 @@
 <div id="panel-event" class="tab-panel" role="tabpanel" aria-labelledby="tab-event">
 
 <section id="eventCard" class="card">
-  <h2>闭环事件（板端按键 / 视觉主动询问）<span id="eventBadge" class="badge off">无事件</span></h2>
+  <h2>闭环事件（板端按键）<span id="eventBadge" class="badge off">无事件</span></h2>
   <div class="grid">
     <div class="kv"><span class="k">最新 request_id</span><span class="v" id="eventRid">—</span></div>
     <div class="kv"><span class="k">事件状态</span><span class="v" id="eventStatus">—</span></div>
@@ -659,15 +659,17 @@
     本页点「确认完成」后板端轮询到终态，灯闪 3 下并显示 <code>LOOP:DONE</code>，闭环结束。<br>
     接口：板端 <code>POST /api/v1/events/trigger</code>、
     <code>POST /api/v1/events/respond</code>、
-    <code>GET /api/v1/events/status</code>；本页读 <code>GET /api/v1/events</code>。
+    <code>GET /api/v1/events/status</code>；本页读
+    <code>GET /api/v1/events?kind=alert</code>。
     <b>request_id 由板端生成</b>，所以本地反馈不等网络，重试也只会命中同一条事件。<br>
-    <b>第 9 周起这张表还装视觉主动询问</b>（<code>kind=vision_*</code>，由服务端登记、
-    request_id 服务端生成）。选中一条询问时下面三个按钮会变成
-    「受理 / 忽略 / 确认并重拍」，走的仍是同一条 <code>/events/respond</code>；
-    询问队列与照片上下文在「视觉」tab 的<b>主动询问</b>卡片里。
+    <b>本表只列板端按键（<code>kind=alert</code>）</b>。视觉主动询问从第 9 周起也写进
+    同一张 <code>events</code> 表，但已<b>独立到「视觉结果」tab 的主动询问卡片</b>
+    （见 <a href="#tab=vision">视觉结果</a>）—— 两类事件的状态机相同，入口与列表分开，
+    避免在一条流水里数错也看混。徽章数字 = 本设备 alert 事件<b>全量</b>条数，
+    按一次键新增一条，与列表是否被 <code>limit</code> 截断无关。
   </p>
   <table>
-    <caption id="eventHistoryCaption" title="/api/v1/events?limit=8">事件流水（按触发时间倒序）</caption>
+    <caption id="eventHistoryCaption" title="/api/v1/events?kind=alert&limit=8">事件流水（按触发时间倒序）</caption>
     <thead>
       <tr><th>触发时间</th><th>类型</th><th>request_id</th><th>设备</th><th>状态</th><th>响应</th><th>响应方</th><th>收口时间</th></tr>
     </thead>
@@ -934,7 +936,7 @@
 <!-- 第 9 周：视觉事件 → 主动询问。放在结果表之前，因为它是这个 tab 里唯一
      「需要人立刻做决定」的部分；结果表是事后复核，优先级更低。 -->
 <section id="visionAskCard" class="card">
-  <h2>主动询问（视觉判出问题即登记）<span id="visionAskBadge" class="badge off">无询问</span></h2>
+  <h2>视觉主动询问（独立于按键闭环）<span id="visionAskBadge" class="badge off">无询问</span></h2>
   <div id="visionAskPolicy" class="vision-summary">—（正在读取询问策略…）</div>
   <div id="visionAskList" class="vision-asks">
     <div class="photo-empty">—（还没有主动询问）</div>
@@ -951,7 +953,10 @@
     距上一条同类型不足<b>冷却秒数</b>就不重问（问题持续时按节拍重问）。
     接口：<code>GET /api/v1/vision/inquiries</code>、
     <code>POST /api/v1/events/respond</code>。<b>推理失败不询问</b>——那是服务端能力问题，
-    让人重拍也修不好缺模型。
+    让人重拍也修不好缺模型。<br>
+    <b>本卡片是视觉询问的唯一入口</b>：板端按键呼叫（<code>kind=alert</code>）在
+    <a href="#tab=event">事件闭环</a> tab，两类事件共用状态机但列表分开，
+    徽章也各算各的，不再混成一条流水。
   </p>
   <table>
     <caption id="visionAskCaption" title="/api/v1/vision/inquiries?limit=8">询问流水（按登记时间倒序）</caption>

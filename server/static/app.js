@@ -1521,10 +1521,19 @@ function renderEventDetail(ev) {
  *   total=0        → 暂无记录
  *   shown<total    → 最近 8 条 / 共 15 条
  *   shown>=total   → 共 3 条
+ *
+ * total 不是数字（服务端是没升级 total 字段的旧版进程）时只写「最近 N 条」：
+ * 这时 N 一定等于 limit，写成「共 N 条」就是一个永远不动的假总数 —— 正是
+ * 本次要修的那个 bug。宁可说得少，也不能说错。
  */
-function setTableCaption(id, shown, total, orderText) {
+function setTableCaption(id, shown, total, orderText, note) {
   const cap = el(id);
   if (!cap) return;
+  if (typeof total !== 'number') {
+    cap.textContent = (shown ? '最近 ' + shown + ' 条' : '暂无记录')
+                      + '（' + orderText + (note ? '；' + note : '') + '）';
+    return;
+  }
   if (!total) {
     cap.textContent = '暂无记录（' + orderText + '）';
     return;
@@ -1566,29 +1575,40 @@ function renderEventHistory(list) {
   }
 }
 
-/** 拉取闭环事件：刷新卡片 + 流水表。静默失败，不影响主面板。 */
+/** 拉取闭环事件：刷新卡片 + 流水表。静默失败，不影响主面板。
+ *
+ * 只查 kind=alert（板端按键）。视觉主动询问虽然也写 events 表，但它有自己的
+ * 卡片与队列（/api/v1/vision/inquiries），列表与计数都分开 —— 混在一起时
+ * 「这条到底是按键还是视觉」要靠读按钮文案反推，计数也会互相污染。
+ */
 async function refreshEvents(withHistory) {
   if (!state.current) return;
   try {
     const data = await apiGet('/api/v1/events?device_id=' +
                               encodeURIComponent(state.current) +
-                              '&limit=' + EVENT_LIMIT);
+                              '&kind=alert&limit=' + EVENT_LIMIT);
     const list = (data && data.events) || [];
-    const total = (data && typeof data.total === 'number') ? data.total : list.length;
+    /* total 由后端全量统计；缺失 = 服务端还是旧版进程（没重启）。
+     * 这时不要用 list.length 冒充总数：它恒等于 limit，就是"永远 8 条"。 */
+    const total = (data && typeof data.total === 'number') ? data.total : null;
+    if (total === null) {
+      console.warn('[events] 服务端未返回 total（旧版进程），计数退回「最近 N 条」；'
+                   + '重启服务即可恢复全量计数');
+    }
     renderEventDetail(list[0] || null);
     /* 流水表只在节流轮次（或响应动作后）重画：它和"待处理"提示不同，
      * 不需要 800 ms 刷新一次，避免每轮都重建 8 行 DOM。 */
     if (withHistory) {
       renderEventHistory(list);
     }
-    setTableCaption('eventHistoryCaption', list.length, total, '按触发时间倒序');
+    setTableCaption('eventHistoryCaption', list.length, total, '按触发时间倒序',
+                    total === null ? '服务端未重启，暂无总数' : '');
 
-    /* pending 由后端全量统计（不受 limit 截断）；无待处理时显示「共 N 条」，
-     * 不再显示「最近 N 条」—— 后者恒等于 limit，看起来像数字卡住了。 */
     const pending = (data && data.pending) || 0;
-    const cls = pending > 0 ? 'err' : (total ? 'ok' : 'off');
+    const cls = pending > 0 ? 'err' : (list.length ? 'ok' : 'off');
     const txt = pending > 0 ? pending + ' 条待处理'
-                            : (total ? '共 ' + total + ' 条' : '无事件');
+              : (total ? '共 ' + total + ' 条'
+                       : (list.length ? '最近 ' + list.length + ' 条' : '无事件'));
     /* 不能复用 renderBadge()：它把 id 写死成 stateBadge（数据卡片专用），
      * 这里必须用自己的 id，否则下一轮 el('eventBadge') 会拿到 null。 */
     $.eventBadge.outerHTML = '<span id="eventBadge" class="badge ' + cls + '">'
@@ -2462,18 +2482,20 @@ async function refreshVisionInquiries() {
     return;
   }
   visionState.asks = (data && data.inquiries) || [];
-  const total = (data && typeof data.total === 'number')
-    ? data.total : visionState.asks.length;
+  /* 同 refreshEvents：total 缺失时不要拿 list.length 冒充总数（恒等于 limit）。 */
+  const total = (data && typeof data.total === 'number') ? data.total : null;
   visionState.askPolicy = data || null;
   renderVisionAsks();
   renderVisionAskHistory(visionState.asks);
   renderVisionAskPolicy(data);
-  setTableCaption('visionAskCaption', visionState.asks.length, total, '按登记时间倒序');
+  setTableCaption('visionAskCaption', visionState.asks.length, total,
+                  '按登记时间倒序', total === null ? '服务端未重启，暂无总数' : '');
   if (badge) {
     const pending = (data && data.pending) || 0;
-    badge.className = 'badge ' + (pending > 0 ? 'err' : (total ? 'ok' : 'off'));
+    badge.className = 'badge ' + (pending > 0 ? 'err' : (visionState.asks.length ? 'ok' : 'off'));
     badge.textContent = pending > 0 ? pending + ' 条待处理'
-      : (total ? '共 ' + total + ' 条' : '无询问');
+      : (total ? '共 ' + total + ' 条'
+               : (visionState.asks.length ? '最近 ' + visionState.asks.length + ' 条' : '无询问'));
   }
 }
 

@@ -360,6 +360,40 @@ def main_run():
     assert r.json()["total"] >= 10 and r.json()["pending"] >= 1, r.json()
     ok("不带 device_id 时 total/pending 同样是全库全量")
 
+    # 27) 两类事件隔离（第 9 周 UI 整改）：event 闭环 tab 只查 kind=alert，
+    #     视觉主动询问走自己的 /vision/inquiries。两类共用 events 表与状态机，
+    #     但列表/计数必须分开 —— 混排时「这条是按键还是视觉」只能靠按钮文案反推，
+    #     两边的徽章数字也会互相污染。
+    rid_vision = rid()
+    _c = main._connect()
+    try:
+        _c.execute(
+            "INSERT INTO events (request_id, device_id, source, kind, status,"
+            " created_at, device_ts_ms, expires_at, ip, note, photo_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (rid_vision, dev_win, "vision", "vision_blocked", "pending",
+             time.time(), None, time.time() + 300, None, "selftest", None))
+        _c.commit()
+    finally:
+        _c.close()
+
+    r = client.get("/api/v1/events",
+                   params={"device_id": dev_win, "kind": "alert", "limit": 8})
+    d = r.json()
+    assert d["total"] == 10, d["total"]       # 视觉行不计入按键总数
+    assert all(e["kind"] == "alert" for e in d["events"]), d["events"]
+    ok("GET /events?kind=alert 只返回按键事件，total 也不含视觉询问")
+
+    r = client.get("/api/v1/events", params={"device_id": dev_win, "limit": 50})
+    assert r.json()["total"] == 11, r.json()["total"]
+    ok("同一台设备的视觉询问仍是 events 行，只是被 kind 过滤挡在另一个列表外")
+
+    r = client.get("/api/v1/vision/inquiries", params={"device_id": dev_win})
+    d = r.json()
+    assert d["total"] == 1 and d["pending"] == 1, d
+    assert d["inquiries"][0]["request_id"] == rid_vision, d["inquiries"]
+    ok("视觉询问只出现在 /vision/inquiries（独立队列，独立计数）")
+
     print("\n全部通过：%d 项断言" % N)
 
 
