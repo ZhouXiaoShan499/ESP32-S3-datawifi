@@ -224,3 +224,23 @@ python server/e2e_full_task.py
 ```
 
 所有脚本都用独立临时库和临时照片目录，不碰正式库与 `server/photos/`。
+
+---
+
+## 十、补记：第 13 周 P1/P2 与本次入库范围
+
+本文写于第 12 周。之后工作区又累积了第 13 周的抓拍控制台与定时轮拍，与第 8 周补强
+混在同一棵树里，无法按 hunk 干净拆分（`main.py` / `app.js` 的改动交织）。因此
+`1776a29` 是一次**范围较大的合并提交**，实际包含三批内容：
+
+| 批次 | 内容 | 主要落点 |
+|---|---|---|
+| 第 13 周 P1 | 远程抓拍控制台、画廊哈希与按张保留 | `photos.origin/sha256/expires_at`、`GET /photos/{id}/verify`、camera tab 控制台 |
+| 第 13 周 P2 | 定时轮拍（服务端调度、固件零改动） | `photo_timers` 表、`/photo-timer` 三接口、`_photo_timer_loop` |
+| 第 8 周补强 | 拍照权限审计、视觉 v1.2.0 语义、直播堆修复 | `capture_sessions/audit`、`decision.action_code`、`main.c` 堆日志 |
+
+验证口径：`test_photos.py` 含 23e 段（origin / sha256 / 按张过期 / BACKFILLED），
+`e2e_ui_check.py` **222 项全过**（含定时轮拍渲染）；其余九个脚本同轮全绿。
+
+分支与合并：`feature/week8-hardening`（`1776a29` + `9ed3cea`）已快进合入 `main`，
+远端 `main` 与本地同为 `9ed3cea`。第 9–12 周的五个功能分支也一并推送留痕。
