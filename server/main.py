@@ -4191,22 +4191,29 @@ def vision_inquiries(request: Request):
     limit = max(1, min(EVENT_MAX_LIMIT, limit))
     only_active = (request.query_params.get("active") or "").strip() in ("1", "true", "yes")
 
-    sql = ("SELECT * FROM events WHERE kind IN (%s)"
-           % ",".join("?" * len(VISION_INQUIRY_KINDS)))
-    args = list(VISION_INQUIRY_KINDS)
+    where = (" WHERE kind IN (%s)"
+             % ",".join("?" * len(VISION_INQUIRY_KINDS)))
+    where_args = list(VISION_INQUIRY_KINDS)
     if device_id:
-        sql += " AND device_id=?"
-        args.append(device_id)
+        where += " AND device_id=?"
+        where_args.append(device_id)
     if only_active:
-        sql += " AND status IN ('pending','ack')"
-    sql += " ORDER BY created_at DESC LIMIT ?"
-    args.append(limit)
+        where += " AND status IN ('pending','ack')"
+
+    sql = "SELECT * FROM events" + where + " ORDER BY created_at DESC LIMIT ?"
+    args = where_args + [limit]
 
     conn = _connect()
     try:
         _expire_stale_events(conn, device_id or None)
         conn.commit()
         rows = conn.execute(sql, args).fetchall()
+        # 与 /events 同口径：计数不受 limit 截断（见 list_events 注释）
+        count_sql = "SELECT COUNT(*) AS n FROM events" + where
+        total = conn.execute(count_sql, where_args).fetchone()["n"]
+        pending = conn.execute(
+            count_sql + " AND status = ?",
+            where_args + [EVENT_STATUS_PENDING]).fetchone()["n"]
         ctx = {}
         if rows:
             ids = [r["photo_id"] for r in rows if r["photo_id"]]
@@ -4234,8 +4241,9 @@ def vision_inquiries(request: Request):
     return JSONResponse(
         status_code=200,
         content={"code": "OK", "ok": True, "count": len(inquiries),
-                 "pending": sum(1 for e in inquiries
-                                if e["status"] == EVENT_STATUS_PENDING),
+                 "total": total,
+                 "pending": pending,
+                 "limit": limit,
                  "enabled": VISION_INQUIRY_ENABLED,
                  "cooldown_s": VISION_INQUIRY_COOLDOWN_S,
                  "ttl_s": EVENT_DEFAULT_TTL_S,
@@ -5560,24 +5568,33 @@ def list_events(request: Request):
     only_active = (request.query_params.get("active") or "").strip() in ("1", "true", "yes")
     kind = (request.query_params.get("kind") or "").strip()[:EVENT_MAX_KIND_LEN]
 
-    sql = "SELECT * FROM events WHERE 1=1"
-    args = []
+    where = " WHERE 1=1"
+    where_args = []
     if device_id:
-        sql += " AND device_id = ?"
-        args.append(device_id)
+        where += " AND device_id = ?"
+        where_args.append(device_id)
     if kind:
-        sql += " AND kind = ?"
-        args.append(kind)
+        where += " AND kind = ?"
+        where_args.append(kind)
     if only_active:
-        sql += " AND status IN ('pending','ack')"
-    sql += " ORDER BY created_at DESC LIMIT ?"
-    args.append(limit)
+        where += " AND status IN ('pending','ack')"
+
+    sql = "SELECT * FROM events" + where + " ORDER BY created_at DESC LIMIT ?"
+    args = where_args + [limit]
 
     conn = _connect()
     try:
         _expire_stale_events(conn, device_id or None)
         conn.commit()          # 同上：不提交则过期状态不落库
         rows = conn.execute(sql, args).fetchall()
+        # 计数走同一套 WHERE（只去掉 LIMIT），不受列表截断影响。
+        # 旧实现直接数 rows：一旦待处理事件被 limit 条更新的已终态事件挤出
+        # 窗口，徽章会显示绿色的"最近 N 条"，静默丢掉真正的待处理项。
+        count_sql = "SELECT COUNT(*) AS n FROM events" + where
+        total = conn.execute(count_sql, where_args).fetchone()["n"]
+        pending = conn.execute(
+            count_sql + " AND status = ?",
+            where_args + [EVENT_STATUS_PENDING]).fetchone()["n"]
     finally:
         conn.close()
 
@@ -5585,8 +5602,9 @@ def list_events(request: Request):
     return JSONResponse(
         status_code=200,
         content={"code": "OK", "ok": True, "count": len(events),
-                 "pending": sum(1 for e in events
-                                if e["status"] == EVENT_STATUS_PENDING),
+                 "total": total,
+                 "pending": pending,
+                 "limit": limit,
                  "events": events},
     )
 

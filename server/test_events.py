@@ -324,6 +324,42 @@ def main_run():
         assert "device_id" in r.json()["error"], r.text
     ok("events/trigger 的 device_id 白名单：脚本标签/路径穿越/空格 → 400")
 
+    # 26) 计数口径：pending / total 不受 limit 截断（第 10 周整改 S4）
+    #
+    # 旧实现直接数「截断后的列表」：一条待处理事件只要被 limit 条更新的
+    # 已终态事件挤出窗口，徽章就会显示绿色的「最近 8 条」，静默丢掉待处理项。
+    # 这里用一台独立设备精确复现该场景（放在最后，不影响前面的总数断言）。
+    dev_win = "esp32s3-eye-0002"
+    r_pending = rid()
+    client.post("/api/v1/events/trigger",
+                json=trigger_body(r_pending, device=dev_win))
+    for _ in range(9):
+        r_done = rid()
+        client.post("/api/v1/events/trigger",
+                    json=trigger_body(r_done, device=dev_win))
+        client.post("/api/v1/events/respond",
+                    json={"request_id": r_done, "action": "cancel", "by": "device"})
+
+    r = client.get("/api/v1/events", params={"device_id": dev_win, "limit": 8})
+    data = r.json()
+    assert data["count"] == 8, data["count"]
+    assert data["total"] == 10, data["total"]
+    assert data["pending"] == 1, data["pending"]
+    listed = [e["request_id"] for e in data["events"]]
+    assert r_pending not in listed, "前置条件不成立：待处理事件没被挤出窗口"
+    ok("待处理事件被 8 条新事件挤出窗口后，pending 仍为 1（total=10，列表=8）")
+
+    # active=1 时 total 是该过滤条件下的全量
+    r = client.get("/api/v1/events",
+                   params={"device_id": dev_win, "active": "1", "limit": 1})
+    assert r.json()["total"] == 1 and r.json()["pending"] == 1, r.json()
+    ok("active=1 时 total/pending 均为过滤后的全量（1）")
+
+    # 无 device 过滤时同样是全库全量
+    r = client.get("/api/v1/events", params={"limit": 1})
+    assert r.json()["total"] >= 10 and r.json()["pending"] >= 1, r.json()
+    ok("不带 device_id 时 total/pending 同样是全库全量")
+
     print("\n全部通过：%d 项断言" % N)
 
 

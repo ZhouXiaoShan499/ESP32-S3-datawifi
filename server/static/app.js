@@ -1514,11 +1514,31 @@ function renderEventDetail(ev) {
   setEventButtonLabels(!!ev.is_vision);
 }
 
+/** 表格 caption 统一口径：讲清「现在显示几条」与「一共有几条」。
+ *
+ * 旧写法是 caption 里硬编码「最近 8 条」，而列表永远被 limit 填满，于是
+ * 数字看起来永远不变（用户实测反馈）。现在按实际条数生成：
+ *   total=0        → 暂无记录
+ *   shown<total    → 最近 8 条 / 共 15 条
+ *   shown>=total   → 共 3 条
+ */
+function setTableCaption(id, shown, total, orderText) {
+  const cap = el(id);
+  if (!cap) return;
+  if (!total) {
+    cap.textContent = '暂无记录（' + orderText + '）';
+    return;
+  }
+  const head = shown < total ? '最近 ' + shown + ' 条 / 共 ' + total + ' 条'
+                             : '共 ' + total + ' 条';
+  cap.textContent = head + '（' + orderText + '）';
+}
+
 function renderEventHistory(list) {
   if (!$.eventHistoryBody) return;
   if (!list.length) {
     $.eventHistoryBody.innerHTML =
-      '<tr><td colspan="7">—（该设备还没有闭环事件）</td></tr>';
+      '<tr><td colspan="8">—（该设备还没有闭环事件）</td></tr>';
     return;
   }
   $.eventHistoryBody.innerHTML = '';
@@ -1526,6 +1546,9 @@ function renderEventHistory(list) {
     const tr = document.createElement('tr');
     const cells = [
       ev.created_at_str || '—',
+      /* 第 9 周起 events 混装两类：alert=板端按键、vision_*=视觉询问。
+       * 单列一栏，避免让人靠按钮文案反推这条是不是视觉。 */
+      ev.kind_cn || ev.kind || '—',
       ev.request_id.slice(0, 12) + '…',
       ev.device_id,
       ev.status_cn,
@@ -1551,17 +1574,21 @@ async function refreshEvents(withHistory) {
                               encodeURIComponent(state.current) +
                               '&limit=' + EVENT_LIMIT);
     const list = (data && data.events) || [];
+    const total = (data && typeof data.total === 'number') ? data.total : list.length;
     renderEventDetail(list[0] || null);
     /* 流水表只在节流轮次（或响应动作后）重画：它和"待处理"提示不同，
      * 不需要 800 ms 刷新一次，避免每轮都重建 8 行 DOM。 */
     if (withHistory) {
       renderEventHistory(list);
     }
+    setTableCaption('eventHistoryCaption', list.length, total, '按触发时间倒序');
 
+    /* pending 由后端全量统计（不受 limit 截断）；无待处理时显示「共 N 条」，
+     * 不再显示「最近 N 条」—— 后者恒等于 limit，看起来像数字卡住了。 */
     const pending = (data && data.pending) || 0;
-    const cls = pending > 0 ? 'err' : (list.length ? 'ok' : 'off');
+    const cls = pending > 0 ? 'err' : (total ? 'ok' : 'off');
     const txt = pending > 0 ? pending + ' 条待处理'
-                            : (list.length ? '最近 ' + list.length + ' 条' : '无事件');
+                            : (total ? '共 ' + total + ' 条' : '无事件');
     /* 不能复用 renderBadge()：它把 id 写死成 stateBadge（数据卡片专用），
      * 这里必须用自己的 id，否则下一轮 el('eventBadge') 会拿到 null。 */
     $.eventBadge.outerHTML = '<span id="eventBadge" class="badge ' + cls + '">'
@@ -2435,15 +2462,18 @@ async function refreshVisionInquiries() {
     return;
   }
   visionState.asks = (data && data.inquiries) || [];
+  const total = (data && typeof data.total === 'number')
+    ? data.total : visionState.asks.length;
   visionState.askPolicy = data || null;
   renderVisionAsks();
   renderVisionAskHistory(visionState.asks);
   renderVisionAskPolicy(data);
+  setTableCaption('visionAskCaption', visionState.asks.length, total, '按登记时间倒序');
   if (badge) {
     const pending = (data && data.pending) || 0;
-    badge.className = 'badge ' + (pending > 0 ? 'err' : (visionState.asks.length ? 'ok' : 'off'));
+    badge.className = 'badge ' + (pending > 0 ? 'err' : (total ? 'ok' : 'off'));
     badge.textContent = pending > 0 ? pending + ' 条待处理'
-      : (visionState.asks.length ? '最近 ' + visionState.asks.length + ' 条' : '无询问');
+      : (total ? '共 ' + total + ' 条' : '无询问');
   }
 }
 
