@@ -115,9 +115,9 @@ def inquiries(device=DEV, active=False):
     return r.json()
 
 
-def respond(rid, action):
+def respond(rid, action, by="web"):
     return client.post("/api/v1/events/respond",
-                       json={"request_id": rid, "action": action, "by": "web"})
+                       json={"request_id": rid, "action": action, "by": by})
 
 
 def main_run():
@@ -213,10 +213,12 @@ def main_run():
     print("[PASS] 收口后可再问：新照片 #%d 触发新询问（冷却=0）" % pid_blk2)
     checks += 1
 
-    # 9) 冷却闸门：把冷却调大，收口后立刻再拍不该新建
+    # 9) 冷却闸门：把冷却调大，收口后立刻再拍不该新建。
+    #    这一条刻意用 by=device 回答（模拟板端 Button D 长按忽略），
+    #    让第 13 节能同时断言「按通道拆分」而不是只有 web。
     main.VISION_INQUIRY_COOLDOWN_S = 3600.0
     rid_cool = newest["request_id"]
-    assert respond(rid_cool, "cancel").status_code == 200
+    assert respond(rid_cool, "cancel", by="device").status_code == 200
     shoot(label="blocked", score=0.92)
     data = inquiries()
     assert data["count"] == 3, "冷却期内不该重问：%s" % data
@@ -287,9 +289,20 @@ def main_run():
     assert sum(inq["by_status"].values()) == inq["total"], inq
     assert inq["confirmed"] >= 1 and inq["ignored"] >= 1, inq
     assert inq["pending"] == inquiries(active=True)["count"], inq
+    # 协同证据：谁回的（by_channel）+ 回得多快（avg_response_s）。
+    # 本脚本里 web 与 device 各至少一条；agent（语音）由 test_synergy 覆盖。
+    assert inq["by_channel"]["web"] >= 1 and inq["by_channel"]["device"] >= 1, inq
+    assert inq["responded"] == sum(inq["by_channel"].values()), inq
+    assert inq["responded"] >= inq["confirmed"] + inq["ignored"], inq
+    assert inq["responded_rate"] is not None and 0 < inq["responded_rate"] <= 1, inq
+    assert inq["avg_response_s"] is not None and inq["avg_response_s"] >= 0, inq
     print("[PASS] 口径一致：列表/详情带 inquiry，summary.inquiries 合计=%d 与队列一致"
           % inq["total"])
-    checks += 1
+    print("[PASS] 协同证据：web=%d device=%d agent=%d 平均响应 %.2fs（已回 %d/%d）"
+          % (inq["by_channel"]["web"], inq["by_channel"]["device"],
+             inq["by_channel"]["agent"], inq["avg_response_s"],
+             inq["responded"], inq["total"]))
+    checks += 2
 
     # 14) 与板端按键事件互不干扰：kind 过滤有效，alert 的 confirm 不建重拍任务
     r = client.post("/api/v1/events/trigger",

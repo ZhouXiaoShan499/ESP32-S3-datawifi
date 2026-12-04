@@ -358,3 +358,59 @@ python server/demo_inquiry.py --base http://127.0.0.1:8000 --token <SENSOR_TOKEN
 - **常亮不区分程度**。`blocked` / `degraded` / `unknown` 都是常亮，屏幕文本才区分原因
   （240 px 放不下更多，也不想再占一行）。
 - **真机未验**。固件改动只到编译通过，屏幕优先级与灯语的现场观感仍待上板。
+
+---
+
+## 十二、补二：板端 ack 顶掉 pending，与协同的量化口径（2026-12-04）
+
+### 12.1 一个和前端同源的坑
+
+`GET /vision/inquiries?active=1` 同时返回 `pending` 与 `ack`，按 `created_at` 倒序。
+板端 `inquiry_fetch()` 原来只取 1 条（`limit=1`），于是：
+
+- 用户先点「稍后」→ 该条变 `ack`；
+- 随后又来一条新的 `pending`；
+- 只要 `ack` 更晚，板端拿到的就是它，真正的 `pending` 不显示；
+- 屏幕显示 ASK，按下去回答的却是那条被推迟的询问。
+
+前端的 `refreshInquirySignal()` 早已改成 `limit=3` 再 `find(pending)`，板端漏了。
+修复（`main/main.c`）：
+
+- `limit=3`，遍历数组只认 `status == "pending"`；
+- `ack` 不再显示 —— 人已经选过「稍后」，屏幕不该继续催；
+- 响应缓冲 1024 → 4096 B（实测 3 条 2890 B，中文按 3 字节算）。
+
+状态：已改、已 `BUILD_EXIT=0`。但 `main.c` 里同时有本机真实 WiFi / IP
+（只该留在 `sdkconfig`），按本次要求**不随这个提交入库**，等恢复占位后再单独走 PR。
+
+### 12.2 协同的量化口径（`/vision/summary`）
+
+`inquiries` 新增四个字段：
+
+| 字段 | 含义 | 怎么算 |
+|---|---|---|
+| `by_channel` | web / device / agent 各回了多少 | `events.responded_by` |
+| `responded` | 回应总数（含 ack） | `responded_at` 非空 |
+| `responded_rate` | 已回应 / 全部询问 | 上面两个相除 |
+| `avg_response_s` | 平均响应时长（秒） | `AVG(responded_at - created_at)` |
+
+口径注意：
+
+- 统计前先 `_expire_stale_events()`，与 `/vision/inquiries` 同一时点；
+- `ack`（稍后）算「已回应」但不收口，所以 `responded` 可以大于
+  `confirmed + ignored`；
+- `by_channel` 固定列出三条通道（没用到就是 0），页面不必自己补键。
+
+仍未做：**重拍解决率**。`recapture_request_id` 只写在
+`reminder_feedback.correction` 的 JSON 里，`tasks` 表没有指向询问的字段，
+现在只能解析 JSON 关联，不适合当口径。要做得给 `tasks` 加一列
+`inquiry_request_id`，再 JOIN 重拍照片的 `vision_results`。
+
+### 12.3 验证
+
+| 项 | 结果 |
+|---|---|
+| `test_vision_inquiry.py` | **16 项**（+1：`by_channel` / `responded` / `avg_response_s`；冷却那条改成 `by=device`，让两路都被记到） |
+| `test_synergy.py` | 44 项，无回归 |
+| `test_events.py` | 33 项，无回归 |
+| 固件 | `BUILD_EXIT=0`（含 12.1 的改动） |

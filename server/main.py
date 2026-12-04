@@ -4317,6 +4317,23 @@ def vision_summary(request: Request):
             % (",".join("?" * len(VISION_INQUIRY_KINDS)),
                " AND device_id=?" if device_id else ""),
             list(VISION_INQUIRY_KINDS) + ([device_id] if device_id else [])).fetchall()
+        # 第 9 周补：协同的量化证据 —— 三条通道（web / device / agent）各回答了多少、
+        # 人平均多久回。responded_by 由 /events/respond（web、device）与
+        # /reminders/feedback（agent）写入；ack（稍后）也算一次回应，但不收口。
+        inq_scope = (" AND device_id=?" if device_id else "")
+        inq_args = list(VISION_INQUIRY_KINDS) + ([device_id] if device_id else [])
+        inq_ch_rows = conn.execute(
+            "SELECT COALESCE(responded_by,'unknown') AS ch, COUNT(*) AS n"
+            " FROM events WHERE kind IN (%s)%s AND responded_by IS NOT NULL"
+            " GROUP BY ch"
+            % (",".join("?" * len(VISION_INQUIRY_KINDS)), inq_scope),
+            inq_args).fetchall()
+        inq_resp = conn.execute(
+            "SELECT COUNT(*) AS n, AVG(responded_at - created_at) AS avg_s"
+            " FROM events WHERE kind IN (%s)%s"
+            " AND responded_at IS NOT NULL AND responded_at >= created_at"
+            % (",".join("?" * len(VISION_INQUIRY_KINDS)), inq_scope),
+            inq_args).fetchone()
     finally:
         conn.close()
 
@@ -4346,6 +4363,14 @@ def vision_summary(request: Request):
         confusion[pred][truth] = confusion[pred].get(truth, 0) + 1
 
     inq_by_status = {r["status"]: r["n"] for r in inq_rows}
+    inq_total = sum(inq_by_status.values())
+    # 固定把三条通道列出来（没用到就是 0），页面不必自己补键；
+    # 将来多出别的来源（例如 by=api）再动态加键，不丢数据。
+    inq_by_channel = {"web": 0, "device": 0, "agent": 0}
+    for r in inq_ch_rows:
+        inq_by_channel[r["ch"]] = r["n"]
+    inq_responded = int(inq_resp["n"] or 0)
+    inq_avg_s = inq_resp["avg_s"]
     return JSONResponse(status_code=200, content={
         "code": "OK", "ok": True, "device_id": device_id or None,
         "policy": vision_policy(),
@@ -4361,12 +4386,17 @@ def vision_summary(request: Request):
         },
         "confusion": confusion,
         "inquiries": {
-            "total": sum(inq_by_status.values()),
+            "total": inq_total,
             "by_status": {s: inq_by_status.get(s, 0) for s in EVENT_STATUSES},
             "pending": inq_by_status.get(EVENT_STATUS_PENDING, 0),
             "confirmed": inq_by_status.get(EVENT_STATUS_COMPLETED, 0),
             "ignored": inq_by_status.get(EVENT_STATUS_CANCELLED, 0),
             "unanswered": inq_by_status.get(EVENT_STATUS_EXPIRED, 0),
+            # 「协同」的三个量化口：谁回的、回得多快、回了多少
+            "by_channel": inq_by_channel,
+            "responded": inq_responded,
+            "responded_rate": round(inq_responded / inq_total, 4) if inq_total else None,
+            "avg_response_s": round(inq_avg_s, 1) if inq_avg_s is not None else None,
             "enabled": VISION_INQUIRY_ENABLED,
             "cooldown_s": VISION_INQUIRY_COOLDOWN_S,
         },

@@ -536,7 +536,7 @@ python server/test_events.py       # 闭环事件自测（27 项）
 python server/test_agent.py        # AI Agent 自测（24 项；不需要 openai、不联网）
 python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克风，合成音频 + mock 识别）
 python server/test_synergy.py      # 语音+视觉+实体协同（44 项；真 WAV + 打桩识别，不联网）
-python server/test_vision_inquiry.py  # 视觉主动询问闭环（15 项；打桩推理，不需要 torch）
+python server/test_vision_inquiry.py  # 视觉主动询问闭环（16 项；打桩推理，不需要 torch）
 python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
 python server/test_sources.py      # 多源状态区分（18 项；四态判据 + 板端观测，不需要 torch）
 python server/test_context.py      # 交互上下文（18 项；三层对照 + 冲突规则 + 留档，不需要 torch）
