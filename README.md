@@ -567,6 +567,7 @@ python server/e2e_live_check.py    # 直播自检
 - **视觉推理与反馈闭环（第 8 周：遮挡/可用性判别 · 拒识 · 人工纠正 · 高分误判）** → `docs/vision_week8.md`
 - **视觉模型现状与升级方案（真实数据 · 微调 · 主动学习 · 结构化反馈）** → `docs/vision_model_upgrade_plan.md`
 - **视觉事件 → 主动询问（第 9 周：登记 · 去重 · 冷却 · 确认重拍 · 忽略）** → `docs/vision_week9.md`
+- **第 9 周交付总结（主动问人 · 全局可见 · 三通道协同 · 演示剧本 · 答辩口径）** → `docs/week9_synergy_delivery_summary.md`
 - **中期完整任务测试（原始记录 53 条 + 归因清单）** → `docs/midterm_full_task_test.md`
 - **多源状态区分（第 10 周：未尝试 · 失败 · 成功 · 陈旧 · 数据年龄 · 板端观测）** → `docs/multi_source_week10.md`
 - **多源证据交互上下文（第 11 周：三层对照 · 已知事实与追问 · 冲突规则 · 规则版本留档）** → `docs/evidence_context_week11.md`
