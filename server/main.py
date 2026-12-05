@@ -427,32 +427,40 @@ def _vision_inquiry_kind(label, decision):
 
 
 # ---------------------------------------------------------------------------
-# 第 10 周：多源状态区分 —— 未尝试 / 失败 / 成功 / 陈旧
+# 第 10 周：多源状态区分 —— 未尝试 / 失败 / 无解 / 成功 / 陈旧
 #
 # 为什么 /devices 的聚合数不够用：uploads=0 既可能是「板子还没开始采」，也可能是
 # 「IMU 初始化失败」，还可能是「采过、但已经三小时没上报」。三种情况在页面上长得
 # 一模一样，排障只能靠猜。这里给每个源单独算一个状态 + 数据年龄 + 归因明细。
 #
-# 四态判据（互斥，由「最近一次证据」决定，见 _source_state）：
-#   never  未尝试 —— 没有任何成功或失败证据
+# 五态判据（互斥，由「最近一次证据」决定，见 _source_state）：
+#   never  未尝试 —— 没有任何成功、失败或无解证据
 #   failed 失败   —— 最近一次证据是失败（失败任务 / 识别失败 / 板端观测 ok=0）
+#   no_fix 无解   —— 尝试过、链路正常，但本次没拿到结果（第 13 周新增）
 #   ok     成功   —— 最近一次证据是成功，且年龄 <= 该源的陈旧阈值
 #   stale  陈旧   —— 最近一次证据是成功，但年龄 > 阈值
 #
+# 「无解」为什么不能并进别的态：并进 failed 会让人去修一个没坏的能力；并进 stale
+# 是明明刚拿到新观测却说数据旧；并进 never 是明明试过却说没试。三句都是错话。
+# 典型来源是「网络在线但位置未更新」—— AP 连着（链路判决没问题），但这个 AP 没
+# 登记过区域，于是位置这一源只能诚实地说「本次无解」。界面上用橙色，不许用红色。
+#
 # 「陈旧」刻意不等于「失败」：主动暂停周期上报、板子断电、WiFi 掉线都会让数据变
 # 陈旧，但最后一次采集本身是成功的。混成一个红灯就会把正常暂停误报成故障。
-# 首页 "/" 的三态（FRESH/STALE/NO_DATA）是同一思路的早期版本，这里把它扩成四态
+# 首页 "/" 的三态（FRESH/STALE/NO_DATA）是同一思路的早期版本，这里把它扩成五态
 # 并推广到全部源；两处判据保持独立，不改动老页面。
 # ---------------------------------------------------------------------------
 SOURCE_STATE_NEVER = "never"
 SOURCE_STATE_FAILED = "failed"
+SOURCE_STATE_NO_FIX = "no_fix"
 SOURCE_STATE_OK = "ok"
 SOURCE_STATE_STALE = "stale"
-SOURCE_STATES = (SOURCE_STATE_NEVER, SOURCE_STATE_FAILED,
+SOURCE_STATES = (SOURCE_STATE_NEVER, SOURCE_STATE_FAILED, SOURCE_STATE_NO_FIX,
                  SOURCE_STATE_OK, SOURCE_STATE_STALE)
 SOURCE_STATE_CN = {
     SOURCE_STATE_NEVER: "未尝试",
     SOURCE_STATE_FAILED: "失败",
+    SOURCE_STATE_NO_FIX: "无解",
     SOURCE_STATE_OK: "成功",
     SOURCE_STATE_STALE: "陈旧",
 }
@@ -463,15 +471,21 @@ SOURCE_STATE_CN = {
 #   evidence=observations               → 观测源，本身不产数据批次，只由板端上报健康
 # 阈值按源的天然节拍定：IMU 每秒一批（90s 没动静就不正常）；照片/语音是按需的
 # （一天没拍很正常，不该报陈旧）；直播 5s 无帧即停；网络/时钟每 60s 观测一次。
+# position 是本项目第一个「真会无解」的源：它派生自 network 观测的 BSSID 查表，
+# 网络通着也可能查不到区域（该 AP 未登记）。阈值 300s 与它的上报节拍无关 ——
+# 位置不需要秒级刷新，5 分钟没新结论才算陈旧。
 SOURCE_SPECS = {
-    "imu":     {"cn": "惯性数据", "evidence": "uploads",      "stale_after_s": 90.0},
-    "camera":  {"cn": "环境照片", "evidence": "photos",       "stale_after_s": 86400.0},
-    "live":    {"cn": "实时画面", "evidence": "memory",       "stale_after_s": LIVE_TIMEOUT_S},
-    "voice":   {"cn": "语音留言", "evidence": "voice_notes",  "stale_after_s": 86400.0},
-    "network": {"cn": "网络连接", "evidence": "observations", "stale_after_s": 180.0},
-    "clock":   {"cn": "时钟同步", "evidence": "observations", "stale_after_s": 180.0},
+    "imu":      {"cn": "惯性数据", "evidence": "uploads",      "stale_after_s": 90.0},
+    "camera":   {"cn": "环境照片", "evidence": "photos",       "stale_after_s": 86400.0},
+    "live":     {"cn": "实时画面", "evidence": "memory",       "stale_after_s": LIVE_TIMEOUT_S},
+    "voice":    {"cn": "语音留言", "evidence": "voice_notes",  "stale_after_s": 86400.0},
+    "network":  {"cn": "网络连接", "evidence": "observations", "stale_after_s": 180.0},
+    "clock":    {"cn": "时钟同步", "evidence": "observations", "stale_after_s": 180.0},
+    "position": {"cn": "位置",     "evidence": "observations", "stale_after_s": 300.0,
+                 # 可选：无解保鲜期，缺省等于 stale_after_s（见 _source_state）。
+                 "no_fix_hold_s": 300.0},
 }
-SOURCE_ORDER = ("imu", "camera", "live", "voice", "network", "clock")
+SOURCE_ORDER = ("imu", "camera", "live", "voice", "network", "clock", "position")
 
 # 阈值可用 SENSOR_SOURCE_STALE_S="imu=30,clock=600" 覆盖（逗号分隔 k=v）。
 # 只接受注册表里已有的源和正数：写错的键静默忽略，不让一个笔误把整张表打回默认。
@@ -494,17 +508,48 @@ OBS_MAX_DETAIL_LEN = 200
 OBS_MAX_METRICS_LEN = 1024
 OBS_SOURCES = SOURCE_ORDER          # 数据源也允许上报健康（如摄像头初始化失败）
 
+# 观测的三种结果。为什么要单独一列而不是复用 ok：
+#   ok      = 1  成功拿到结果
+#   fail    = 0  尝试了、但失败（能力坏了 / 调用报错）→ 判 failed
+#   no_fix  = 0  尝试了、能力也正常，但本次没有结果（AP 未登记位置）→ 判 no_fix
+# 后两者在库里 ok 都是 0，只看布尔列永远分不开 —— 这正是「网络在线但位置未更新」
+# 这个需求的核心缺口。老固件不写 outcome 时按 ok 推导（1→ok / 0→fail）。
+OBS_OUTCOMES = ("ok", "fail", "no_fix")
 
-def _source_state(last_ok_at, last_fail_at, stale_after_s, now):
-    """四态判据的唯一实现（/sources 与观测回执共用，避免两处各写一套）。
 
-    失败与成功同一时刻时判失败（>=）：宁可多报一次故障，也不要把刚发生的失败
-    被一条同秒的成功证据盖掉。
+def _source_state(last_ok_at, last_fail_at, stale_after_s, now,
+                  last_no_fix_at=None, no_fix_hold_s=None):
+    """五态判据的唯一实现（/sources 与观测回执共用，避免两处各写一套）。
+
+    顺序写死，保证互斥：
+      无任何证据                                   → never
+      最近一次尝试是失败（fail 不早于 ok / no_fix）  → failed
+      no_fix 晚于最近成功，且仍在保鲜期内            → no_fix
+      从未成功过（但有尝试）                         → stale
+      距最近成功 > 阈值                              → stale
+      其余                                          → ok
+
+    两个刻意的细节：
+      * 失败与成功同一时刻时判失败（>=）：宁可多报一次故障，也不要把刚发生的失败
+        被一条同秒的成功证据盖掉。失败与 no_fix 同刻同理 —— 一次真实的失败不该
+        被同秒的「无解」稀释成橙色工况。
+      * no_fix 有保鲜期（no_fix_hold_s，缺省等于该源 TTL）：5 分钟前的一次无解
+        不能永远挂在界面上冒充「现在也没解」，超时后降级为 stale，并在归因里写明
+        「最后一次尝试无解（X 前），此后没有新尝试」。
     """
-    if last_ok_at is None and last_fail_at is None:
+    if last_ok_at is None and last_fail_at is None and last_no_fix_at is None:
         return SOURCE_STATE_NEVER
-    if last_fail_at is not None and (last_ok_at is None or last_fail_at >= last_ok_at):
+    if (last_fail_at is not None
+            and (last_ok_at is None or last_fail_at >= last_ok_at)
+            and (last_no_fix_at is None or last_fail_at >= last_no_fix_at)):
         return SOURCE_STATE_FAILED
+    if (last_no_fix_at is not None
+            and no_fix_hold_s is not None
+            and (last_ok_at is None or last_no_fix_at >= last_ok_at)
+            and (now - last_no_fix_at) <= no_fix_hold_s):
+        return SOURCE_STATE_NO_FIX
+    if last_ok_at is None:
+        return SOURCE_STATE_STALE
     if (now - last_ok_at) > stale_after_s:
         return SOURCE_STATE_STALE
     return SOURCE_STATE_OK
@@ -555,6 +600,8 @@ CONTEXT_RULES = {
     "R5": "冲突显式化：两条证据互相矛盾时列进 conflicts，不静默取一条",
     "R6": "可解释优先：主动暂停导致的陈旧进 explained，不算冲突",
     "R7": "用户纠错优先：人纠正或选稍后之后，抑制窗内不再重复提醒，配置变更逐版留档",
+    "R8": ("无解不等于故障：尝试过、链路与能力正常但本次没拿到结果判 no_fix，"
+           "超保鲜期降级陈旧，不算失败、进待确认而不进冲突"),
 }
 CONTEXT_CONFLICT_CN = {
     "C1": "板端报摄像头失败，但窗口内有新照片",
@@ -658,7 +705,7 @@ _initialized = False
 
 # _table_columns() 的白名单（见该函数 docstring）。
 _SQL_TABLES = ("uploads", "samples", "tasks", "device_control", "photos", "events",
-               "voice_notes", "vision_results", "vision_feedback")
+               "voice_notes", "vision_results", "vision_feedback", "observations")
 
 
 # ---------------------------------------------------------------------------
@@ -874,6 +921,32 @@ def _migrate_photos_meta(conn):
         "CREATE INDEX IF NOT EXISTS idx_photos_expires"
         " ON photos (expires_at) WHERE expires_at IS NOT NULL"
     )
+
+
+def _migrate_observations_columns(conn):
+    """老库补 observations.outcome / origin（第 13 周，五态 + 可反查）。
+
+    outcome：历史行只有 ok 布尔列，没有「失败」与「无解」的区别 —— 那时它们本来
+    也分不出来。回填按最保守的语义做：ok=1 → 'ok'，ok=0 → 'fail'。也就是历史里
+    的每一次失败仍算失败，不会因为升级服务端就突然多出一堆橙色「无解」。
+
+    origin：区分「板端上报的事实」与「服务端算出来的结论」。位置是查表派生的，
+    如果混进 observations 时不打标，第 11 周的可解释链就变成系统自己给自己作证。
+    历史行一律记为 device —— 它们确实都来自板端。
+
+    本列不做 NOT NULL：SQLite 不能给已存在的表加带默认值的非空列，
+    读取侧用 COALESCE 兜住。
+    """
+    cols = _table_columns(conn, "observations")
+    if "outcome" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN outcome TEXT")
+        conn.execute(
+            "UPDATE observations SET outcome=CASE WHEN ok=1 THEN 'ok' ELSE 'fail' END"
+            " WHERE outcome IS NULL"
+        )
+    if "origin" not in cols:
+        conn.execute(
+            "ALTER TABLE observations ADD COLUMN origin TEXT DEFAULT 'device'")
 
 
 def _migrate_photos_purged(conn):
@@ -1109,8 +1182,10 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS observations (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id   TEXT NOT NULL,
-                    source      TEXT NOT NULL,      -- imu/camera/live/voice/network/clock
-                    ok          INTEGER NOT NULL,   -- 1=成功 0=失败
+                    source      TEXT NOT NULL,      -- imu/camera/live/voice/network/clock/position
+                    ok          INTEGER NOT NULL,   -- 1=成功 0=失败或无解
+                    outcome     TEXT,               -- ok/fail/no_fix（老库回填，第 13 周）
+                    origin      TEXT DEFAULT 'device',  -- device / server_derived
                     detail      TEXT,               -- 一句话原因或度量
                     metrics     TEXT,               -- JSON：rssi_dbm/ip/epoch_ms/whoami…
                     ts_ms       INTEGER,            -- 板端观测时刻（未对时时不可信）
@@ -1212,6 +1287,7 @@ def init_db():
             _migrate_photos_meta(conn)
             _migrate_photos_purged(conn)
             _migrate_photos_index(conn)
+            _migrate_observations_columns(conn)
             # 第 7 周权限/审计：采集会话 + 只追加流水；首次启动回填历史 camera 任务。
             capture_svc.ensure_schema(conn)
             capture_svc.backfill(conn)
@@ -2517,13 +2593,35 @@ def validate_observation(payload):
         return False, (f"unknown 'source' {source!r} "
                        f"(expect one of {', '.join(OBS_SOURCES)})")
 
+    # outcome 是「失败」与「无解」的唯一区分点（第 13 周）。缺省由 ok 推导，
+    # 这样老固件、老脚本一行不改也能继续工作 —— 新语义只在需要时才显式给。
+    raw_outcome = payload.get("outcome")
+    outcome = None
+    if raw_outcome is not None:
+        if not isinstance(raw_outcome, str):
+            return False, "'outcome' must be a string"
+        outcome = raw_outcome.strip().lower()
+        if outcome not in OBS_OUTCOMES:
+            return False, (f"unknown 'outcome' {outcome!r} "
+                           f"(expect one of {', '.join(OBS_OUTCOMES)})")
+
     raw_ok = payload.get("ok")
-    if isinstance(raw_ok, bool):
+    if raw_ok is None and outcome in ("fail", "no_fix"):
+        # 只写 outcome 时 ok 隐含为 0：板端脚本不必同时写两个相关字段。
+        ok = False
+    elif isinstance(raw_ok, bool):
         ok = raw_ok
     elif isinstance(raw_ok, int) and raw_ok in (0, 1):
         ok = bool(raw_ok)
     else:
         return False, "'ok' must be a boolean or 0/1"
+
+    if outcome is None:
+        outcome = "ok" if ok else "fail"
+    elif ok != (outcome == "ok"):
+        # ok=true + outcome=no_fix、ok=false + outcome=ok 都自相矛盾：直接拒掉，
+        # 不让一句口误在库里留下一个永远解释不通的状态。
+        return False, (f"'ok'={str(ok).lower()} contradicts 'outcome'={outcome!r}")
 
     detail = payload.get("detail")
     if detail is not None and not isinstance(detail, str):
@@ -2555,6 +2653,7 @@ def validate_observation(payload):
         "device_id": device_id,
         "source": source,
         "ok": ok,
+        "outcome": outcome,
         "detail": detail,
         "metrics": metrics_json,
         "ts_ms": ts_ms,
@@ -5753,6 +5852,11 @@ def _observation_view(row):
         "source": d["source"],
         "source_cn": SOURCE_SPECS.get(d["source"], {}).get("cn", d["source"]),
         "ok": bool(d["ok"]),
+        # 老行没有 outcome（升级前的库在迁移时已回填；内存里的旧对象没有就推导）。
+        "outcome": (d.get("outcome")
+                    or ("ok" if d["ok"] else "fail")),
+        # device = 板端上报的事实；server_derived = 服务端算出来的结论（如位置查表）。
+        "origin": (d.get("origin") or "device"),
         "detail": d.get("detail"),
         "metrics": metrics,
         "ts_ms": ts,
@@ -5765,13 +5869,20 @@ def _observation_view(row):
     }
 
 
-def _obs_latest(conn, device_id, source, ok=None):
-    """某设备某源最近一条观测（ok=None 不限成败）。走 idx_obs_device_source。"""
+def _obs_latest(conn, device_id, source, ok=None, exclude_outcome=None):
+    """某设备某源最近一条观测（ok=None 不限成败）。走 idx_obs_device_source。
+
+    exclude_outcome 用于「取失败原因」：no_fix 行的 ok 也是 0，若不排除，
+    「最近一次失败」会把一条无解观测抓来当归因，用户会看到自相矛盾的文案。
+    """
     sql = "SELECT * FROM observations WHERE device_id=? AND source=?"
     args = [device_id, source]
     if ok is not None:
         sql += " AND ok=?"
         args.append(1 if ok else 0)
+    if exclude_outcome is not None:
+        sql += " AND COALESCE(outcome,'')<>?"
+        args.append(exclude_outcome)
     sql += " ORDER BY received_at DESC, id DESC LIMIT 1"
     return conn.execute(sql, args).fetchone()
 
@@ -5837,8 +5948,13 @@ def _fmt_age(seconds):
     return f"{int(s // 86400)} 天 {int(s % 86400 // 3600)} 小时"
 
 
-def _source_note(src, state, age_s, stale_after_s, reason, paused):
-    """一句话归因 —— 四态本身只是标签，这里解释「为什么是这个态」。"""
+def _source_note(src, state, age_s, stale_after_s, reason, paused,
+                 no_fix_age_s=None, no_fix_hold_s=None):
+    """一句话归因 —— 五态本身只是标签，这里解释「为什么是这个态」。
+
+    界面上要的是三段式：什么态 / 凭什么 / 该怎么办。前两段由 state + age 给，
+    第三段全靠这里 —— 所以每一句都要说到「要不要人去修」。
+    """
     if state == SOURCE_STATE_NEVER:
         if src == "live":
             return ("还没有帧。直播证据只在内存保留最新一帧，"
@@ -5848,7 +5964,25 @@ def _source_note(src, state, age_s, stale_after_s, reason, paused):
         return "还没有任何成功或失败证据：板端没上报过，也没报过失败。"
     if state == SOURCE_STATE_FAILED:
         return f"最近一次证据是失败：{reason or '板端未给出原因'}。"
+    if state == SOURCE_STATE_NO_FIX:
+        # 这一句是整个五态存在的理由：能力没坏、链路也通，只是这次没有结果。
+        # 必须写「不是设备故障」—— 否则第一反应是去重启板子，问题却不在那儿。
+        head = ("网络在线、定位能力正常" if src == "position"
+                else "链路在线、该源能力正常")
+        hold = f"{no_fix_hold_s:g}s" if no_fix_hold_s is not None else "阈值"
+        return (f"{head}，本次没拿到结果：{reason or '原因未知'}。"
+                f"这是工况、不是设备故障，不需要修设备；"
+                f"若 {hold} 内无新尝试会自动降级为「陈旧」。")
     if state == SOURCE_STATE_STALE:
+        # 无解已过保鲜期：说清「最后一次尝试是什么时候、为什么没更新」，
+        # 而不是含糊地只报一个「陈旧」。
+        if no_fix_age_s is not None and (age_s is None or no_fix_age_s < age_s):
+            head = (f"最后一次尝试无解（{_fmt_age(no_fix_age_s)}前），"
+                    f"此后没有新尝试。")
+            if age_s is None:
+                return head + "从未成功过，需要重新尝试或检查现场。"
+            return head + (f"上次成功在 {_fmt_age(age_s)}前；"
+                           f"可能是暂停/断电/掉线，不是新发生的故障。")
         head = f"上次成功在 {_fmt_age(age_s)}前，超过 {stale_after_s:g}s 阈值。"
         if src == "imu" and paused:
             return head + "周期上报正被主动暂停，陈旧是预期行为，不是故障。"
@@ -5857,11 +5991,11 @@ def _source_note(src, state, age_s, stale_after_s, reason, paused):
 
 
 def _device_sources(conn, device_id, now=None):
-    """一台设备 × 六个源的四态明细（列表，顺序 = SOURCE_ORDER）。
+    """一台设备 × 七个源的明细（列表，顺序 = SOURCE_ORDER）。
 
     每个源的成功/失败证据来自两处，取**较晚**的那条定状态：
       ① 数据证据：uploads / photos / voice_notes 入库，或 capture/camera 任务失败
-      ② 板端观测：observations 里该源的 ok=1 / ok=0
+      ② 板端观测：observations 里该源的 ok=1 / ok=0 / outcome=no_fix
     这样「照片刚入库、但板端同时报摄像头初始化失败」不会被数据盖掉，
     反过来「板端说网络好了、但三小时没数据」也不会被观测盖掉。
     """
@@ -5901,12 +6035,19 @@ def _device_sources(conn, device_id, now=None):
         live_at = float(entry["received_at"]) if entry else None
         live_seq = entry["seq"] if entry else None
 
+    # 五态聚合：no_fix 行的 ok 也是 0，所以失败口径必须显式排除它，
+    # 否则「一次无解」会同时被算成一次失败并把 fail_t 顶到最新，
+    # 判据立刻从橙色工况跳成红色故障 —— 这是最容易写错的一处。
     obs_agg = {r["source"]: r for r in conn.execute(
         "SELECT source, COUNT(*) AS n,"
         " SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END) AS ok_n,"
-        " SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS fail_n,"
         " MAX(CASE WHEN ok=1 THEN received_at END) AS ok_t,"
-        " MAX(CASE WHEN ok=0 THEN received_at END) AS fail_t"
+        " SUM(CASE WHEN ok=0 AND COALESCE(outcome,'')<>'no_fix'"
+        "     THEN 1 ELSE 0 END) AS fail_n,"
+        " MAX(CASE WHEN ok=0 AND COALESCE(outcome,'')<>'no_fix'"
+        "     THEN received_at END) AS fail_t,"
+        " SUM(CASE WHEN outcome='no_fix' THEN 1 ELSE 0 END) AS no_fix_n,"
+        " MAX(CASE WHEN outcome='no_fix' THEN received_at END) AS no_fix_t"
         " FROM observations WHERE device_id=? GROUP BY source",
         (device_id,)).fetchall()}
 
@@ -5929,6 +6070,10 @@ def _device_sources(conn, device_id, now=None):
                     "reason": None, "extra": {}},
         "clock": {"ok_at": None, "ok_n": 0, "fail_at": None, "fail_n": 0,
                   "reason": None, "extra": {}},
+        # 位置不产数据批次，全部证据来自板端/服务端派生观测（BSSID 查表结果）。
+        # 它也是唯一一个「网络明明通着、却经常没有结果」的源，no_fix 在这里出现。
+        "position": {"ok_at": None, "ok_n": 0, "fail_at": None, "fail_n": 0,
+                     "reason": None, "extra": {}},
     }
 
     out = []
@@ -5937,18 +6082,33 @@ def _device_sources(conn, device_id, now=None):
         d = data[src]
         ok_at, fail_at = d["ok_at"], d["fail_at"]
         ok_n, fail_n, reason = d["ok_n"], d["fail_n"], d["reason"]
+        no_fix_at, no_fix_n, no_fix_reason = None, 0, None
         oa = obs_agg.get(src)
         if oa is not None:
             ok_at = _max_ts(ok_at, oa["ok_t"])
             ok_n += oa["ok_n"] or 0
             fail_n += oa["fail_n"] or 0
+            no_fix_n = oa["no_fix_n"] or 0
+            no_fix_at = oa["no_fix_t"]
+            if no_fix_at is not None:
+                # 无解的归因与失败是两套话术，必须分别取：取错就会出现
+                # 「无解：最近一次证据是失败」这种自相矛盾的句子。
+                nf = conn.execute(
+                    "SELECT detail FROM observations WHERE device_id=? AND source=?"
+                    " AND outcome='no_fix' ORDER BY received_at DESC, id DESC LIMIT 1",
+                    (device_id, src)).fetchone()
+                no_fix_reason = nf["detail"] if nf is not None else None
             if oa["fail_t"] is not None and (fail_at is None or oa["fail_t"] >= fail_at):
                 fail_at = oa["fail_t"]
-                fo = _obs_latest(conn, device_id, src, ok=False)
+                fo = _obs_latest(conn, device_id, src, ok=False,
+                                 exclude_outcome="no_fix")
                 reason = (fo["detail"] if fo is not None else None) or "板端上报失败"
         stale_after = spec["stale_after_s"]
-        state = _source_state(ok_at, fail_at, stale_after, now)
+        no_fix_hold = spec.get("no_fix_hold_s") or stale_after
+        state = _source_state(ok_at, fail_at, stale_after, now,
+                              last_no_fix_at=no_fix_at, no_fix_hold_s=no_fix_hold)
         age_s = round(now - ok_at, 3) if ok_at is not None else None
+        no_fix_age_s = round(now - no_fix_at, 3) if no_fix_at is not None else None
         obs = _obs_latest(conn, device_id, src)
         out.append({
             "source": src,
@@ -5963,10 +6123,19 @@ def _device_sources(conn, device_id, now=None):
             "last_ok_at_str": _fmt_time(ok_at),
             "last_fail_at": fail_at,
             "last_fail_at_str": _fmt_time(fail_at),
+            "last_no_fix_at": no_fix_at,
+            "last_no_fix_at_str": _fmt_time(no_fix_at),
+            "no_fix_age_s": no_fix_age_s,
+            "no_fix_hold_s": no_fix_hold,
             "fail_reason": reason if state == SOURCE_STATE_FAILED else None,
+            "no_fix_reason": no_fix_reason,
             "ok_count": ok_n,
             "fail_count": fail_n,
-            "note": _source_note(src, state, age_s, stale_after, reason, paused),
+            "no_fix_count": no_fix_n,
+            "note": _source_note(
+                src, state, age_s, stale_after,
+                no_fix_reason if state == SOURCE_STATE_NO_FIX else reason,
+                paused, no_fix_age_s=no_fix_age_s, no_fix_hold_s=no_fix_hold),
             "observation": _observation_view(obs) if obs is not None else None,
             "extra": d["extra"],
         })
@@ -5999,10 +6168,12 @@ async def post_observation(request: Request):
     try:
         _prune_observations(conn, result["device_id"], result["source"], now)
         cur = conn.execute(
-            "INSERT INTO observations (device_id, source, ok, detail, metrics,"
-            " ts_ms, received_at, ip) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO observations (device_id, source, ok, outcome, origin,"
+            " detail, metrics, ts_ms, received_at, ip)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
             (result["device_id"], result["source"], 1 if result["ok"] else 0,
-             result["detail"], result["metrics"], result["ts_ms"], now, ip))
+             result["outcome"], "device", result["detail"], result["metrics"],
+             result["ts_ms"], now, ip))
         conn.commit()
         row = conn.execute("SELECT * FROM observations WHERE id=?",
                            (cur.lastrowid,)).fetchone()
@@ -6113,8 +6284,14 @@ def list_observations(request: Request):
 # 全部只读派生，唯一的写动作是把检出的冲突留档（_record_context_conflicts）。
 # ---------------------------------------------------------------------------
 def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
-                  device_ts_ms=None):
-    """一条原始观测。板端时刻只在可信时才当 epoch 展示（R3）。"""
+                  device_ts_ms=None, outcome=None, origin=None):
+    """一条原始观测。板端时刻只在可信时才当 epoch 展示（R3）。
+
+    outcome 与 ok 并存：ok 只有真假，分不出「失败」和「无解」。L1 是证据层，
+    它必须保留这个区别，否则上层再怎么判都还原不出「网络在线但位置未更新」。
+    origin 同理：`observations#12(device)` 与 `(server_derived)` 是两种证据，
+    混在一起会让「凭什么说它在这」变成系统自证。
+    """
     usable = device_ts_ms is not None and device_ts_ms >= EPOCH_SANE_MS
     age = round(now - received_at, 3) if received_at is not None else None
     return {
@@ -6124,6 +6301,8 @@ def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
         "table": table,
         "ref": str(ref),
         "ok": bool(ok),
+        "outcome": outcome or ("ok" if ok else "fail"),
+        "origin": origin or "device",
         "text": text,
         "device_ts_ms": device_ts_ms,
         "device_ts_usable": usable,
@@ -6206,15 +6385,20 @@ def _ctx_raw_evidence(conn, device_id, now):
     for src in SOURCE_ORDER:
         o = _obs_latest(conn, device_id, src)
         if o is not None:
+            oc = o["outcome"] or ("ok" if o["ok"] else "fail")
+            if oc == "no_fix":
+                text = o["detail"] or "本次没有拿到结果（能力正常，不是故障）"
+            else:
+                text = o["detail"] or ("板端自检通过" if o["ok"] else "板端自检失败")
             out.append(_ctx_raw_item(
-                src, "observations", o["id"], bool(o["ok"]),
-                o["detail"] or ("板端自检通过" if o["ok"] else "板端自检失败"),
-                o["received_at"], now, win(src), o["ts_ms"]))
+                src, "observations", o["id"], bool(o["ok"]), text,
+                o["received_at"], now, win(src), o["ts_ms"], outcome=oc,
+                origin=(o["origin"] if "origin" in o.keys() else "device")))
     return out
 
 
 def _ctx_derived(sources, raw):
-    """L2：六源四态 + 指回 L1 的 evidence_refs。状态本身复用 _device_sources。"""
+    """L2：七源五态 + 指回 L1 的 evidence_refs。状态本身复用 _device_sources。"""
     refs = {}
     for r in raw:
         refs.setdefault(r["source"], []).append(r["evidence_id"])
@@ -6228,6 +6412,7 @@ def _ctx_derived(sources, raw):
         d["within_window"] = bool(s["age_s"] is not None
                                   and s["age_s"] <= s["stale_after_s"])
         d["rule_id"] = ("R4" if state == SOURCE_STATE_NEVER else
+                        "R8" if state == SOURCE_STATE_NO_FIX else
                         "R2" if state == SOURCE_STATE_FAILED else "R1")
         d["rule_version"] = CONTEXT_RULE_VERSION
         out.append(d)
@@ -6505,6 +6690,19 @@ def _ctx_pending(derived, decisions, conflicts, reminders):
                 "options": ["这个源本来就没启用", "让板端补报一次自检", "建一个任务试一次"],
                 "evidence_refs": list(d["evidence_refs"]),
                 "rule_id": "R4",
+                "rule_version": CONTEXT_RULE_VERSION,
+            })
+        elif d["state"] == SOURCE_STATE_NO_FIX:
+            out.append({
+                "pending_id": f"src#{d['source']}",
+                "source": d["source"],
+                "question": (f"{d['name_cn']}本次没有结果（能力正常），"
+                             f"要现在处理吗？"),
+                "why": d["note"],
+                "options": ["去登记这个 AP 的位置", "换个位置再试一次",
+                            "这是正常工况，暂不处理"],
+                "evidence_refs": list(d["evidence_refs"]),
+                "rule_id": "R8",
                 "rule_version": CONTEXT_RULE_VERSION,
             })
         elif d["state"] == SOURCE_STATE_FAILED:
@@ -6984,7 +7182,7 @@ def _reminder_source_evidence(conn, device_id, start, end):
     }
     for src, sql in queries.items():
         out[src] = conn.execute(sql, (device_id, start, end)).fetchone()["n"]
-    for src in ("network", "clock"):
+    for src in ("network", "clock", "position"):
         out[src] = conn.execute(
             "SELECT COUNT(*) AS n FROM observations"
             " WHERE device_id=? AND source=? AND received_at>=? AND received_at<?",

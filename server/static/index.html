@@ -406,9 +406,10 @@
     font-size: var(--fs-sm); border: 1px solid var(--border); border-radius: 5px;
   }
   .vision-modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
-  /* ---------- 多源状态区分（第 10 周） ----------
-     四态配色沿用首页 "/" 三态的语言：绿=在更新、黄=没在更新、红=失败、灰=没试过。
-     「陈旧」刻意用黄不用红 —— 它不是故障。 */
+  /* ---------- 多源状态区分（第 10 周，第 13 周扩成五态） ----------
+     配色沿用首页 "/" 三态的语言：绿=在更新、黄=没在更新、红=失败、灰=没试过。
+     「陈旧」刻意用黄不用红 —— 它不是故障。
+     「无解」刻意用橙也不用红 —— 链路和能力都正常，只是这次没拿到结果。 */
   .src-counts { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
   .src-count {
     border: 1px solid var(--border); border-radius: 14px; background: #fff;
@@ -425,6 +426,8 @@
   .src-card.ok { border-left-color: #1a7f37; }
   .src-card.stale { border-left-color: #d29922; }
   .src-card.failed { border-left-color: #cf222e; }
+  /* 无解：橙色，刻意不用红 —— 红色会让人以为设备坏了，而这态恰恰是「设备没坏」 */
+  .src-card.no_fix { border-left-color: #e16f24; }
   .src-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .src-name { font-size: var(--fs-sm); font-weight: 600; }
   .src-chip {
@@ -434,6 +437,7 @@
   .src-chip.ok { background: #dafbe1; color: #1a7f37; border-color: #aceebb; }
   .src-chip.stale { background: #fff8c5; color: #9a6700; border-color: #eed888; }
   .src-chip.failed { background: #ffebe9; color: #cf222e; border-color: #ffcecb; }
+  .src-chip.no_fix { background: #ffefe2; color: #b8500f; border-color: #ffd4b3; }
   .src-chip.never { background: #eaeef2; color: #57606a; border-color: #d0d7de; }
   .src-age { font-size: var(--fs-xs); color: var(--muted); margin-left: auto; }
   .src-note { margin: 6px 0 0; font-size: var(--fs-xs); color: var(--text); line-height: 1.7; }
@@ -1091,14 +1095,18 @@
 
   <p class="hint">
     只看「实时数据」页的批次数是不够的：<code>uploads=0</code> 既可能是<b>还没开始采</b>，
-    也可能是<b>IMU 探测失败</b>，还可能是<b>采过但已经很久没上报</b>。这里把六个源
-    （惯性数据 / 环境照片 / 实时画面 / 语音留言 / 网络连接 / 时钟同步）各自算成一个状态：<br>
-    <b>未尝试</b>（灰）没有任何成功或失败证据；
+    也可能是<b>IMU 探测失败</b>，还可能是<b>采过但已经很久没上报</b>。这里把七个源
+    （惯性数据 / 环境照片 / 实时画面 / 语音留言 / 网络连接 / 时钟同步 / 位置）各自算成一个状态：<br>
+    <b>未尝试</b>（灰）没有任何成功、失败或无解证据；
     <b>失败</b>（红）最近一次证据是失败，并带上原因；
+    <b>无解</b>（橙）尝试过、链路也正常，但这次没拿到结果（例如网络在线、该 AP 未登记位置）——
+    <b>这不是设备故障</b>，不需要修东西；
     <b>成功</b>（绿）最近一次证据是成功且还在该源的陈旧阈值内；
     <b>陈旧</b>（黄）上次成功已超过阈值。<br>
     <b>陈旧不等于失败</b>：主动暂停周期上报、板子断电、WiFi 掉线都会让数据变陈旧，
     但最后一次采集本身是成功的 —— 所以暂停中的惯性数据会明确写「不是故障」。<br>
+    <b>无解也不等于失败</b>：把它塞进「失败」会让人去修一个没坏的能力；塞进「陈旧」是明明
+    刚拿到新观测却说数据旧；塞进「未尝试」是明明试过却说没试。三句都是错话，所以要单独一态。<br>
     判据取「最近一次证据」，证据有两类：① 数据入库 / 任务失败 / 语音识别结果；
     ② 板端每 60s 上报的<b>观测</b>（<code>POST /api/v1/observations</code>，
     带 RSSI、IP、SNTP 状态、IMU 自检与读失败计数）。两类证据谁更晚谁说了算，
@@ -1129,7 +1137,7 @@
   <p class="hint">
     「多源状态」页回答<b>每个源现在什么状态</b>；这一页回答<b>凭什么这么说、还有什么没确认</b>。
     数据分三层：<b>原始观测</b>（L1，具体某条记录，带 <code>表名#主键</code>）、
-    <b>派生状态</b>（L2，六源四态，指回它引用的 L1 证据）、
+    <b>派生状态</b>（L2，七源五态，指回它引用的 L1 证据）、
     <b>交互决策</b>（L3，还没收口的询问与还没执行完的任务）。
     每层都带<b>证据来源、更新时间、时间窗和规则号</b>，规则版本 <code id="ctxRuleVer">—</code>
     一起存进冲突记录，所以口径改了以后旧样例仍然解释得通。<br>

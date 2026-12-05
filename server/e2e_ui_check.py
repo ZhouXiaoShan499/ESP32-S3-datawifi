@@ -961,8 +961,8 @@ def main_run():
 
     st, body = get_json("/api/v1/sources?device_id=" + DEV)
     by_src = {s["source"]: s for s in body["sources"]}
-    check("sources api derives four states per source",
-          st == 200 and len(body["sources"]) == 6
+    check("sources api derives five states per source",
+          st == 200 and len(body["sources"]) == len(main.SOURCE_ORDER)
           and by_src["imu"]["state"] == "ok"
           and by_src["network"]["state"] == "ok"
           and by_src["clock"]["state"] == "failed"
@@ -984,15 +984,30 @@ def main_run():
     check("sources badge flags the failed source",
           "1 个源失败" in field(doms, "sourcesBadge"), field(doms, "sourcesBadge"))
     counts = any_text(doms, "sourcesCounts")
-    check("sources counts show all four states",
-          all(w in counts for w in ("成功", "陈旧", "失败", "未尝试")), counts[:200])
+    check("sources counts show all five states",
+          all(w in counts for w in ("成功", "无解", "陈旧", "失败", "未尝试")),
+          counts[:200])
     grid = any_text(doms, "sourcesGrid")
     check("source cards carry per-source state",
           'data-source="network" data-state="ok"' in grid
           and 'data-source="clock" data-state="failed"' in grid
           and 'data-source="imu"' in grid, grid[:260])
+    check("seventh position card starts as never",
+          'data-source="position" data-state="never"' in grid, grid[:300])
     check("failed source card explains why",
           "SNTP 未同步" in grid and "最近一次证据是失败" in grid, grid[:260])
+    # 第七源真造一条 no_fix：橙色「无解」与「不是设备故障」必须真的渲染出来。
+    st, body = post_json("/api/v1/observations",
+                         {"device_id": DEV, "source": "position",
+                          "outcome": "no_fix", "detail": "该 AP 未登记位置"})
+    check("position observation accepted with outcome=no_fix",
+          st == 201 and body["observation"]["outcome"] == "no_fix",
+          str(body)[:220])
+    doms_nf = dump_dom(browser, BASE + "/ui/#tab=sources")
+    grid_nf = any_text(doms_nf, "sourcesGrid")
+    check("no_fix card is orange and says it is not a fault",
+          'data-source="position" data-state="no_fix"' in grid_nf
+          and "无解" in grid_nf and "不是设备故障" in grid_nf, grid_nf[:320])
     check("sources hint separates stale from failed",
           "陈旧不等于失败" in doms and "主动暂停" in doms, "hint")
     obs_tb = tbody_html(doms, "obsHistoryBody")
@@ -1021,7 +1036,7 @@ def main_run():
     st, ctx = get_json("/api/v1/context?device_id=" + DEV)
     check("context api returns three layers",
           st == 200 and ctx["rule_version"] == "ctx-2"
-          and len(ctx["derived"]) == 6 and len(ctx["raw"]) > 0
+          and len(ctx["derived"]) == len(main.SOURCE_ORDER) and len(ctx["raw"]) > 0
           and isinstance(ctx["decisions"], list), str(ctx)[:200])
     check("raw layer points back at concrete rows",
           all(r["layer"] == "raw" and "#" in r["evidence_id"]
@@ -1029,7 +1044,7 @@ def main_run():
           str(ctx["raw"][0])[:200])
     check("derived layer carries refs window and rule",
           all(d["layer"] == "derived" and d["window_s"] > 0
-              and d["rule_id"] in ("R1", "R2", "R4")
+              and d["rule_id"] in main.CONTEXT_RULES
               and d["rule_version"] == "ctx-2" for d in ctx["derived"]),
           str(ctx["derived"][0])[:200])
     check("imu derived state links its raw evidence",
@@ -1089,14 +1104,14 @@ def main_run():
     check("context panel shows the rule version",
           any_text(domc, "ctxRuleVer") == "ctx-2", any_text(domc, "ctxRuleVer"))
     rules = any_text(domc, "ctxRules")
-    check("context panel lists all seven rules",
-          all(("R%d" % i) in rules for i in range(1, 8)), rules[:200])
+    check("context panel lists all eight rules",
+          all(("R%d" % i) in rules for i in range(1, 9)), rules[:200])
     reply = any_text(domc, "ctxReply")
     check("context reply renders known facts and questions",
           "已知事实：" in reply and "待确认：" in reply, reply[:200])
     layers = tbody_html(domc, "ctxLayerBody")
     check("three-layer table has one row per source",
-          tbody_rows(domc, "ctxLayerBody") == 6
+          tbody_rows(domc, "ctxLayerBody") == len(main.SOURCE_ORDER)
           and 'data-source="camera"' in layers and 'data-source="imu"' in layers,
           layers[:240])
     check("three-layer table links raw evidence ids",
@@ -1273,7 +1288,7 @@ def main_run():
     check("compare uses equal windows on both sides",
           st == 200 and cmp["window_s"] == 600
           and cmp["before"]["window_s"] == cmp["after"]["window_s"]
-          and cmp["split_version"] == 6 and len(cmp["by_source"]) == 6,
+          and cmp["split_version"] == 6 and len(cmp["by_source"]) == len(main.SOURCE_ORDER),
           str(cmp)[:240])
     check("compare counts reminders and recapture tasks",
           cmp["before"]["reminders"] >= 4 and cmp["after"]["reminders"] == 0
@@ -1331,7 +1346,7 @@ def main_run():
           any_text(domr2, "rmCompareReply")[:220])
     stb = tbody_html(domr2, "rmSourceBody")
     check("multi-source increment table covers six sources",
-          tbody_rows(domr2, "rmSourceBody") == 6 and "查不到" in stb
+          tbody_rows(domr2, "rmSourceBody") == len(main.SOURCE_ORDER) and "查不到" in stb
           and "直播只在内存留最新一帧" in stb, stb[:260])
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))

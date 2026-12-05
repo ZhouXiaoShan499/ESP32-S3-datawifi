@@ -74,8 +74,11 @@ def sources(dev=DEV):
     return body, {s["source"]: s for s in body["sources"]}
 
 
-def obs(source, ok, detail=None, metrics=None, ts_ms=None, dev=DEV, expect=201):
+def obs(source, ok, detail=None, metrics=None, ts_ms=None, dev=DEV, expect=201,
+        outcome=None):
     payload = {"device_id": dev, "source": source, "ok": ok}
+    if outcome is not None:
+        payload["outcome"] = outcome
     if detail is not None:
         payload["detail"] = detail
     if metrics is not None:
@@ -121,18 +124,20 @@ def backdate(sql, args):
 def main_run():
     checks = 0
 
-    # ---- 1 空库：六源全部「未尝试」 -------------------------------------
+    # ---- 1 空库：七源全部「未尝试」 -------------------------------------
     body, by = sources()
     assert [s["source"] for s in body["sources"]] == list(main.SOURCE_ORDER), body
     assert all(s["state"] == "never" for s in body["sources"]), body
-    assert body["states"] == {"never": 6, "failed": 0, "ok": 0, "stale": 0}, body
+    expect_states = {s: 0 for s in main.SOURCE_STATES}
+    expect_states["never"] = len(main.SOURCE_ORDER)
+    assert body["states"] == expect_states, body
     assert by["imu"]["age_s"] is None and by["imu"]["last_ok_at"] is None, by["imu"]
     assert "未尝试" in by["network"]["note"], by["network"]
     r = client.get("/api/v1/sources")
     assert r.status_code == 400, r.text
     r = client.get("/api/v1/sources", params={"device_id": "../etc"})
     assert r.status_code == 400, r.text
-    print("[PASS] 空库六源全「未尝试」，计数 never=6；缺/非法 device_id 均 400")
+    print("[PASS] 空库七源全「未尝试」，计数 never=7；缺/非法 device_id 均 400")
     checks += 1
 
     # ---- 2 imu 成功 + /devices 不受影响 ---------------------------------
@@ -409,7 +414,7 @@ def main_run():
         assert s["state"] in main.SOURCE_STATES, s
         assert s["state_cn"] == main.SOURCE_STATE_CN[s["state"]], s
         assert s["note"], s
-    print("[PASS] 四态计数合计=6，每源都有中文态与归因文案，无第五种状态")
+    print("[PASS] 五态计数合计=7，每源都有中文态与归因文案，状态取值都在 SOURCE_STATES 内")
     checks += 1
 
     # ---- 17 鉴权与既有板端接口一致 ----------------------------------------
@@ -443,6 +448,117 @@ def main_run():
     _, by = sources()
     assert by["imu"]["state"] == "ok", by["imu"]
     print("[PASS] 陈旧阈值可按源调整（SENSOR_SOURCE_STALE_S / 注册表），改回即恢复")
+    checks += 1
+
+    # ---- 19 第 13 周：position 源注册 -------------------------------------
+    POS = "esp32s3-eye-position"
+    _, by = sources(POS)
+    assert "position" in by, sorted(by)
+    assert by["position"]["state"] == "never", by["position"]
+    assert by["position"]["state_cn"] == "未尝试", by["position"]
+    assert by["position"]["stale_after_s"] == 300.0, by["position"]
+    assert by["position"]["no_fix_hold_s"] == 300.0, by["position"]
+    print("[PASS] 第七源 position 已注册：空库「未尝试」，陈旧阈值与无解保鲜期均 300s")
+    checks += 1
+
+    # ---- 20 「网络在线但位置未更新」→ no_fix（橙色工况，不是故障） --------
+    r = obs("position", False, outcome="no_fix", detail="该 AP 未登记位置", dev=POS)
+    assert r["observation"]["outcome"] == "no_fix", r
+    assert r["observation"]["ok"] is False, r
+    assert r["observation"]["origin"] == "device", r   # 板端自报，不是服务端派生
+    assert r["source_state"]["state"] == "no_fix", r["source_state"]
+    body, by = sources(POS)
+    pos = by["position"]
+    assert pos["state"] == "no_fix" and pos["state_cn"] == "无解", pos
+    assert "不是设备故障" in pos["note"], pos
+    assert "未登记位置" in pos["note"], pos
+    assert pos["no_fix_count"] == 1, pos
+    assert pos["fail_count"] == 0, pos          # 无解绝不能被算成一次失败
+    assert pos["fail_reason"] is None, pos
+    assert body["states"]["no_fix"] == 1, body["states"]
+    print("[PASS] 网络在线但位置未更新 → 「无解」橙色态；归因写明不是故障，失败计数仍为 0")
+    checks += 1
+
+    # ---- 21 后来拿到解 → 成功；再漫游到未登记 AP → 又变无解 --------------
+    obs("position", True, detail="3F-A 区", dev=POS)
+    _, by = sources(POS)
+    pos = by["position"]
+    assert pos["state"] == "ok" and pos["age_s"] < 5, pos
+    assert pos["no_fix_count"] == 1 and pos["fail_count"] == 0, pos   # 历史无解仍保留
+    obs("position", False, outcome="no_fix", detail="漫游到未登记 AP", dev=POS)
+    _, by = sources(POS)
+    assert by["position"]["state"] == "no_fix", by["position"]
+    assert "漫游到未登记 AP" in by["position"]["note"], by["position"]
+    print("[PASS] 无解→成功→再无解：状态跟着最近一次尝试走，历史无解次数保留")
+    checks += 1
+
+    # ---- 22 无解过了保鲜期 → 降级「陈旧」，而非永远挂着「现在也没解」 -----
+    backdate("DELETE FROM observations WHERE device_id=?", (POS,))
+    obs("position", True, detail="旧的成功", dev=POS)
+    backdate("UPDATE observations SET received_at=? WHERE device_id=?",
+             (time.time() - 700, POS))
+    obs("position", False, outcome="no_fix", detail="过期无解", dev=POS)
+    backdate("UPDATE observations SET received_at=? WHERE device_id=? AND outcome='no_fix'",
+             (time.time() - 400, POS))
+    _, by = sources(POS)
+    pos = by["position"]
+    assert pos["state"] == "stale", pos
+    assert "最后一次尝试无解" in pos["note"], pos
+    assert 395 < pos["no_fix_age_s"] < 405, pos
+    assert pos["age_s"] > 695, pos
+    print("[PASS] 无解超保鲜期（400s > 300s）→ 降级「陈旧」，文案写明最后一次尝试何时无解")
+    checks += 1
+
+    # ---- 23 判据纯函数的边界（不依赖数据库时间精度） ----------------------
+    ss = main._source_state
+    t = 1000.0
+    assert ss(None, None, 90, t) == "never"
+    assert ss(None, None, 300, t, last_no_fix_at=None) == "never"
+    assert ss(t, t, 90, t) == "failed"                       # 成功与失败同刻 → 失败
+    assert ss(t - 1, t, 90, t) == "failed"                   # 成功 1s 前、失败 0s 前
+    assert ss(t, t - 5, 90, t) == "ok"                       # 成功更新
+    assert ss(t - 10, None, 300, t, last_no_fix_at=t, no_fix_hold_s=300) == "no_fix"
+    assert ss(t - 10, None, 300, t, last_no_fix_at=t - 400, no_fix_hold_s=300) == "ok"
+    assert ss(None, None, 300, t, last_no_fix_at=t - 400, no_fix_hold_s=300) == "stale"
+    assert ss(None, t, 300, t, last_no_fix_at=t - 10, no_fix_hold_s=300) == "failed"
+    assert ss(None, t - 10, 300, t, last_no_fix_at=t, no_fix_hold_s=300) == "no_fix"
+    assert ss(t - 500, None, 90, t) == "stale"
+    print("[PASS] 五态判据边界：同刻判失败、失败优先于无解、无解优先于陈旧、超期降级")
+    checks += 1
+
+    # ---- 24 outcome 校验与向后兼容 ----------------------------------------
+    r = client.post("/api/v1/observations",
+                    json={"device_id": POS, "source": "position", "ok": False,
+                          "outcome": "bogus"})
+    assert r.status_code == 400, r.text
+    r = client.post("/api/v1/observations",
+                    json={"device_id": POS, "source": "position", "ok": True,
+                          "outcome": "no_fix"})
+    assert r.status_code == 400 and "contradicts" in r.text, r.text
+    # 只写 outcome、省略 ok：ok 隐含为 0（板端脚本不必同时写两个相关字段）
+    r = client.post("/api/v1/observations",
+                    json={"device_id": POS, "source": "position",
+                          "outcome": "no_fix", "detail": "省略 ok"})
+    assert r.status_code == 201, r.text
+    assert r.json()["observation"]["ok"] is False, r.text
+    # 老固件不写 outcome：由 ok 推导，语义与升级前一致
+    r = client.post("/api/v1/observations",
+                    json={"device_id": POS, "source": "network", "ok": 0})
+    assert r.status_code == 201 and r.json()["observation"]["outcome"] == "fail", r.text
+    r = client.post("/api/v1/observations",
+                    json={"device_id": POS, "source": "network", "ok": True})
+    assert r.json()["observation"]["outcome"] == "ok", r.text
+    print("[PASS] outcome 校验：非法值/自相矛盾 400；省略 ok 与不写 outcome 都向后兼容")
+    checks += 1
+
+    # ---- 25 观测历史逐行带 outcome（下钻时也能分清失败与无解） -------------
+    r = client.get("/api/v1/observations",
+                   params={"device_id": POS, "source": "position", "limit": 50})
+    assert r.status_code == 200, r.text
+    rows = r.json()["observations"]
+    assert any(o["outcome"] == "no_fix" for o in rows), rows
+    assert all(o["outcome"] in main.OBS_OUTCOMES for o in rows), rows
+    print("[PASS] 观测历史逐行带 outcome：失败与无解在流水里也分得开")
     checks += 1
 
     print("\n全部通过：%d 项断言" % checks)

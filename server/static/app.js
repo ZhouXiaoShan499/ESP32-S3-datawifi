@@ -91,7 +91,7 @@ const INQUIRY_SIGNAL = {
 /* 第 10 周：多源状态。同样必须放在文件靠上处 —— 深链直达「多源状态」tab 时
    首轮 poll() 就会调 refreshSources()，常量留在后面会命中 TDZ。 */
 const OBS_HISTORY_LIMIT = 12;
-const SOURCE_STATE_ORDER = ['ok', 'stale', 'failed', 'never'];
+const SOURCE_STATE_ORDER = ['ok', 'no_fix', 'stale', 'failed', 'never'];
 
 /* 第 11 周：交互上下文。同样必须靠上 —— 深链 #tab=context 时首轮 poll() 就会调
    refreshContext()。冲突样例只取最近 10 条：留档接口本身能翻到 200 条，
@@ -3020,7 +3020,7 @@ async function saveVisionFeedback() {
 /* ------------------------------------------------------------------ *
  *  多源状态区分（第 10 周）
  *
- *  六个源各自一张四态卡片 + 一张板端观测流水表。数据来自 GET /api/v1/sources
+ *  七个源各自一张五态卡片 + 一张板端观测流水表。数据来自 GET /api/v1/sources
  *  （下钻接口，不进 800 ms 主轮询的常驻请求；/devices 保持原样不动）。
  *  渲染一律 createElement + textContent：detail / note 是板端上报的自由文本，
  *  拼 innerHTML 等于把存储型 XSS 的入口开给任何能 POST 观测的客户端。
@@ -3032,7 +3032,7 @@ function renderSourceCounts(data) {
   if (!box) return;
   box.innerHTML = '';
   if (!data) {
-    box.textContent = '—（四态计数未知）';
+    box.textContent = '—（五态计数未知）';
     return;
   }
   const cn = data.state_cn || {};
@@ -3089,12 +3089,18 @@ function renderSources(data) {
     const meta = document.createElement('p');
     meta.className = 'src-meta';
     let m = '证据 ' + s.evidence + ' · 成功 ' + s.ok_count + ' 次 · 失败 ' +
-            s.fail_count + ' 次 · 陈旧阈值 ' + s.stale_after_s + ' s';
+            s.fail_count + ' 次';
+    if (s.no_fix_count) m += ' · 无解 ' + s.no_fix_count + ' 次';
+    m += ' · 陈旧阈值 ' + s.stale_after_s + ' s';
     m += '\n最近成功 ' + (s.last_ok_at_str || '—') +
          ' · 最近失败 ' + (s.last_fail_at_str || '—');
+    if (s.last_no_fix_at_str) m += ' · 最近无解 ' + s.last_no_fix_at_str;
     if (s.observation) {
+      // outcome 才是「失败 / 无解」的分界；只看 ok 会把无解显示成「失败」。
+      const oc = s.observation.outcome || (s.observation.ok ? 'ok' : 'fail');
+      const ocCn = { ok: '正常', fail: '失败', no_fix: '无解' }[oc] || oc;
       m += '\n板端观测 ' + (s.observation.received_at_str || '—') + '：' +
-           (s.observation.detail || (s.observation.ok ? '正常' : '失败'));
+           (s.observation.detail || ocCn);
     }
     meta.textContent = m;
     card.appendChild(meta);
@@ -5976,7 +5982,7 @@ function refreshTab(id) {
   } else if (id === 'event') {
     refreshEvents(true);       // 闭环事件卡片 + 流水表
   } else if (id === 'sources') {
-    refreshSources();          // 六源四态 + 板端观测流水（第 10 周）
+    refreshSources();          // 七源五态 + 板端观测流水（第 10 周）
   } else if (id === 'context') {
     refreshContext();          // 三层对照 + 已知事实 / 待确认 / 冲突（第 11 周）
   } else if (id === 'reminders') {

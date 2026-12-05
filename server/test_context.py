@@ -160,7 +160,7 @@ def conflicts(dev=DEV, **params):
 def main_run():
     checks = 0
 
-    # ---- 1 空库：六源未尝试 → 六条追问，无冲突 ---------------------------
+    # ---- 1 空库：七源未尝试 → 七条追问，无冲突 ---------------------------
     body, by = ctx()
     assert body["rule_version"] == main.CONTEXT_RULE_VERSION == "ctx-2", body
     assert [d["source"] for d in body["derived"]] == list(main.SOURCE_ORDER), body
@@ -168,14 +168,14 @@ def main_run():
     assert all(d["rule_id"] == "R4" for d in body["derived"]), body
     assert body["raw"] == [] and body["decisions"] == [], body
     assert body["conflicts"] == [] and body["explained"] == [], body
-    assert len(body["known_facts"]) == 6, body["known_facts"]
-    assert len(body["pending"]) == 6, body["pending"]
+    assert len(body["known_facts"]) == len(main.SOURCE_ORDER), body["known_facts"]
+    assert len(body["pending"]) == len(main.SOURCE_ORDER), body["pending"]
     assert all(p["rule_id"] == "R4" for p in body["pending"]), body["pending"]
     assert "已知事实" in body["reply"] and "待确认" in body["reply"], body["reply"]
     assert client.get("/api/v1/context").status_code == 400
     assert client.get("/api/v1/context",
                       params={"device_id": "../etc"}).status_code == 400
-    print("[PASS] 空库六源「未尝试」→ 6 条事实 + 6 条追问、零冲突；缺/非法 device_id 均 400")
+    print("[PASS] 空库七源「未尝试」→ 7 条事实 + 7 条追问、零冲突；缺/非法 device_id 均 400")
     checks += 1
 
     # ---- 2 三层对照：raw → derived 的 evidence_refs 必须指得回去 ----------

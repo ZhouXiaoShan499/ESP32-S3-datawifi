@@ -365,7 +365,7 @@ def main_run():
         assert set(m["feedback"]) == set(main.REMINDER_ACTIONS), m
         assert m["reminders"] >= m["repeat_reminders"], m
         assert "by_status" in m["recapture_tasks"], m
-    assert len(cmp["by_source"]) == 6, cmp["by_source"]
+    assert len(cmp["by_source"]) == len(main.SOURCE_ORDER), cmp["by_source"]
     live = next(x for x in cmp["by_source"] if x["source"] == "live")
     assert live["after_evidence"] is None and live["delta"] is None, live
     cam = next(x for x in cmp["by_source"] if x["source"] == "camera")
