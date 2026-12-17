@@ -402,6 +402,7 @@ SYNC_REPORT_EVENT_CN = {
     "drop": "丢弃最旧消息",
     "tx_error": "发送失败",
     "tx_rejected": "被服务端拒绝",
+    "upload": "实时上传后同步",
 }
 SYNC_MSG_ID_RULE = "expect 6-64 chars of [A-Za-z0-9_-]"
 
