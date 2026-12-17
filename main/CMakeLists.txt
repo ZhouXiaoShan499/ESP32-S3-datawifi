@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c"
+idf_component_register(SRCS "main.c" "outbox.c"
                     INCLUDE_DIRS "."
                     REQUIRES
                         json
@@ -26,5 +26,6 @@ idf_component_register(SRCS "main.c"
                         esp_video
                         esp_cam_sensor
                         esp_jpeg
+                        spiffs
                     PRIV_REQUIRES
                         mbedtls)   # base64 for the HTTP Basic auth header
