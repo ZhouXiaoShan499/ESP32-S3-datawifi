@@ -1,0 +1,102 @@
+# 第 14 周：断网时明确告知，恢复后正确补传
+
+## 1. 目标与范围
+
+- 断网/服务端故障期间：**明确告知**（页面显示注入/离线依据、板端 LCD 显示 `NET:--` 与 `OUT:N` 待发条数、闭环事件显示 `LOOP:QUEUED`）。
+- 恢复后：**正确补传**——同一消息用同一 `msg_id` 重发，服务端不重复入库（幂等），并按原观测时间标注补传延迟（`origin_at / received_at / backfill_s / backfilled`）。
+- 服务端提供可控的**故障注入**（真闸门 offline/reject503/rate429 与仅展示 queue_full_hint/switching_notice），联调不依赖真拔网线；**不宣称实现 4G 切换**，仅展示类注入不拦请求、不冒充 4G。
+- 链路判断遵循「没有消息不能当作在线」：注入（injected）→ 窗口内板端自述（device_reported）→ 窗口内服务端观测（server_observed）→ `unknown/none`。
+
+## 2. 服务端（server/main.py）
+
+| 能力 | 说明 |
+| --- | --- |
+| `msg_id` 幂等 | `uploads / photos / observations` 增加 `msg_id` 列与 `(device_id, msg_id)` 部分唯一索引；同 `msg_id` 重发返回 `200 + idempotent:true + 原 id`，不重复写样本/任务。`msg_id` 规则 `^[A-Za-z0-9_-]{6,64}$`，跨设备隔离。 |
+| 补传元数据 | 五类消息流水（`uploads / photos / observations / events / voice_notes`）合并展示：`origin_at / received_at / backfill_s / time_basis(device|server) / backfilled`。延迟 > `SENSOR_BACKFILL_FLAG_S`（默认 15 s）才标「补传」；未对时（`time_basis=server`）不计延迟。 |
+| 同步报告 | `POST /api/v1/sync/report`（设备鉴权）：板端上报 `event / link_state / pending / flushed / dropped / rejected / queue_limit / bytes_used / oldest_ts_ms / newest_ts_ms / detail / ts_ms / msg_id`；带 `msg_id` 幂等；有保留天数与每设备行数上限。 |
+| 状态聚合 | `GET /api/v1/sync/status?device_id=`：`link{state,state_cn,source,source_cn,basis,injected,…}`、`injection`、`injections[]`、`notices[]`、`outbox{reported,…,note}`、`messages[]`、`policy`。outbox 未上报时字段为 `null` 并提示「未知不等于 0」。 |
+| 故障注入 | `POST /api/v1/sync/inject`（运维鉴权）`{device_id, mode, duration_s, reason?}`；`DELETE /api/v1/sync/inject/{device_id}` 手动清除。真闸门：`offline`→503、`reject503`→503、`rate429`→429+`Retry-After: 5`，均带 `X-Injected-Fault` 响应头与 `source:"injected"`、`code: INJECTED_*`。仅展示：`queue_full_hint`、`switching_notice`（只在 status 的 `notices[]` 里展示，不拦请求）。新注入顶替旧注入（旧行 `clear_reason=superseded`）。 |
+| 追溯 | `GET /api/v1/trace?q=` 按 `msg_id / request_id / 行号` 跨表查；`GET /api/v1/sync/policy` 返回原始数据保留口径与控制指令有效期；`GET /api/v1/versions` 列各周口径。 |
+
+自测：`python server/test_sync.py`（11 组断言，独立临时库）。
+
+## 3. 固件（main/main.c + main/outbox.c/.h）
+
+### 3.1 存储
+
+- 新分区 `spool`（`partitions.csv`：`spool, data, spiffs, 0x610000, 0x100000`），`main/CMakeLists.txt` 增加 `spiffs` 依赖。
+- 优先 SD：`/sdcard/outbox`；SD 未挂载时回退 SPIFFS：`/spool/outbox`。
+- 每条消息一个文件：先写 `b%08u.part` 再 `rename` 为 `b%08u.msg`（断电不留半条）；文件头为文本行（`OBX1 / kind / ts_ms / ctype / url` + 空行），其后是原始 body 字节。
+- 上限：`OUTBOX_MAX_MSGS = 64` 条、`OUTBOX_MAX_BYTES = 512 KB`、单条 ≤ 256 KB；满时淘汰最旧并 `dropped++`（跳过正在发送的那条）。
+- 计数持久化：`meta.txt`（`flushed / dropped / rejected`），重启后从目录与 meta 恢复。
+
+### 3.2 入队时机（均带幂等键）
+
+| 消息 | 入队条件 | 幂等键 |
+| --- | --- | --- |
+| upload（周期/按需 IMU 批次） | 离线、429、5xx 或重试耗尽；断网期间采样窗口照常累计（有 outbox 存储时） | body 中 `msg_id`（`up-…`） |
+| photo（camera 任务 JPEG） | 离线、429、5xx/网络错；入队后不再发 `/fail`，补传成功由服务端同事务关闭任务 | URL 查询参数 `msg_id`（`ph-…`） |
+| observation（network/clock/imu） | 服务端 5xx、429 或网络错（断网时 obs_report_task 本就跳过） | body 中 `msg_id`（`ob-…`） |
+| event（闭环触发） | 离线或触发上报失败；LCD 显示 `LOOP:QUEUED` | `request_id`（服务端对重复 trigger 返回 200 idempotent） |
+
+4xx（400/404/409/413/422…，429 除外）视为服务端已拒绝，不重试、不入队。
+
+### 3.3 补传与同步报告（uploader_task）
+
+- 每 `OUTBOX_FLUSH_IDLE_MS = 1000 ms` 唤醒一次；连上 WiFi 后先按序号 FIFO 补传（每次最多 `OUTBOX_FLUSH_BURST = 8` 条），2xx 删除并 `flushed++`，不可重试 4xx 删除并 `rejected++`，429/5xx/401/403/408/网络错保留并停止本轮。
+- 同步报告 `POST /api/v1/sync/report`：重连立即报 `reconnect`，有补传报 `flush`，有实时上传报 `upload`，否则每 60 s 报 `periodic`；内容为 outbox 水位与 `link_state: "online"`。
+- 串口日志统一前缀 `[outbox]`（`enqueue / flush … -> OK|REJECTED|KEEP / dropped oldest / ready`）与 `[sync] report …`。
+
+### 3.4 板端可见提示（LCD）
+
+- 状态行：`Idle/Collecting  NET:--|assoc|<ip>`（断网时 `NET:--`）。
+- 状态栏：`SD:OK 100Hz:OK Live:OFF`；有离线待发时末位变为 `OUT:N`（待发条数）；直播中优先 `Live:ON`。
+- 闭环：离线触发不再 `LOOP:NO NET`，而是入队并显示 `LOOP:QUEUED`（outbox 不可用才回退 `LOOP:NO NET`）。
+
+## 4. Web 前端（server/static/*）
+
+新增第 12 个分区「离线与补传」（`#tab=sync`）：
+
+- 链路卡：判断、依据来源、凭什么、最近证据、判断窗口；离线/注入时 badge 变色。
+- 板端待发（outbox）：`pending / queue_limit / flushed / dropped / rejected / bytes_used / oldest / newest`，未上报时显示「未上报（字段为 null，不显示为 0）」。
+- 消息流水：接收时间 / 类型 / 标识（`msg_id` 或 `rid`）/ 原观测时间 / 补传延迟（超阈值标「超阈值」，未对时显示「—（未对时，不计）」）/ 状态（补传/实时）/ 说明。
+- 故障注入：模式下拉（标注 `[真闸门]`/`[仅展示]`）、时长、原因、下发/清除、生效中说明、注入历史（生效中/已结束（被新注入顶替|手动清除）/已到期）。
+- 追溯：按 `msg_id / request_id / 行号` 查询并表格展示跨表命中。
+- 策略表：原始数据保留口径 + 控制指令有效期。
+
+## 5. 真机验收步骤（第 14 周）
+
+准备：`python server/main.py`（或 VPS 部署），页面打开「离线与补传」分区，板子上电联网后确认出现板端同步报告（`reconnect/periodic`）。
+
+1. **断网明确告知（页面侧注入）**
+   - `POST /api/v1/sync/inject {"device_id":"<id>","mode":"offline","duration_s":120,"reason":"验收断网"}`（或页面下拉「模拟断网」点注入）。
+   - 期望：上传/任务/观测/事件接口返回 503 + `X-Injected-Fault: offline` + `code=INJECTED_OFFLINE`；页面 badge 显示「离线（注入） · 故障注入模拟」；板端 LCD 出现 `NET:--`/`OUT:N`（周期批次与观测进入 outbox，日志 `[outbox] enqueue kind=upload …`）。
+   - 闭环触发（按键）：LCD 显示 `LOOP:QUEUED`，日志 `[loop] trigger QUEUED -> ... (outbox)`。
+2. **仅展示不拦请求**
+   - 注入 `switching_notice`：页面 notices 显示「仅展示 · 不拦请求」，上传仍 201；不清除或清除注入验证历史行。
+3. **恢复后正确补传**
+   - `DELETE /api/v1/sync/inject/<device_id>`（或自然到期），板端下一轮补传：日志 `[outbox] flush b00000001.msg … -> OK`、`[sync] report event=flush … http=201`。
+   - 页面消息流水：旧 upload/photo/observation 标「补传」，补传延迟为 `received_at - origin_at`；`msg_id` 与注入前入队时一致（可用 `/api/v1/trace?q=<msg_id>` 核对）；`待发` 回到 0，`已补传 flushed` 增长。
+   - 若补传的是按需任务（camera/manual）：服务端任务被同一 `request_id` 收尾为 `completed`。
+4. **幂等验证**
+   - 同一 `msg_id` 再发一次返回 `200 + idempotent:true` 且不新增样本/照片；`/api/v1/trace?q=<msg_id>` 只有一行。
+5. **队列上限**
+   - 离线持续超过 64 条（约 64 s 周期批次）后：日志 `[outbox] full: dropped oldest …`，同步报告 `dropped` 增长；恢复后最旧的已被淘汰、其余按序补传。
+
+## 6. 已知边界（不属于第 14 周）
+
+- **不宣称实现 4G 切换**：`switching_notice` 只是展示提示；真实链路由故障注入模拟。
+- **迟到上传与超时任务**：板端补传的按需任务若在补传前服务端已判 `timeout`，当前服务端 `store_upload / store_photo_row` 可能把任务「复活」——留待第 15 周（取消接口 / `cancelled` 状态 / applied 有效期 / `test_faults.py`）处理。
+- 断网期间板端无法向服务端报 `offline`；离线状态由服务端「窗口内无证据 → unknown / 注入 → injected」体现，恢复时板端立刻发 `reconnect`。
+- outbox 不做 application 层压缩；照片单帧 ≤ 256 KB，超出不入队（日志提示）。
+
+## 7. 自测命令
+
+```bash
+python server/test_sync.py          # 服务端离线补传 11 组断言
+python server/e2e_ui_check.py       # 无头浏览器 UI 全量自检（含离线与补传分区）
+python server/test_sources.py && python server/test_context.py && python server/test_events.py
+python server/check_secrets.py
+# 固件（ESP-IDF v5.4.4）
+build_idf.bat                       # 增量编译，确认 BUILD_EXIT=0
+```
