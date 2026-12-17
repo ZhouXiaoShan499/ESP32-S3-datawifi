@@ -21,6 +21,7 @@ test_vision.py / test_vision_inquiry.py 覆盖），因此本脚本只测上下�
 用独立临时库与临时照片目录，不污染正式库。运行：python server/test_context.py
 """
 
+import json
 import os
 import shutil
 import sys
@@ -162,7 +163,7 @@ def main_run():
 
     # ---- 1 空库：七源未尝试 → 七条追问，无冲突 ---------------------------
     body, by = ctx()
-    assert body["rule_version"] == main.CONTEXT_RULE_VERSION == "ctx-2", body
+    assert body["rule_version"] == main.CONTEXT_RULE_VERSION == "ctx-3", body
     assert [d["source"] for d in body["derived"]] == list(main.SOURCE_ORDER), body
     assert all(d["state"] == "never" for d in body["derived"]), body
     assert all(d["rule_id"] == "R4" for d in body["derived"]), body
@@ -200,14 +201,16 @@ def main_run():
 
     # ---- 3 有效时间窗：不要求同时采样 -----------------------------------
     pid = photo()
-    sql("UPDATE uploads SET received_at=? WHERE device_id=?",
-        (time.time() - 400, DEV))
+    old_t = time.time() - 400
+    sql("UPDATE uploads SET received_at=?, ts_ms=? WHERE device_id=?",
+        (old_t, int(old_t * 1000), DEV))
     body, by = ctx()
     assert by["imu"]["state"] == "stale" and by["imu"]["within_window"] is False, by["imu"]
     assert by["camera"]["state"] == "ok" and by["camera"]["within_window"] is True, by["camera"]
     up_raw = raw_of(body, "uploads")[0]
     ph_raw = raw_of(body, "photos")[0]
     assert up_raw["within_window"] is False and ph_raw["within_window"] is True, body["raw"]
+    assert up_raw["time_basis"] == "device" and up_raw["observed_at"] is not None, up_raw
     assert up_raw["window_s"] == 90.0 and ph_raw["window_s"] == 86400.0, body["raw"]
     assert abs(up_raw["received_at"] - ph_raw["received_at"]) > 300, body["raw"]
     print("[PASS] 各源用自己的时间窗：照片刚拍算当前、400s 前的批次算窗口外，两者同处一份上下文")
@@ -219,6 +222,7 @@ def main_run():
     newest = max(raw_of(body, "uploads"), key=lambda r: r["received_at"])
     assert newest["device_ts_usable"] is False, newest
     assert newest["device_ts_str"] is None and newest["device_ts_ms"] == 12345678, newest
+    assert newest["time_basis"] == "server", newest
     trust = next(f for f in body["known_facts"] if f["fact_id"] == "clock#trust")
     assert trust["rule_id"] == "R3", trust
     sql("UPDATE uploads SET ts_ms=? WHERE device_id=? AND ts_ms=?",
@@ -226,7 +230,8 @@ def main_run():
     body, _ = ctx()
     newest = max(raw_of(body, "uploads"), key=lambda r: r["received_at"])
     assert newest["device_ts_usable"] is True and newest["device_ts_str"], newest
-    print("[PASS] R3：ts_ms=12345678 标不可信且不显示时刻；换成合理 epoch 后可信")
+    assert newest["time_basis"] == "device", newest
+    print("[PASS] R3：ts_ms=12345678 标不可信且不显示时刻，回退接收时刻；换成合理 epoch 后按原观测时间")
     checks += 1
 
     # ---- 5 C1 板端报摄像头失败 vs 窗口内新照片 ---------------------------
@@ -244,8 +249,9 @@ def main_run():
     checks += 1
 
     # ---- 6 C2 网络好却没数据 --------------------------------------------
-    sql("UPDATE uploads SET received_at=? WHERE device_id=?",
-        (time.time() - 400, DEV))
+    old_t2 = time.time() - 400
+    sql("UPDATE uploads SET received_at=?, ts_ms=? WHERE device_id=?",
+        (old_t2, int(old_t2 * 1000), DEV))
     obs("network", True, "WiFi 已连接 RSSI=-61dBm", ts_ms=int(time.time() * 1000))
     body, by = ctx()
     assert by["network"]["state"] == "ok", by["network"]
@@ -321,11 +327,11 @@ def main_run():
     for item in body["raw"] + body["derived"] + body["decisions"] \
             + body["known_facts"] + body["pending"] + body["conflicts"] \
             + body["explained"]:
-        assert item["rule_version"] == "ctx-2", item
+        assert item["rule_version"] == "ctx-3", item
         assert item["rule_id"] in main.CONTEXT_RULES or item["rule_id"] in main.CONTEXT_CONFLICT_CN, item
     assert set(body["rules"]) == set(main.CONTEXT_RULES), body["rules"]
     assert body["layer_cn"]["raw"] == "原始观测", body["layer_cn"]
-    print("[PASS] 规则版本 ctx-2 落在每条 raw/derived/decision/事实/追问/冲突/豁免上")
+    print("[PASS] 规则版本 ctx-3 落在每条 raw/derived/decision/事实/追问/冲突/豁免上")
     checks += 1
 
     # ---- 12 冲突留档去重：连查两次不翻倍 ---------------------------------
@@ -341,7 +347,7 @@ def main_run():
     # ---- 13 冲突历史：过滤 / 分页 / 反查 / 参数校验 -----------------------
     all_c = conflicts()
     assert all_c["total"] >= 4, all_c
-    assert all_c["rule_version"] == "ctx-2", all_c
+    assert all_c["rule_version"] == "ctx-3", all_c
     one = conflicts(rule_id="C2", limit=1)
     assert one["count"] == 1 and one["total"] >= 1, one
     rec = one["conflicts"][0]
@@ -420,6 +426,128 @@ def main_run():
     assert not any(c["rule_id"] == "C1" for c in left["conflicts"]), left
     assert left["retention_s"] == main.CONTEXT_CONFLICT_RETENTION_S, left
     print("[PASS] 已过去且超保留期的冲突样例惰性清掉，仍在发生的矛盾照常留档")
+    checks += 1
+
+    # ---- 19 补传按原观测时间解释（第 10 周时间口径）-----------------------
+    dev_t = "esp32s3-eye-ctx-time"
+    old_t3 = time.time() - 400
+    upload(dev=dev_t, ts_ms=int(old_t3 * 1000))
+    sr = client.get("/api/v1/sources", params={"device_id": dev_t})
+    assert sr.status_code == 200, sr.text
+    imu_s = next(s for s in sr.json()["sources"] if s["source"] == "imu")
+    assert imu_s["state"] == "stale" and imu_s["age_s"] >= 390, imu_s
+    t_body, t_by = ctx(dev_t)
+    assert t_by["imu"]["state"] == "stale", t_by["imu"]
+    up_t = raw_of(t_body, "uploads")[0]
+    assert up_t["time_basis"] == "device", up_t
+    assert up_t["within_window"] is False and up_t["age_s"] >= 390, up_t
+    assert abs(up_t["observed_at"] - (up_t["received_at"] - 400)) < 5, up_t
+    trust_t = next(f for f in t_body["known_facts"] if f["fact_id"] == "clock#trust")
+    assert "按原观测时间" in trust_t["text"], trust_t
+    # 板端未对时：ts_ms 是开机秒 → 回退服务端接收时刻，按刚上报解释
+    upload(dev=dev_t, ts_ms=12345678)
+    t_body, t_by = ctx(dev_t)
+    up_t = max(raw_of(t_body, "uploads"), key=lambda x: x["received_at"])
+    assert up_t["time_basis"] == "server" and up_t["within_window"] is True, up_t
+    assert abs(up_t["age_s"]) < 5, up_t
+    assert t_by["imu"]["state"] == "ok", t_by["imu"]
+    # 可信但明显超前（超过容差）→ 同样回退接收时刻
+    future_ms = int((time.time() + 60) * 1000)
+    upload(dev=dev_t, ts_ms=future_ms)
+    t_body, t_by = ctx(dev_t)
+    up_t = next(r for r in raw_of(t_body, "uploads")
+                if r["device_ts_ms"] == future_ms)
+    assert up_t["time_basis"] == "server" and abs(up_t["age_s"]) < 5, up_t
+    assert up_t["device_ts_usable"] is True, up_t
+    print("[PASS] 补传时间口径：可信 ts_ms 按原观测时间（400s 前判陈旧）；未对时/超前回退接收时刻")
+    checks += 1
+
+    # ---- 20 模型推断与观测单列（R9）-------------------------------------
+    pid2 = photo()
+    sql("INSERT OR REPLACE INTO vision_results (photo_id, device_id, label,"
+        " score, decision, scene_label, scene_score, probabilities, model_name,"
+        " model_version, backend, latency_ms, error, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (pid2, DEV, "blocked", 0.93, "ok", None, None,
+         json.dumps({"clear": 0.05, "blocked": 0.93, "degraded": 0.02}),
+         "vision", "test-v9", "torchscript", 12, None, time.time()))
+    body, by = ctx()
+    infer = raw_of(body, "vision_results")
+    assert len(infer) == 1 and infer[0]["ref"] == str(pid2), infer
+    inf = infer[0]
+    assert inf["source"] == "camera" and inf["rule_id"] == "R9", inf
+    assert inf["evidence_type"] == "model_inference", inf
+    assert inf["evidence_type_cn"] == "模型推断" and inf["is_model_inference"] is True, inf
+    assert inf["origin"] == "model_inference", inf
+    assert "模型推断" in inf["text"] and "不是观测事实" in inf["text"], inf
+    assert "不解释为危险" in inf["text"], inf
+    assert inf["rule_version"] == "ctx-3", inf
+    # 观测证据仍在且类型不同：推断不替代观测、不改源状态
+    obs_raw = [r for r in raw_of(body, "photos") if r["evidence_type"] == "observation"]
+    assert obs_raw, body["raw"]
+    assert by["camera"]["state"] == "ok", by["camera"]
+    inf_fact = next(f for f in body["known_facts"]
+                    if f["fact_id"] == "inference#vision_results#%s" % pid2)
+    assert inf_fact["rule_id"] == "R9" and "不是观测事实" in inf_fact["text"], inf_fact
+    assert "模型推断" in body["reply"], body["reply"]
+    assert "R9" in body["rules"] and "R10" in body["rules"], body["rules"]
+    print("[PASS] 模型推断单列：vision_results 标 model_inference/R9，不替代观测、不改源状态、不解释为危险")
+    checks += 1
+
+    # ---- 21 待确认可回答 + 短期澄清（R10）--------------------------------
+    body, _ = ctx()
+    vp = next(p for p in body["pending"] if p["pending_id"] == "src#voice")
+    assert vp["answerable"] is True and vp["answer_hint"], vp
+    pending_dec = next((p for p in body["pending"] if not p["answerable"]), None)
+    assert pending_dec is not None and pending_dec["answer_hint"], body["pending"]
+    assert ("提醒与纠错" in pending_dec["answer_hint"]
+            or "事件闭环" in pending_dec["answer_hint"]), pending_dec
+    # 参数校验与不可回答
+    assert client.post("/api/v1/context/pending/answer",
+                       json={"device_id": DEV, "pending_id": "src#voice"}).status_code == 400
+    assert client.post("/api/v1/context/pending/answer",
+                       json={"device_id": DEV, "pending_id": "src#voice",
+                             "answer": ""}).status_code == 400
+    r409 = client.post("/api/v1/context/pending/answer",
+                       json={"device_id": DEV,
+                             "pending_id": pending_dec["pending_id"],
+                             "answer": "确认"})
+    assert r409.status_code == 409 and r409.json()["code"] == "NOT_ANSWERABLE", r409.text
+    assert r409.json()["hint"], r409.json()
+    r404 = client.post("/api/v1/context/pending/answer",
+                       json={"device_id": DEV, "pending_id": "src#nope",
+                             "answer": "随便"})
+    assert r404.status_code == 404, r404.text
+    # 回答 → 进 clarified + 回复带已澄清
+    r200 = client.post("/api/v1/context/pending/answer",
+                       json={"device_id": DEV, "pending_id": "src#voice",
+                             "answer": "这个源本来就没启用", "by": "web"})
+    assert r200.status_code == 200 and r200.json()["ok"] is True, r200.text
+    assert r200.json()["ttl_s"] == main.CONTEXT_ANSWER_TTL_S, r200.json()
+    body, _ = ctx()
+    assert not any(p["pending_id"] == "src#voice" for p in body["pending"]), body["pending"]
+    cl = next(c for c in body["clarified"] if c["pending_id"] == "src#voice")
+    assert cl["clarified"] is True and cl["answer"] == "这个源本来就没启用", cl
+    assert cl["answered_at_str"] and cl["rule_version"] == "ctx-3", cl
+    assert cl["answer_ttl_s"] == main.CONTEXT_ANSWER_TTL_S, cl
+    assert body["answers_ttl_s"] == main.CONTEXT_ANSWER_TTL_S, body.get("answers_ttl_s")
+    assert "已澄清" in body["reply"] and "这个源本来就没启用" in body["reply"], body["reply"]
+    # TTL 内可改答：留最新一条
+    r200b = client.post("/api/v1/context/pending/answer",
+                        json={"device_id": DEV, "pending_id": "src#voice",
+                              "answer": "没启用，先不用管"})
+    assert r200b.status_code == 200, r200b.text
+    body, _ = ctx()
+    cls = [c for c in body["clarified"] if c["pending_id"] == "src#voice"]
+    assert len(cls) == 1 and cls[0]["answer"] == "没启用，先不用管", cls
+    # 超过 TTL：回答失效，重新列为待确认
+    sql("UPDATE context_answers SET answered_at=? WHERE device_id=? AND pending_id=?",
+        (time.time() - main.CONTEXT_ANSWER_TTL_S - 10, DEV, "src#voice"))
+    body, _ = ctx()
+    assert any(p["pending_id"] == "src#voice" for p in body["pending"]), body["pending"]
+    assert not any(c["pending_id"] == "src#voice" for c in body["clarified"]), body["clarified"]
+    assert "已澄清" not in body["reply"], body["reply"]
+    print("[PASS] 待确认可回答（R10）：可回答项带选项/提示，决策项 409；回答进 clarified 与 reply，TTL 后回到待确认")
     checks += 1
 
     print("\n全部通过：%d 项断言" % checks)

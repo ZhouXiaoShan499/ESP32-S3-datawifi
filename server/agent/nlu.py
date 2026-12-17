@@ -49,14 +49,15 @@ class NLUParser:
         from .prompt import build_system_prompt, build_user_message
         from .config import AGENT_NLU_MODE
         if AGENT_NLU_MODE == "keyword":
-            return self._fallback(user_input, context)
+            return self._fallback(
+                user_input, context, "AGENT_NLU_MODE=keyword（主动禁用模型调用）")
         # 客户端不可用（未装 openai 库 / key 为空 / base_url 配错）也算「LLM 不可达」，
         # 必须走本地关键词回退，而不是把 500 抛给调用方。
         try:
             self._ensure_client()
         except Exception as e:                       # noqa: BLE001
             _warn_nlu_unavailable(e)
-            return self._fallback(user_input, context)
+            return self._fallback(user_input, context, f"LLM 客户端不可用：{e}")
         system = build_system_prompt(self._allowed)
         user_msg = build_user_message(user_input, context)
         messages = [
@@ -76,7 +77,7 @@ class NLUParser:
                         elapsed, getattr(resp.usage, "total_tokens", "?"))
         except Exception as e:
             logger.error("NLU parse error: %s", e)
-            return self._fallback(user_input, context)
+            return self._fallback(user_input, context, f"LLM 调用失败：{e}")
         parsed = None
         try:
             parsed = json.loads(raw)
@@ -93,7 +94,8 @@ class NLUParser:
                     except json.JSONDecodeError:
                         continue
             if not isinstance(parsed, dict):
-                return self._fallback(user_input, context)
+                return self._fallback(user_input, context,
+                                      "LLM 返回不是合法 JSON 对象")
         return {
             "intent": parsed.get("intent", ""),
             "parameters": parsed.get("parameters", {}),
@@ -101,10 +103,14 @@ class NLUParser:
             "ambiguous": bool(parsed.get("ambiguous", False)),
             "clarification_message": parsed.get("clarification_message", ""),
             "clarification_options": parsed.get("clarification_options", []),
+            # 实际解析路径：llm / keyword_fallback（回退时带原因，响应原样透出）
+            "parser_mode": "llm",
+            "parser_model": self._cfg.get("model") or "",
+            "fallback_reason": "",
             "raw": raw}
 
-    def _fallback(self, text: str, context: Optional[Dict[str, Any]] = None
-                  ) -> Dict[str, Any]:
+    def _fallback(self, text: str, context: Optional[Dict[str, Any]] = None,
+                  reason: str = "") -> Dict[str, Any]:
         """LLM 不可用时的本地关键词回退。
 
         安全原则：查询优先于动作、否定句绝不执行、单字「采/查」不当作动作。
@@ -122,6 +128,8 @@ class NLUParser:
                 "ambiguous": ambiguous,
                 "clarification_message": message,
                 "clarification_options": options or [],
+                "parser_mode": "keyword_fallback",
+                "fallback_reason": reason,
             }
 
         # 第 9 周：只有「确实有一条未终态视觉询问」时，才把「好 / 确认」这类
@@ -161,6 +169,13 @@ class NLUParser:
                 "", 0.35, ambiguous=True,
                 message="这条输入包含否定或取消含义，我没有执行设备动作。",
                 options=["查看任务状态", "查看最新数据"])
+
+        # 位置 / 坐标类问法统一走 query_context：由工具按 position 源五态回答
+        # （未尝试 / 无解 / 陈旧 / 失败必须说明不足，绝不生成坐标）。
+        # 必须排在下面「数据/最新」兜底之前，否则「设备的位置」会被 query_latest 吞掉。
+        if any(w in t for w in ("位置", "坐标", "定位", "在哪", "哪个房间",
+                                  "哪个区域", "什么地方", "哪一层", "哪层")):
+            return out("query_context", 0.88)
 
         # 第 11 周：解释类问法必须排在下面「数据/最新」兜底之前，
         # 否则「为什么没有数据」会被 query_latest 吞掉，答成一个数而不是一份上下文。

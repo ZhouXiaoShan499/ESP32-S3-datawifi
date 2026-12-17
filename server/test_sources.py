@@ -90,9 +90,9 @@ def obs(source, ok, detail=None, metrics=None, ts_ms=None, dev=DEV, expect=201,
     return r.json()
 
 
-def upload(dev=DEV, n=3, request_id=None):
+def upload(dev=DEV, n=3, request_id=None, ts_ms=None):
     payload = {"device_id": dev, "source": "qma6100p", "unit": "m/s^2",
-               "ts_ms": int(time.time() * 1000),
+               "ts_ms": int(time.time() * 1000) if ts_ms is None else ts_ms,
                "samples": [{"seq": i, "t_ms": i * 10,
                             "ax": 0.1, "ay": 0.2, "az": 9.8} for i in range(n)]}
     if request_id:
@@ -156,8 +156,9 @@ def main_run():
     checks += 1
 
     # ---- 3 imu 陈旧 -----------------------------------------------------
-    backdate("UPDATE uploads SET received_at=? WHERE device_id=?",
-             (time.time() - 400, DEV))
+    old_src_t = time.time() - 400
+    backdate("UPDATE uploads SET received_at=?, ts_ms=? WHERE device_id=?",
+             (old_src_t, int(old_src_t * 1000), DEV))
     body, by = sources()
     imu = by["imu"]
     assert imu["state"] == "stale", imu
@@ -559,6 +560,221 @@ def main_run():
     assert any(o["outcome"] == "no_fix" for o in rows), rows
     assert all(o["outcome"] in main.OBS_OUTCOMES for o in rows), rows
     print("[PASS] 观测历史逐行带 outcome：失败与无解在流水里也分得开")
+    checks += 1
+
+    # ==== 位置源 P1：ap_locations 登记 + network 派生 position 观测 =========
+    P1 = "esp32s3-eye-pos-p1"
+    P1_NEW = "esp32s3-eye-pos-p1-nobssid"
+    P1_LEGACY = "esp32s3-eye-pos-p1-legacy"
+
+    # ---- 26 AP 登记接口：校验 / 归一化 / upsert ---------------------------
+    r = client.get("/api/v1/position/ap-locations")
+    assert r.status_code == 200 and r.json()["count"] == 0, r.text
+    r = client.post("/api/v1/position/ap-locations",
+                    json={"bssid": "not-a-bssid", "label": "x"})
+    assert r.status_code == 400, r.text
+    r = client.post("/api/v1/position/ap-locations",
+                    json={"bssid": "00:00:00:00:00:00", "label": "x"})
+    assert r.status_code == 400, r.text
+    r = client.post("/api/v1/position/ap-locations",
+                    json={"bssid": "AA:BB:CC:DD:EE:11", "label": "  "})
+    assert r.status_code == 400, r.text
+    r = client.post("/api/v1/position/ap-locations",
+                    json={"bssid": "AA-BB-CC-DD-EE-11", "label": "3F-A 区",
+                          "note": "会议室旁"})
+    assert r.status_code == 200, r.text
+    loc = r.json()["ap_location"]
+    assert loc["bssid"] == "aa:bb:cc:dd:ee:11", loc
+    assert loc["label"] == "3F-A 区" and loc["note"] == "会议室旁", loc
+    assert loc["updated_by"] == "web:anonymous", loc      # open 模式只记录不拦截
+    # 无分隔大写形式也认，且同 BSSID 再登记是更新而非新增
+    r = client.post("/api/v1/position/ap-locations",
+                    json={"bssid": "AABBCCDDEE11", "label": "3F-B 区"})
+    assert r.status_code == 200, r.text
+    assert r.json()["ap_location"]["label"] == "3F-B 区", r.text
+    r = client.get("/api/v1/position/ap-locations",
+                   params={"device_id": P1})
+    body_ap = r.json()
+    assert body_ap["count"] == 1, body_ap
+    assert body_ap["current"] is None and "还没有网络观测" in body_ap["current_hint"], body_ap
+    print("[PASS] AP 登记：非法/全零 BSSID 与空区域名 400；大写/短横/无分隔归一化为小写冒号；同 BSSID 更新不重复")
+    checks += 1
+
+    # ---- 27 network 观测带已登记 BSSID → 服务端派生 position=ok -----------
+    r = obs("network", True, detail="WiFi 已连接 RSSI=-58dBm",
+            metrics={"rssi_dbm": -58, "bssid": "AA:BB:CC:DD:EE:11",
+                     "ip": "192.168.1.50", "link_up": True}, dev=P1)
+    po = r["position_observation"]
+    assert po is not None, r
+    assert po["origin"] == "server_derived", po
+    assert po["outcome"] == "ok" and po["ok"] is True, po
+    assert po["detail"] == "3F-B 区", po
+    assert r["position_state"]["state"] == "ok", r["position_state"]
+    _, by = sources(P1)
+    pos = by["position"]
+    assert pos["state"] == "ok" and pos["ok_count"] == 1, pos
+    assert pos["fail_count"] == 0, pos
+    assert pos["observation"]["origin"] == "server_derived", pos["observation"]
+    assert by["network"]["state"] == "ok", by["network"]
+    print("[PASS] network 观测带已登记 BSSID → 派生 position 观测 ok（区域名、origin=server_derived），/sources 位置源成功")
+    checks += 1
+
+    # ---- 28 未登记 BSSID → 派生 no_fix（橙），不算失败、不是故障 ----------
+    r = obs("network", True, metrics={"rssi_dbm": -70,
+                                      "bssid": "11:22:33:44:55:66"}, dev=P1)
+    po = r["position_observation"]
+    assert po is not None and po["origin"] == "server_derived", po
+    assert po["outcome"] == "no_fix" and po["ok"] is False, po
+    assert po["detail"] == main.POSITION_NO_FIX_DETAIL, po
+    _, by = sources(P1)
+    pos = by["position"]
+    assert pos["state"] == "no_fix" and pos["state_cn"] == "无解", pos
+    assert "未登记位置" in pos["note"] and "不是设备故障" in pos["note"], pos
+    assert pos["fail_count"] == 0 and pos["no_fix_count"] == 1, pos
+    print("[PASS] network 观测带未登记 BSSID → 派生 position=no_fix；失败计数仍 0，文案写明未登记位置、不是故障")
+    checks += 1
+
+    # ---- 29 没带 bssid / network 失败 → 不派生（不冒充位置证据） ----------
+    r = obs("network", True, metrics={"rssi_dbm": -60}, dev=P1_NEW)
+    assert r["position_observation"] is None, r
+    assert r["position_state"]["state"] == "never", r["position_state"]
+    r = obs("network", False, detail="WiFi 未连接",
+            metrics={"bssid": "aa:bb:cc:dd:ee:11"}, dev=P1_NEW)
+    assert r["position_observation"] is None, r
+    _, by = sources(P1_NEW)
+    assert by["position"]["state"] == "never", by["position"]
+    assert by["network"]["state"] == "failed", by["network"]
+    # 老固件：带 IP/RSSI 但没有 bssid → GET 里如实说明，不拿老数据冒充当前位置
+    obs("network", True, metrics={"rssi_dbm": -60, "ip": "192.168.1.51"},
+        dev=P1_LEGACY)
+    r = client.get("/api/v1/position/ap-locations", params={"device_id": P1_LEGACY})
+    j = r.json()
+    assert j["current"] is None and "bssid" in j["current_hint"], j
+    print("[PASS] 无 bssid 或 network 失败不派生（position 保持未尝试）；老固件由 current_hint 如实说明")
+    checks += 1
+
+    # ---- 30 对在线未登记 AP 登记 → 立刻重算；注销 → 立刻变 no_fix -------
+    r = client.get("/api/v1/position/ap-locations", params={"device_id": P1})
+    j = r.json()
+    assert j["current"]["bssid"] == "11:22:33:44:55:66", j
+    assert j["current"]["registered"] is False and j["current"]["rssi_dbm"] == -70, j
+    assert j["position_state"]["state"] == "no_fix", j
+    r = client.post("/api/v1/position/ap-locations",
+                    json={"bssid": "11:22:33:44:55:66", "label": "2F-会议室"})
+    assert r.status_code == 200, r.text
+    assert P1 in r.json()["recomputed_for"], r.json()
+    _, by = sources(P1)
+    assert by["position"]["state"] == "ok", by["position"]
+    assert by["position"]["observation"]["detail"] == "2F-会议室", by["position"]
+    r = client.delete("/api/v1/position/ap-locations/11:22:33:44:55:66")
+    assert r.status_code == 200, r.text
+    assert P1 in r.json()["recomputed_for"], r.json()
+    _, by = sources(P1)
+    assert by["position"]["state"] == "no_fix", by["position"]
+    assert "未登记位置" in by["position"]["note"], by["position"]
+    r = client.delete("/api/v1/position/ap-locations/11:22:33:44:55:66")
+    assert r.status_code == 404, r.text
+    print("[PASS] 登记在线未登记 AP → 立刻重算为 ok（recomputed_for 含设备）；注销 → 立刻重算为 no_fix；重复注销 404")
+    checks += 1
+
+    # ---- 31 /context 的 L1 证据带 origin=server_derived 与 outcome --------
+    r = client.get("/api/v1/context", params={"device_id": P1})
+    assert r.status_code == 200, r.text
+    ctx = r.json()
+    raw_pos = [x for x in ctx["raw"]
+               if x["source"] == "position" and x["evidence_id"].startswith("observations#")]
+    assert raw_pos, ctx["raw"]
+    latest_pos = raw_pos[0]
+    assert latest_pos["origin"] == "server_derived", latest_pos
+    assert latest_pos["outcome"] == "no_fix", latest_pos
+    der_pos = next(d for d in ctx["derived"] if d["source"] == "position")
+    assert der_pos["state"] == "no_fix" and der_pos["rule_id"] == "R8", der_pos
+    assert der_pos["evidence_refs"] == [latest_pos["evidence_id"]], der_pos
+    print("[PASS] /context：位置源 L1 带 origin=server_derived + outcome=no_fix，L2 规则 R8 且 evidence_refs 指回该行")
+    checks += 1
+
+    # ---- 32 登记写接口的鉴权：token 模式 401/403/200 ----------------------
+    os.environ["SENSOR_AUTH_MODE"] = "token"
+    os.environ["SENSOR_OPERATOR_TOKEN"] = "op-secret"
+    os.environ["SENSOR_VIEWER_TOKEN"] = "view-secret"
+    try:
+        payload = {"bssid": "aa:bb:cc:dd:ee:ff", "label": "鉴权区"}
+        r = client.post("/api/v1/position/ap-locations", json=payload)
+        assert r.status_code == 401, r.text
+        r = client.post("/api/v1/position/ap-locations", json=payload,
+                        headers={"Authorization": "Bearer view-secret"})
+        assert r.status_code == 403, r.text
+        r = client.post("/api/v1/position/ap-locations", json=payload,
+                        headers={"Authorization": "Bearer op-secret"})
+        assert r.status_code == 200, r.text
+        assert r.json()["ap_location"]["updated_by"] == "web:operator", r.text
+        r = client.delete("/api/v1/position/ap-locations/aa:bb:cc:dd:ee:ff")
+        assert r.status_code == 401, r.text
+        r = client.delete("/api/v1/position/ap-locations/aa:bb:cc:dd:ee:ff",
+                          headers={"Authorization": "Bearer view-secret"})
+        assert r.status_code == 403, r.text
+        r = client.delete("/api/v1/position/ap-locations/aa:bb:cc:dd:ee:ff",
+                          headers={"Authorization": "Bearer op-secret"})
+        assert r.status_code == 200, r.text
+        # 读接口不要求 token（页面与 /sources 一致）
+        r = client.get("/api/v1/position/ap-locations")
+        assert r.status_code == 200, r.text
+    finally:
+        os.environ.pop("SENSOR_AUTH_MODE", None)
+        os.environ.pop("SENSOR_OPERATOR_TOKEN", None)
+        os.environ.pop("SENSOR_VIEWER_TOKEN", None)
+    print("[PASS] 位置登记鉴权：token 模式无 token 401、viewer 403、operator 200/200；读接口不要求 token")
+    checks += 1
+
+    # ---- 33 补传按原观测时间解释（第 10 周时间口径）-----------------------
+    t_dev = "esp32s3-eye-sources-time"
+    old_ms = int((time.time() - 400) * 1000)
+    upload(dev=t_dev, ts_ms=old_ms)
+    _, by = sources(t_dev)
+    imu = by["imu"]
+    assert imu["state"] == "stale", imu
+    assert 390 < imu["age_s"] < 410, imu
+    assert "90s 阈值" in imu["note"], imu
+    c = client.get("/api/v1/context", params={"device_id": t_dev}).json()
+    up_raw = [x for x in c["raw"] if x["table"] == "uploads"]
+    assert len(up_raw) == 1, up_raw
+    assert up_raw[0]["time_basis"] == "device", up_raw[0]
+    assert up_raw[0]["within_window"] is False, up_raw[0]
+    assert abs(up_raw[0]["observed_at"] - (up_raw[0]["received_at"] - 400)) < 5, up_raw[0]
+    # 未对时（ts_ms 为开机秒）→ 回退服务端接收时刻，按刚上报算成功
+    upload(dev=t_dev, ts_ms=12345678)
+    _, by = sources(t_dev)
+    assert by["imu"]["state"] == "ok" and by["imu"]["age_s"] < 5, by["imu"]
+    c = client.get("/api/v1/context", params={"device_id": t_dev}).json()
+    up_raw = max((x for x in c["raw"] if x["table"] == "uploads"),
+                 key=lambda x: x["received_at"])
+    assert up_raw["time_basis"] == "server" and up_raw["device_ts_usable"] is False, up_raw
+    assert up_raw["within_window"] is True and abs(up_raw["age_s"]) < 5, up_raw
+    # 观测也按原观测时间：400s 前的 network 观测判陈旧，且不派生位置（旧链路不背书当前位置）
+    obs("network", True, detail="WiFi 已连接 RSSI=-63dBm",
+        metrics={"rssi_dbm": -63, "bssid": "aa:bb:cc:dd:ee:01"},
+        ts_ms=old_ms, dev=t_dev)
+    _, by = sources(t_dev)
+    net = by["network"]
+    assert net["state"] == "stale" and 390 < net["age_s"] < 410, net
+    assert net["observation"]["time_basis"] == "device", net["observation"]
+    assert net["observation"]["observed_at"] is not None, net["observation"]
+    assert abs(net["observation"]["observed_at"] - (net["observation"]["received_at"] - 400)) < 5, net["observation"]
+    assert by["position"]["state"] == "never", by["position"]
+    # 当前时刻的 network 观测（带 bssid）照常派生 position
+    r = obs("network", True, detail="WiFi 已连接 RSSI=-60dBm",
+            metrics={"rssi_dbm": -60, "bssid": "aa:bb:cc:dd:ee:01"},
+            ts_ms=int(time.time() * 1000), dev=t_dev)
+    assert r["position_observation"] is not None, r
+    # 可信但明显超前（超过容差）→ 回退服务端接收时刻
+    future_ms = int((time.time() + 60) * 1000)
+    upload(dev=t_dev, ts_ms=future_ms)
+    c = client.get("/api/v1/context", params={"device_id": t_dev}).json()
+    up_raw = next(x for x in c["raw"] if x["table"] == "uploads"
+                  and x["device_ts_ms"] == future_ms)
+    assert up_raw["time_basis"] == "server" and abs(up_raw["age_s"]) < 5, up_raw
+    assert up_raw["device_ts_usable"] is True, up_raw
+    print("[PASS] 补传时间口径：可信 ts_ms 按原观测时间（400s 前判陈旧/不派生位置）；未对时或超前回退接收时刻")
     checks += 1
 
     print("\n全部通过：%d 项断言" % checks)

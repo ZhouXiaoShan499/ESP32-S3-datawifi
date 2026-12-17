@@ -231,6 +231,11 @@ def status():
         "ready": VISION_ENABLED and runnable,
         "reason": reason,
         "error": _state["error"],
+        # 第 13 周：推理运行在电脑端服务端（近端边缘），不是目标端侧推理
+        "runtime_location": "near_edge_host_pc",
+        "runtime_location_cn": "近端边缘主机（电脑）",
+        "target_device_inference": False,
+        "acceptance_note": "近端边缘验证，目标设备验收待补",
     }
 
 

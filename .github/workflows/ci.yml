@@ -38,7 +38,7 @@ jobs:
       - name: 机密回归检查（check_secrets.py）
         run: python check_secrets.py
 
-      # 十一个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
+      # 十二个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
       # 互不干扰；任何一个失败都直接让 job 红。
       - name: 接收 / 校验 / 存储 / 查询（test_receive.py）
         run: python server/test_receive.py
@@ -53,7 +53,8 @@ jobs:
         run: python server/test_events.py
 
       # AI Agent：不需要 openai 库、不联网（测试内部强制 LLM 不可达，
-      # 走本地关键词回退），覆盖防幻觉 / 权限白名单 / 澄清闭环 / 包导入布局。
+      # 走本地关键词回退），覆盖防幻觉 / 权限白名单 / 澄清闭环 / 包导入布局，
+      # 以及响应里的实际解析模式（parser_mode / parser_model / fallback_reason）。
       - name: AI Agent 自然语言链路（test_agent.py）
         run: python server/test_agent.py
 
@@ -68,13 +69,14 @@ jobs:
       - name: 语音·视觉·实体协同（test_synergy.py）
         run: python server/test_synergy.py
 
-      # 多源状态：六源四态（未尝试/失败/成功/陈旧）+ 数据年龄 + 板端观测归因。
-      # 不装 torch（照片用最小 JPEG、语音行直接写库），只钉状态判据的契约。
+      # 多源状态：七源五态（未尝试/失败/无解/成功/陈旧）+ 数据年龄 + 板端观测归因
+      # + 补传时间口径。不装 torch（照片用最小 JPEG、语音行直接写库），只钉状态判据的契约。
       - name: 多源状态区分（test_sources.py）
         run: python server/test_sources.py
 
       # 交互上下文：三层对照（原始观测/派生状态/交互决策）+ 已知事实与追问 +
-      # 四条冲突规则 + 规则版本留档。同样不装 torch，只钉解释口径的契约。
+      # 冲突规则 R1–R10（ctx-3：R9 模型推断单列、R10 待确认回答短期留档、R3 补传时间口径）+
+      # 规则版本留档。同样不装 torch，只钉解释口径的契约。
       - name: 多源证据交互上下文（test_context.py）
         run: python server/test_context.py
 
@@ -85,6 +87,12 @@ jobs:
 
       - name: 真实网络端到端（e2e_server_check.py，自起 uvicorn 子进程）
         run: python server/e2e_server_check.py
+
+      # 第 13 周离线 / 本地可用自检：外部模型端点与代理全部指向 127.0.0.1:9（不可达），
+      # 验证静态页无外链、Agent 回退并如实标 parser_mode/fallback_reason、视觉运行位置口径。
+      # 本 job 不装 torch / vosk：这里跑的是「缺依赖时如实降级」分支。
+      - name: 离线 / 本地可用自检（e2e_offline_check.py，不可达外网）
+        run: python server/e2e_offline_check.py
 
   # 视觉推理自测单独立一个 job：torch 有 200 MB 上下，塞进主 job 会让
   # 「改个接口字段也要等 4 分钟装 torch」。这里只在真的需要时才付出这个代价。
@@ -111,6 +119,11 @@ jobs:
       # 模型（3.6 MB TorchScript）在仓库里，job 不需要任何下载或训练步骤。
       - name: 推理 / 反馈 / 重拍闭环（test_vision.py）
         run: python server/test_vision.py
+
+      # 装了 torch 的 job 里再跑一次离线自检：这次走「本机真实 TorchScript 推理」分支，
+      # 并再次钉住视觉运行位置（近端边缘主机，目标设备验收待补）。
+      - name: 离线 / 本地可用自检（e2e_offline_check.py，本机推理分支）
+        run: python server/e2e_offline_check.py
 
   secret-scan:
     name: 机密扫描（gitleaks）

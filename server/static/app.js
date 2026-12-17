@@ -283,6 +283,26 @@ const visionState = { filter: 'all', rows: [], summary: null, pendingId: null,
  * 工具
  * ------------------------------------------------------------------ */
 
+/* 非 fetch 资源（img.src / window.open / a.href / sendBeacon）的 URL 前缀。
+   VPS 平台把页面挂在 /groups/<账号>/ 子路径下，只有 fetch 被 index.html 包了
+   前缀重写；<img> 等由浏览器直接请求，丢了前缀就 404（破图 + alt 文本）。
+   本地 /ui/ 或根路径部署前缀为空，行为不变。 */
+const RES_BASE = (function () {
+  const p = (typeof location !== 'undefined' && location.pathname) || '/';
+  if (p === '/ui' || p.indexOf('/ui/') === 0) return '';
+  const m = /^\/groups\/[^/]+(?:\/|$)/.exec(p);
+  if (m) return m[0].replace(/\/+$/, '');
+  return p.replace(/[^/]*$/, '').replace(/\/+$/, '');
+})();
+
+/** 给以 '/' 开头的站内资源路径补上部署前缀（外部 URL、相对路径原样返回） */
+function resUrl(path) {
+  if (typeof path !== 'string' || path.charAt(0) !== '/' || path.charAt(1) === '/') {
+    return path;
+  }
+  return RES_BASE + path;
+}
+
 /** 容错 fetch：网络/非 2xx/解析失败都抛出带可读信息的 Error */
 async function apiGet(path) {
   let res;
@@ -1497,8 +1517,8 @@ async function refreshLive() {
     if (st.seq !== LIVE.lastSeq) {
       LIVE.lastSeq = st.seq;
       // 服务端已带 Cache-Control: no-store；seq 兜底避免浏览器复用上一帧
-      img.src = '/api/v1/live/frame?device_id=' + encodeURIComponent(dev) +
-                '&seq=' + st.seq + '&t=' + now;
+      img.src = resUrl('/api/v1/live/frame?device_id=' + encodeURIComponent(dev) +
+                '&seq=' + st.seq + '&t=' + now);
     }
     img.classList.remove('hidden');
     if ($.liveOff) $.liveOff.classList.add('hidden');
@@ -1793,7 +1813,8 @@ function renderCaptureAudit(rows) {
     const reason = c.deny_reason || c.error ||
       ((c.quality === 'blocked' || c.quality === 'degraded') ? c.quality_cn : '—');
     const photo = c.photo_id
-      ? '<a href="/api/v1/photos/' + c.photo_id + '" target="_blank" rel="noopener">#' +
+      ? '<a href="' + resUrl('/api/v1/photos/' + c.photo_id) +
+        '" target="_blank" rel="noopener">#' +
         c.photo_id + '</a>'
       : '—';
     const perm = (c.allowed ? '允许' : '拒绝') + ' · ' + (c.auth_mode_cn || c.auth_mode || '—');
@@ -2176,7 +2197,7 @@ function shortClock(value) {
  *  失效墓碑（p.purged）没有字节可显示：占位卡写明「配额到期已清除原图」，
  *  元数据与哈希仍照常展示 —— 这正是「完整性检验」在失效场景下的意义。 */
 function photoCard(p, vision) {
-  const url = p.url || ('/api/v1/photos/' + p.id);
+  const url = resUrl(p.url || ('/api/v1/photos/' + p.id));
   const wrap = document.createElement('div');
   wrap.className = 'photo-card';
   wrap.dataset.photoId = p.id;
@@ -2450,10 +2471,10 @@ function renderVisionAsks() {
 
     if (ev.photo_url && !ev.photo_purged) {
       const img = document.createElement('img');
-      img.src = ev.photo_url;
+      img.src = resUrl(ev.photo_url);
       img.alt = 'photo #' + ev.photo_id;
       img.title = '点击查看原图';
-      img.addEventListener('click', () => window.open(ev.photo_url, '_blank', 'noopener'));
+      img.addEventListener('click', () => window.open(resUrl(ev.photo_url), '_blank', 'noopener'));
       item.appendChild(img);
     }
 
@@ -2764,9 +2785,13 @@ async function refreshVision() {
   }
   const info = el('visionInfo');
   if (info) {
+    const loc = policy.runtime_location_cn || '近端边缘主机（电脑）';
+    const accept = policy.acceptance_note || '近端边缘验证，目标设备验收待补';
     info.textContent = policy.available === false
-      ? '· 推理未启用：' + (policy.reason || '模型文件缺失')
-      : '· 模型 ' + (policy.model_version || '—') + ' · 后端 ' + (policy.backend || '—') +
+      ? '· 推理未启用：' + (policy.reason || '模型文件缺失') +
+        ' · 运行位置 ' + loc + '（' + accept + '）'
+      : '· 运行位置 ' + loc + '（' + accept + '） · 模型 ' +
+        (policy.model_version || '—') + ' · 后端 ' + (policy.backend || '—') +
         ' · 版本随每次推理写入结果，换模型不影响旧行';
   }
   const th = policy.thresholds || {};
@@ -2862,10 +2887,10 @@ function renderVisionTable() {
 
     const tdImg = document.createElement('td');
     const img = document.createElement('img');
-    img.src = r.photo_url;
+    img.src = resUrl(r.photo_url);
     img.alt = 'photo #' + r.photo_id;
     img.title = '点击查看原图';
-    img.addEventListener('click', () => window.open(r.photo_url, '_blank', 'noopener'));
+    img.addEventListener('click', () => window.open(resUrl(r.photo_url), '_blank', 'noopener'));
     tdImg.appendChild(img);
     tr.appendChild(tdImg);
 
@@ -3099,7 +3124,8 @@ function renderSources(data) {
       // outcome 才是「失败 / 无解」的分界；只看 ok 会把无解显示成「失败」。
       const oc = s.observation.outcome || (s.observation.ok ? 'ok' : 'fail');
       const ocCn = { ok: '正常', fail: '失败', no_fix: '无解' }[oc] || oc;
-      m += '\n板端观测 ' + (s.observation.received_at_str || '—') + '：' +
+      const originCn = s.observation.origin === 'server_derived' ? '服务端派生' : '板端观测';
+      m += '\n' + originCn + ' ' + (s.observation.received_at_str || '—') + '：' +
            (s.observation.detail || ocCn);
     }
     meta.textContent = m;
@@ -3123,20 +3149,25 @@ function renderObsHistory(list) {
   }
   for (const o of list) {
     const tr = document.createElement('tr');
+    const detailTxt = (o.detail || '—') +
+      (o.origin === 'server_derived' ? '（服务端派生）' : '');
     const texts = [
       o.received_at_str || '—',
       o.source_cn || o.source,
       null,                       // 第 3 列用 chip 渲染，见下
-      o.detail || '—',
+      detailTxt,
       o.ts_ms_str || '—',
       o.ts_ms == null ? '未带时刻' : (o.clock_synced ? '可信' : '未对时'),
     ];
     texts.forEach((txt, i) => {
       const td = document.createElement('td');
       if (i === 2) {
+        // outcome 优先：no_fix 行的 ok 也是 0，只看 ok 会把「无解」误显示成「失败」。
+        const oc = o.outcome || (o.ok ? 'ok' : 'fail');
         const chip = document.createElement('span');
-        chip.className = 'src-chip ' + (o.ok ? 'ok' : 'failed');
-        chip.textContent = o.ok ? '成功' : '失败';
+        chip.className = 'src-chip ' +
+          (oc === 'ok' ? 'ok' : oc === 'no_fix' ? 'no_fix' : 'failed');
+        chip.textContent = { ok: '成功', fail: '失败', no_fix: '无解' }[oc] || oc;
         td.appendChild(chip);
       } else {
         td.textContent = txt;
@@ -3159,6 +3190,7 @@ async function refreshSources() {
     renderObsHistory([]);
     if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
     if (info) info.textContent = '';
+    refreshPositionAp();
     return;
   }
   let data;
@@ -3199,7 +3231,170 @@ async function refreshSources() {
     obs = [];
   }
   renderObsHistory(obs);
+  refreshPositionAp();
 }
+
+/* ------------------------------------------------------------------ *
+ *  位置源 P1：AP 位置登记（BSSID → 区域名）
+ *
+ *  BSSID 来自 network 观测；这里只维护「AP 在哪」的人工登记表。
+ *  未登记的 AP → 位置源判 no_fix（橙，不是设备故障）；登记/注销后
+ *  服务端会立刻给仍连在该 AP 的设备重算，所以这里刷新一次七源卡片。
+ *  渲染一律 createElement + textContent：label/note 是人工输入，
+ *  拼 innerHTML 等于开一个存储型 XSS 入口。
+ * ------------------------------------------------------------------ */
+const positionApState = { device: '', data: null, lastCurrent: null };
+
+function renderPositionAp(data) {
+  const badge = el('positionBadge');
+  const info = el('positionInfo');
+  const curBox = el('positionCurrent');
+  const tb = el('apLocationsBody');
+  if (!curBox || !tb) return;
+  const locs = (data && data.ap_locations) || [];
+  const cur = (data && data.current) || null;
+  const posState = (data && data.position_state) || null;
+  positionApState.lastCurrent = cur;
+
+  if (badge) {
+    const st = posState && posState.state;
+    badge.className = 'badge ' + (st === 'ok' ? 'ok' : st === 'failed' ? 'err'
+      : (st === 'stale' || st === 'no_fix') ? 'warn' : 'off');
+    badge.textContent = st ? '位置源：' + (posState.state_cn || st) : '未选择设备';
+  }
+  if (info) {
+    info.textContent = (data && data.generated_at_str)
+      ? '· 生成于 ' + data.generated_at_str : '';
+  }
+
+  curBox.innerHTML = '';
+  const lines = [];
+  if (cur) {
+    const reg = cur.registered
+      ? '已登记：' + (cur.label || '—')
+      : '未登记（位置源判「无解」，不是设备故障）';
+    const rssi = cur.rssi_dbm == null ? '' : '（RSSI ' + cur.rssi_dbm + ' dBm）';
+    lines.push('当前 AP：' + cur.bssid + rssi + ' · ' + reg +
+               ' · 最近网络观测 ' + (cur.received_at_str || '—') +
+               '（' + cur.age_s + ' s 前）');
+  } else {
+    lines.push('当前 AP：' + ((data && data.current_hint) || '未知'));
+  }
+  if (posState && posState.note) lines.push('位置源：' + posState.note);
+  for (const line of lines) {
+    const p = document.createElement('div');
+    p.textContent = line;
+    curBox.appendChild(p);
+  }
+
+  tb.innerHTML = '';
+  if (!locs.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（还没有登记任何 AP：未登记的 AP 会让设备的位置源停在「无解」）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const loc of locs) {
+    const tr = document.createElement('tr');
+    const cells = [loc.bssid, loc.label || '—', loc.note || '—',
+                   loc.updated_at_str || '—', loc.updated_by || '—'];
+    for (const txt of cells) {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    }
+    const tdBtn = document.createElement('td');
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = '注销';
+    del.dataset.bssid = loc.bssid;
+    del.addEventListener('click', () => deleteApLocation(loc.bssid));
+    tdBtn.appendChild(del);
+    tr.appendChild(tdBtn);
+    tb.appendChild(tr);
+  }
+}
+
+async function refreshPositionAp() {
+  const badge = el('positionBadge');
+  const curBox = el('positionCurrent');
+  const did = state.current || '';
+  const qs = did ? '?device_id=' + encodeURIComponent(did) : '';
+  let data;
+  try {
+    data = await apiGet('/api/v1/position/ap-locations' + qs);
+  } catch (e) {
+    if (badge) { badge.className = 'badge off'; badge.textContent = '不可用'; }
+    if (curBox) curBox.textContent = '—（AP 登记表读取失败：' + e.message + '）';
+    return;
+  }
+  positionApState.device = did;
+  positionApState.data = data;
+  renderPositionAp(data);
+}
+
+async function submitPositionAp() {
+  const msg = el('apFormMsg');
+  const bssidIn = el('apBssid');
+  const labelIn = el('apLabel');
+  const noteIn = el('apNote');
+  const bssid = ((bssidIn && bssidIn.value) || '').trim();
+  const label = ((labelIn && labelIn.value) || '').trim();
+  const note = ((noteIn && noteIn.value) || '').trim();
+  if (!bssid) { if (msg) msg.textContent = '请先填 BSSID（或点「填入当前 AP」）'; return; }
+  if (!label) { if (msg) msg.textContent = '请填区域名，例如「3F-A 区」'; return; }
+  if (msg) msg.textContent = '正在提交…';
+  try {
+    const res = await apiPost('/api/v1/position/ap-locations',
+                              { bssid, label, note });
+    const loc = (res && res.ap_location) || {};
+    if (msg) msg.textContent = '已登记 ' + (loc.bssid || bssid) + ' → ' + (loc.label || label);
+    if (bssidIn) bssidIn.value = '';
+    if (labelIn) labelIn.value = '';
+    if (noteIn) noteIn.value = '';
+    await refreshPositionAp();
+    refreshSources();
+  } catch (e) {
+    if (msg) msg.textContent = '登记失败：' + e.message;
+  }
+}
+
+async function deletePositionAp(bssid) {
+  const msg = el('apFormMsg');
+  if (msg) msg.textContent = '正在注销 ' + bssid + '…';
+  try {
+    await apiDelete('/api/v1/position/ap-locations/' + encodeURIComponent(bssid));
+    if (msg) msg.textContent = '已注销 ' + bssid + '（仍在线的设备位置源会变为「无解」）';
+    await refreshPositionAp();
+    refreshSources();
+  } catch (e) {
+    if (msg) msg.textContent = '注销失败：' + e.message;
+  }
+}
+
+(function bindPositionApUi() {
+  const btn = el('apRegisterBtn');
+  if (btn) btn.addEventListener('click', () => { void submitPositionAp(); });
+  const fill = el('apFillCurrent');
+  if (fill) {
+    fill.addEventListener('click', () => {
+      const cur = positionApState.lastCurrent;
+      const msg = el('apFormMsg');
+      if (!cur || !cur.bssid) {
+        if (msg) msg.textContent = '还没有可填入的当前 AP（板端需烧录带 bssid 的固件并联网）';
+        return;
+      }
+      const bssidIn = el('apBssid');
+      if (bssidIn) bssidIn.value = cur.bssid;
+      if (msg) msg.textContent = cur.registered
+        ? '已填入当前 AP（已登记为「' + (cur.label || '—') + '」，可改名后更新）'
+        : '已填入当前 AP（尚未登记）';
+    });
+  }
+})();
 
 /* ------------------------------------------------------------------ *
  *  交互上下文（第 11 周）
@@ -3365,21 +3560,81 @@ function renderCtxFacts(list) {
 }
 
 function renderCtxPending(list) {
-  const items = list.map((p) => ctxItem({
-    kind: 'pending',
-    itemId: p.pending_id,
-    rule: p.rule_id,
-    title: p.pending_id,
-    chip: p.rule_id,
-    chipCls: 'never',
-    text: p.question,
-    meta: '为什么问：' + p.why + '\n可选回答：' + p.options.join(' / '),
-    refs: p.evidence_refs,
-  }));
+  const items = list.map((p) => {
+    let meta = '为什么问：' + p.why + '\n可选回答：' + p.options.join(' / ');
+    if (p.answer_hint) meta += '\n' + p.answer_hint;
+    const box = ctxItem({
+      kind: 'pending',
+      itemId: p.pending_id,
+      rule: p.rule_id,
+      title: p.pending_id,
+      chip: p.rule_id,
+      chipCls: 'never',
+      text: p.question,
+      meta: meta,
+      refs: p.evidence_refs,
+    });
+    if (p.answerable && Array.isArray(p.options) && p.options.length) {
+      const acts = document.createElement('div');
+      acts.className = 'ctx-actions';
+      p.options.forEach((opt, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ctx-answer-btn';
+        btn.dataset.pendingId = p.pending_id;
+        btn.dataset.answerIndex = String(idx);
+        btn.textContent = opt;
+        btn.addEventListener('click', () => {
+          void answerCtxPending(p.pending_id, opt);
+        });
+        acts.appendChild(btn);
+      });
+      box.appendChild(acts);
+    }
+    return box;
+  });
   fillCtxList('ctxPending', items,
               '—（暂无待确认：所有源都有窗口内的证据，也没有互相矛盾的证据）');
   const c = el('ctxPendingCount');
   if (c) c.textContent = '· ' + list.length + ' 条';
+}
+
+/** 回答待确认项：只写一条短期澄清事实（R10），再拉一次上下文刷新展示。 */
+async function answerCtxPending(pendingId, answer) {
+  const reply = el('ctxReply');
+  try {
+    await apiPost('/api/v1/context/pending/answer', {
+      device_id: state.current,
+      pending_id: pendingId,
+      answer: answer,
+      by: 'web',
+    });
+  } catch (e) {
+    if (reply) reply.textContent = '—（记录回答失败：' + e.message + '）';
+    return;
+  }
+  await refreshContext();
+}
+
+function renderCtxClarified(list) {
+  const items = list.map((c) => ctxItem({
+    kind: 'clarified',
+    itemId: c.pending_id,
+    rule: c.rule_id,
+    title: c.pending_id,
+    chip: '已回答',
+    chipCls: 'ok',
+    text: '回答：' + c.answer,
+    meta: '原问题：' + c.question + '\n回答时间 ' + (c.answered_at_str || '—') +
+          ' · 有效期至 ' + (c.answer_expires_at_str || '—') +
+          '（TTL ' + c.answer_ttl_s + ' s，过期后重新列为待确认） · ' +
+          c.rule_version,
+    refs: c.evidence_refs,
+  }));
+  fillCtxList('ctxClarified', items,
+              '—（还没有澄清记录：回答待确认项后短期保留）');
+  const cnt = el('ctxClarifiedCount');
+  if (cnt) cnt.textContent = '· ' + list.length + ' 条';
 }
 
 function renderCtxConflicts(list) {
@@ -3424,7 +3679,7 @@ function renderCtxRaw(list) {
   if (!list.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 7;
+    td.colSpan = 8;
     td.textContent = '—（该设备还没有任何原始观测）';
     tr.appendChild(td);
     tb.appendChild(tr);
@@ -3434,23 +3689,31 @@ function renderCtxRaw(list) {
     const tr = document.createElement('tr');
     tr.dataset.evidenceId = r.evidence_id;
     tr.dataset.source = r.source;
+    if (r.evidence_type) tr.dataset.evidenceType = r.evidence_type;
+    const basis = r.time_basis === 'device' ? '按原观测时间' : '按服务端接收时刻';
     const texts = [
       r.evidence_id,
       r.source,
-      null,                       // 第 3 列用 chip
+      r.evidence_type_cn || '观测',
+      null,                       // 第 4 列用 chip
       r.text,
       r.received_at_str || '—',
       r.age_text + ' / ' + r.window_s + ' s ' +
-        (r.within_window ? '窗口内' : '窗口外'),
+        (r.within_window ? '窗口内' : '窗口外') + '（' + basis + '）',
       r.device_ts_ms == null ? '未带时刻'
         : (r.device_ts_usable ? r.device_ts_str + '（可信）' : '未对时，不可用'),
     ];
     texts.forEach((txt, i) => {
       const td = document.createElement('td');
-      if (i === 2) {
+      if (i === 3) {
         const chip = document.createElement('span');
-        chip.className = 'src-chip ' + (r.ok ? 'ok' : 'failed');
-        chip.textContent = r.ok ? '成功' : '失败';
+        if (r.is_model_inference) {
+          chip.className = 'src-chip ' + (r.ok ? 'stale' : 'failed');
+          chip.textContent = r.ok ? '模型推断' : '推断失败';
+        } else {
+          chip.className = 'src-chip ' + (r.ok ? 'ok' : 'failed');
+          chip.textContent = r.ok ? '成功' : '失败';
+        }
         td.appendChild(chip);
       } else {
         td.textContent = txt;
@@ -3506,6 +3769,7 @@ async function refreshContext() {
     renderCtxLayers(null);
     renderCtxFacts([]);
     renderCtxPending([]);
+    renderCtxClarified([]);
     renderCtxConflicts([]);
     renderCtxExplained([]);
     renderCtxRaw([]);
@@ -3529,6 +3793,7 @@ async function refreshContext() {
   renderCtxLayers(data);
   renderCtxFacts(data.known_facts || []);
   renderCtxPending(data.pending || []);
+  renderCtxClarified(data.clarified || []);
   renderCtxConflicts(data.conflicts || []);
   renderCtxExplained(data.explained || []);
   renderCtxRaw(data.raw || []);
@@ -5026,6 +5291,29 @@ function voiceLog(phase, detail, requestId) {
   voiceRenderLog();
 }
 
+/**
+ * 按服务端响应里的「实际解析模式」刷新状态栏：配置成 llm 但调用失败回退时，
+ * 这里必须如实显示「关键词回退」和回退原因，不能只显示启动时的配置。
+ */
+function applyActualParserMode(data) {
+  if (!data || !$.voiceNluState) return;
+  const mode = data.parser_mode;
+  if (!mode) return;
+  const reason = data.fallback_reason || '';
+  if (mode === 'llm') {
+    $.voiceNluState.textContent = 'LLM · 实际解析';
+    $.voiceNluState.title = '本次响应实际由语言模型解析' +
+      (data.parser_model ? '：' + data.parser_model : '');
+  } else {
+    $.voiceNluState.textContent = '关键词回退';
+    $.voiceNluState.title = '本次响应实际使用本地关键词解析' +
+      (reason ? '：' + reason : '');
+  }
+  $.voiceNluState.dataset.parserMode = mode;
+  if (reason) $.voiceNluState.dataset.fallbackReason = reason;
+  else delete $.voiceNluState.dataset.fallbackReason;
+}
+
 async function refreshAgentStatus() {
   if (!$.voiceNluState) return;
   try {
@@ -5051,6 +5339,14 @@ async function refreshMicPermission() {
     $.voiceMicPermission.textContent = text;
     $.voiceMicPermission.title = title || text;
   };
+  // 非安全上下文下 permissions.query('microphone') 恒返回 denied，
+  // 直接显示“已拒绝”会误导成用户点了拒绝，这里先判安全上下文。
+  if (!window.isSecureContext) {
+    set('需 HTTPS',
+        '当前页面不是安全上下文（HTTP 且非 localhost），浏览器禁用麦克风。' +
+        '请改用下方「板端麦克风」或文字输入。');
+    return;
+  }
   if (!navigator.permissions || !navigator.permissions.query) {
     set('由浏览器询问', '当前浏览器不支持 Permissions API，录音时会直接请求权限');
     return;
@@ -5147,8 +5443,9 @@ function voiceStopRecognition(abort) {
 async function voiceTestMicrophone(forRecognition) {
   if (VOICE.testingMic) return false;
   if (!window.isSecureContext) {
-    voiceSetStage('需要 HTTPS', 'warn',
-                  '当前页面不是安全上下文。请在本机使用 localhost，或通过 HTTPS 访问后再测试麦克风。');
+    voiceSetStage('需板端麦克风', 'warn',
+                  '当前页面是 HTTP 非安全上下文，浏览器麦克风在 VPS 上不可用。' +
+                  '请改用下方「板端麦克风」：按板子 BOOT 键（LCD 显示 Voice: rec 5s）后对着板载麦克风说话；或直接用文字输入。');
     return false;
   }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -5225,9 +5522,10 @@ async function voiceStartRecognition() {
     return;
   }
   if (!window.isSecureContext) {
-    voiceSetStage('需要 HTTPS', 'warn',
-                  '当前页面不是安全上下文。请在本机使用 localhost，或通过 HTTPS 访问后再录音。');
-    voiceLog('识别不可用', '页面不是 secure context');
+    voiceSetStage('需板端麦克风', 'warn',
+                  '当前页面是 HTTP 非安全上下文，浏览器麦克风在 VPS 上不可用。' +
+                  '请改用下方「板端麦克风」：按板子 BOOT 键（LCD 显示 Voice: rec 5s）后对着板载麦克风说话；或直接用文字输入。');
+    voiceLog('识别不可用', '页面不是 secure context，请用板端麦克风');
     return;
   }
   if (VOICE.listening) {
@@ -5541,6 +5839,7 @@ async function voiceSubmit(text, options) {
     }
     if (!data) throw new Error('Agent 响应不是合法 JSON');
     VOICE.agentResponseMs = voiceElapsedMs();
+    applyActualParserMode(data);
 
     if (data.session_id) {
       VOICE.sessionId = data.session_id;
@@ -5579,7 +5878,10 @@ async function voiceSubmit(text, options) {
     }
     voiceAddBubble('assistant', reply);
     voiceLog('任务响应', status + (data.elapsed_ms !== undefined
-      ? ' · 服务端 ' + data.elapsed_ms + ' ms' : ''), requestId);
+      ? ' · 服务端 ' + data.elapsed_ms + ' ms' : '') +
+      (data.parser_mode ? ' · 解析 ' + data.parser_mode +
+        (data.fallback_reason ? '（' + data.fallback_reason + '）' : '') : ''),
+      requestId);
     voiceSetLatency();
     if ($.voiceAutoSpeak && $.voiceAutoSpeak.checked) voiceSpeak(reply);
   } catch (e) {
@@ -5608,13 +5910,15 @@ function initVoiceAssistant() {
       ? 'Web Speech（浏览器）' : '不支持，使用文字';
   }
   if ($.voiceSupport) {
+    const sttText = !SpeechRecognitionCtor ? '当前浏览器不支持'
+      : (window.isSecureContext ? '可用（zh-CN）' : '需 HTTPS（当前页面不可用）');
     $.voiceSupport.textContent =
-      '语音识别：' + (SpeechRecognitionCtor ? '可用（zh-CN）' : '当前浏览器不支持') +
+      '语音识别：' + sttText +
       '；语音播报：' + (ttsSupported ? '可用' : '当前浏览器不支持') +
       '。首次录音时浏览器会请求麦克风权限。' +
       (window.isSecureContext
         ? ' 当前页面满足安全上下文要求。'
-        : ' 当前页面不是安全上下文；请使用 localhost 或 HTTPS。') +
+        : ' 当前页面不是安全上下文；浏览器麦克风不可用，请用下方「板端麦克风」或文字输入。') +
       ' 当前来源：' + window.location.origin + '。';
   }
   if (!ttsSupported && $.voiceAutoSpeak) $.voiceAutoSpeak.checked = false;
@@ -5645,7 +5949,7 @@ function initVoiceAssistant() {
       const payload = new Blob(
         [JSON.stringify({ request_id: VOICE.requestId })],
         { type: 'application/json' });
-      const queued = navigator.sendBeacon('/api/v1/agent/cancel', payload);
+      const queued = navigator.sendBeacon(resUrl('/api/v1/agent/cancel'), payload);
       if (!queued) void voiceCancelOnServer(VOICE.requestId);
     } else if (VOICE.requestId) {
       void voiceCancelOnServer(VOICE.requestId);
@@ -5679,7 +5983,13 @@ const BOARD_VOICE = {
   primed: false,
   polling: false,
   timer: null,
+  // 已到终态、但前面还有等待识别的记录挡着游标时先记下，避免重复处理
+  finalized: {},
+  pendingNotified: {},
 };
+// VPS 容器不装 vosk：录音先落库为 asr_unavailable，等本机 worker 回写后才终态。
+// 这两个状态只代表「排队识别中」，不能当失败立刻报错。
+const BOARD_VOICE_PENDING = { asr_unavailable: 1, error: 1 };
 
 try {
   BOARD_VOICE.lastId = Number(
@@ -5720,7 +6030,7 @@ function boardVoiceRenderNote(note) {
     $.boardVoiceAudio.textContent = '';
     if (note.audio_url) {
       const a = document.createElement('a');
-      a.href = note.audio_url;
+      a.href = resUrl(note.audio_url);
       a.target = '_blank';
       a.rel = 'noopener';
       a.textContent = '▶ 回放';
@@ -5749,9 +6059,12 @@ async function refreshBoardVoiceStatus() {
     if ($.boardVoiceHint) $.boardVoiceHint.textContent = data.detail || '';
     if (data.last_note) {
       boardVoiceRenderNote(data.last_note);
-      // 首次打开 / 服务端库被重建：把游标对齐到最新一条，不回放历史
+      // 首次打开 / 服务端库被重建：把游标对齐到最新一条，不回放历史；
+      // 最新一条还在等 worker 识别时停在它前面，让轮询等到终态再填输入框
       if (!BOARD_VOICE.lastId || data.last_note.note_id < BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = data.last_note.note_id;
+        BOARD_VOICE.lastId = BOARD_VOICE_PENDING[data.last_note.status]
+          ? Math.max(0, data.last_note.note_id - 1)
+          : data.last_note.note_id;
         boardVoiceSaveCursor();
       }
     }
@@ -5830,12 +6143,36 @@ async function boardVoiceTick() {
       return;
     }
     for (const note of notes) {
-      if (note.note_id > BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = note.note_id;
+      if (note.note_id <= BOARD_VOICE.lastId) continue;
+      if (BOARD_VOICE_PENDING[note.status]) {
+        // 还没轮到本机 worker：只提示一次，游标停在它前面，下一轮再取
+        if (!BOARD_VOICE.pendingNotified[note.note_id]) {
+          BOARD_VOICE.pendingNotified[note.note_id] = true;
+          boardVoiceRenderNote(note);
+          voiceLog('板端录音已上传', '等待本机 worker 识别', note.request_id);
+          voiceSetStage('等待识别', 'warn',
+            '录音已上传到服务端，正在等待本机 worker 识别（约 20 秒内）；' +
+            '一直等待请确认电脑上的 run_worker.bat 在运行。');
+          boardVoiceSetLine('等待本机 worker 识别…');
+        }
+        continue;
+      }
+      if (!BOARD_VOICE.finalized[note.note_id]) {
+        BOARD_VOICE.finalized[note.note_id] = true;
+        delete BOARD_VOICE.pendingNotified[note.note_id];
         boardVoiceHandleNote(note);
       }
     }
-    boardVoiceSaveCursor();
+    // 只有游标之后连续都到终态才推进，避免跳过前面还在等待的录音
+    let nextId = BOARD_VOICE.lastId;
+    while (BOARD_VOICE.finalized[nextId + 1]) {
+      nextId += 1;
+      delete BOARD_VOICE.finalized[nextId];
+    }
+    if (nextId > BOARD_VOICE.lastId) {
+      BOARD_VOICE.lastId = nextId;
+      boardVoiceSaveCursor();
+    }
   } catch (e) {
     /* 状态卡片负责报错；轮询本身不弹窗 */
   } finally {
@@ -5868,14 +6205,23 @@ async function boardVoiceUpload(file) {
       throw new Error((data && data.error) || ('接口返回 ' + res.status));
     }
     if (data.note) {
-      boardVoiceHandleNote(data.note);
-      if (data.note.note_id > BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = data.note.note_id;
-        boardVoiceSaveCursor();
+      if (BOARD_VOICE_PENDING[data.note.status]) {
+        BOARD_VOICE.pendingNotified[data.note.note_id] = true;
+        boardVoiceRenderNote(data.note);
+        voiceLog('板端录音已上传', '等待本机 worker 识别', data.note.request_id);
+        boardVoiceSetLine('上传完成，等待本机 worker 识别（约 20 秒内）…');
+      } else {
+        boardVoiceHandleNote(data.note);
+        if (data.note.note_id > BOARD_VOICE.lastId) {
+          BOARD_VOICE.lastId = data.note.note_id;
+          boardVoiceSaveCursor();
+        }
       }
     }
-    boardVoiceSetLine('上传完成：' + (data.status || '') +
-      (data.text ? ' → ' + data.text : ' (无文字)'));
+    if (!data.note || !BOARD_VOICE_PENDING[data.note.status]) {
+      boardVoiceSetLine('上传完成：' + (data.status || '') +
+        (data.text ? ' → ' + data.text : ' (无文字)'));
+    }
   } catch (e) {
     boardVoiceSetLine('上传失败：' + e.message);
   }
@@ -5899,7 +6245,9 @@ function initBoardVoice() {
     const data = await refreshBoardVoiceStatus();
     if (data && data.last_note) {
       if (!BOARD_VOICE.lastId || data.last_note.note_id < BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = data.last_note.note_id;
+        BOARD_VOICE.lastId = BOARD_VOICE_PENDING[data.last_note.status]
+          ? Math.max(0, data.last_note.note_id - 1)
+          : data.last_note.note_id;
         boardVoiceSaveCursor();
       }
     }

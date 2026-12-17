@@ -658,6 +658,8 @@ def main_run():
     vinfo = any_text(domv, "visionInfo")
     check("vision info line shows model and backend",
           "模型" in vinfo and ("torchscript" in vinfo or "onnx" in vinfo), vinfo[:200])
+    check("vision info line states runtime location and acceptance gap",
+          "近端边缘" in vinfo and "目标设备验收待补" in vinfo, vinfo[:260])
     vtable = any_text(domv, "visionTableWrap")
     # 这张是合成图，模型可能解不出内容而拒识 —— 拒识同样是合法结论，
     # 断言只要求「这一行被渲染出来」，不要求某个具体标签。
@@ -925,6 +927,11 @@ def main_run():
     nlu_mode = field(dom15, "voiceNluState")
     check("voice assistant shows the actual language-parser mode",
           "LLM" in nlu_mode or "关键词回退" in nlu_mode, nlu_mode)
+    nlu_tag = re.search(r'<span[^>]*id="voiceNluState"[^>]*>', dom15)
+    nlu_tag = nlu_tag.group(0) if nlu_tag else ""
+    check("voice assistant stamps the parser mode returned by the Agent",
+          'data-parser-mode="keyword_fallback"' in nlu_tag
+          or 'data-parser-mode="llm"' in nlu_tag, nlu_tag[:220])
 
     # 20) 多源状态（第 10 周）：板端观测上报 → 六源四态 → 页面卡片 + 观测流水。
     #     这里用 HTTP 模拟固件的 obs_report_task（每 60s 报 network/clock/imu），
@@ -1016,6 +1023,55 @@ def main_run():
           obs_tb[:260])
     check("observation history marks unsynced clock",
           "未对时" in obs_tb, obs_tb[:260])
+    obs_tb_nf = tbody_html(doms_nf, "obsHistoryBody")
+    check("observation history renders no_fix as its own chip",
+          "src-chip no_fix" in obs_tb_nf and "无解" in obs_tb_nf, obs_tb_nf[:260])
+
+    # 位置源 P1：AP 登记卡片 + network(bssid) → 服务端派生 position 观测。
+    check("position card lists registration form and empty table",
+          "位置源 AP 登记" in doms_nf and 'id="apLocationsBody"' in doms_nf
+          and "还没有登记任何 AP" in any_text(doms_nf, "apLocationsBody"),
+          any_text(doms_nf, "apLocationsBody")[:200])
+    check("position card explains missing bssid for legacy firmware",
+          "未携带 bssid" in any_text(doms_nf, "positionCurrent"),
+          any_text(doms_nf, "positionCurrent")[:220])
+    st, body = post_json("/api/v1/position/ap-locations",
+                         {"bssid": "AA-BB-CC-DD-EE-01", "label": "3F-A 区",
+                          "note": "答辩工位"})
+    check("ap location registration normalizes bssid",
+          st == 200 and body["ap_location"]["bssid"] == "aa:bb:cc:dd:ee:01"
+          and body["ap_location"]["updated_by"] == "web:anonymous",
+          str(body)[:220])
+    st, body = post_json("/api/v1/observations", {
+        "device_id": DEV, "source": "network", "ok": True,
+        "detail": "WiFi 已连接 RSSI=-55dBm IP=192.0.2.31",
+        "metrics": {"rssi_dbm": -55, "bssid": "aa:bb:cc:dd:ee:01",
+                    "ip": "192.0.2.31"},
+    })
+    check("network observation with bssid derives position ok",
+          st == 201 and body["position_observation"] is not None
+          and body["position_observation"]["origin"] == "server_derived"
+          and body["position_observation"]["detail"] == "3F-A 区"
+          and body["position_state"]["state"] == "ok", str(body)[:260])
+    doms_ap = dump_dom(browser, BASE + "/ui/#tab=sources")
+    grid_ap = any_text(doms_ap, "sourcesGrid")
+    check("registered AP flips position card to ok with region label",
+          'data-source="position" data-state="ok"' in grid_ap
+          and "3F-A 区" in grid_ap and "服务端派生" in grid_ap,
+          grid_ap[-300:])
+    cur_ap = any_text(doms_ap, "positionCurrent")
+    check("position card shows current AP and registration status",
+          "aa:bb:cc:dd:ee:01" in cur_ap and "已登记：3F-A 区" in cur_ap,
+          cur_ap[:260])
+    tbl_ap = any_text(doms_ap, "apLocationsBody")
+    check("ap registration table lists row with delete action",
+          "aa:bb:cc:dd:ee:01" in tbl_ap and "3F-A 区" in tbl_ap
+          and "答辩工位" in tbl_ap
+          and 'data-bssid="aa:bb:cc:dd:ee:01"' in tbl_ap,
+          tbl_ap[:300])
+    hist_ap = tbody_html(doms_ap, "obsHistoryBody")
+    check("observation history marks derived position rows",
+          "服务端派生" in hist_ap and "3F-A 区" in hist_ap, hist_ap[:300])
 
     # 21) 交互上下文（第 11 周）：三层对照 + 已知事实 / 待确认 / 冲突样例。
     #     制造两条真冲突：① 刚入库照片 vs 板端报摄像头失败（C1）；
@@ -1035,17 +1091,31 @@ def main_run():
 
     st, ctx = get_json("/api/v1/context?device_id=" + DEV)
     check("context api returns three layers",
-          st == 200 and ctx["rule_version"] == "ctx-2"
+          st == 200 and ctx["rule_version"] == "ctx-3"
           and len(ctx["derived"]) == len(main.SOURCE_ORDER) and len(ctx["raw"]) > 0
           and isinstance(ctx["decisions"], list), str(ctx)[:200])
     check("raw layer points back at concrete rows",
           all(r["layer"] == "raw" and "#" in r["evidence_id"]
               and r["received_at_str"] for r in ctx["raw"]),
           str(ctx["raw"][0])[:200])
+    check("raw layer tags evidence type and time basis",
+          all(r.get("evidence_type") in ("observation", "model_inference")
+              and r.get("time_basis") in ("device", "server")
+              and r.get("observed_at") is not None
+              for r in ctx["raw"]),
+          str(ctx["raw"][0])[:200])
+    check("model inference is listed apart from observations",
+          any(r.get("evidence_type") == "model_inference"
+              and r.get("is_model_inference") is True
+              and r.get("origin") == "model_inference"
+              and "模型推断" in r.get("text", "")
+              and "不是观测事实" in r.get("text", "")
+              for r in ctx["raw"]),
+          str([r for r in ctx["raw"] if r.get("is_model_inference")])[:240])
     check("derived layer carries refs window and rule",
           all(d["layer"] == "derived" and d["window_s"] > 0
               and d["rule_id"] in main.CONTEXT_RULES
-              and d["rule_version"] == "ctx-2" for d in ctx["derived"]),
+              and d["rule_version"] == "ctx-3" for d in ctx["derived"]),
           str(ctx["derived"][0])[:200])
     check("imu derived state links its raw evidence",
           any(d["source"] == "imu" and d["state"] == "ok"
@@ -1063,17 +1133,26 @@ def main_run():
           len(ctx["known_facts"]) >= 7
           and any(f["fact_id"] == "clock#trust" for f in ctx["known_facts"]),
           str(len(ctx["known_facts"])))
+    check("known facts list model inference separately from states",
+          any(f["fact_id"].startswith("inference#vision_results#")
+              and f["rule_id"] == "R9" for f in ctx["known_facts"]),
+          str([f["fact_id"] for f in ctx["known_facts"]])[:220])
     check("reply separates known facts from open questions",
           "已知事实：" in ctx["reply"] and "待确认：" in ctx["reply"]
           and "证据互相矛盾" in ctx["reply"], ctx["reply"][:200])
     check("pending list turns each conflict into a question",
           any(p["pending_id"] == "conflict#C1" and p["options"]
               for p in ctx["pending"]), str(ctx["pending"])[:200])
+    check("pending items declare whether they are answerable",
+          all("answerable" in p and "answer_hint" in p for p in ctx["pending"])
+          and any(p["answerable"] is True and p.get("answer_hint")
+                  for p in ctx["pending"]),
+          str(ctx["pending"][0])[:220])
 
     st, hist = get_json("/api/v1/context/conflicts?device_id=" + DEV + "&limit=5")
     check("conflict samples are archived with rule version",
           st == 200 and hist["total"] >= 2
-          and all(x["rule_version"] == "ctx-2" and x["detected_at_str"]
+          and all(x["rule_version"] == "ctx-3" and x["detected_at_str"]
                   and isinstance(x["evidence_refs"], list)
                   for x in hist["conflicts"]), str(hist)[:220])
     total_before = hist["total"]
@@ -1102,10 +1181,10 @@ def main_run():
     check("context badge flags the conflicts",
           "条证据冲突" in field(domc, "contextBadge"), field(domc, "contextBadge"))
     check("context panel shows the rule version",
-          any_text(domc, "ctxRuleVer") == "ctx-2", any_text(domc, "ctxRuleVer"))
+          any_text(domc, "ctxRuleVer") == "ctx-3", any_text(domc, "ctxRuleVer"))
     rules = any_text(domc, "ctxRules")
-    check("context panel lists all eight rules",
-          all(("R%d" % i) in rules for i in range(1, 9)), rules[:200])
+    check("context panel lists all ten rules",
+          all(("R%d" % i) in rules for i in range(1, 11)), rules[:200])
     reply = any_text(domc, "ctxReply")
     check("context reply renders known facts and questions",
           "已知事实：" in reply and "待确认：" in reply, reply[:200])
@@ -1125,18 +1204,63 @@ def main_run():
     check("pending block renders the follow-up question",
           "conflict#C1" in pending and "以哪条证据为准" in pending
           and "可选回答" in pending, pending[:240])
+    check("pending block renders answer buttons for answerable items",
+          "ctx-answer-btn" in inner_html(domc, "ctxPending")
+          and 'data-pending-id="conflict#C1"' in inner_html(domc, "ctxPending"),
+          inner_html(domc, "ctxPending")[:240])
+    check("clarified block starts empty before any answer",
+          "还没有澄清记录" in any_text(domc, "ctxClarified"),
+          any_text(domc, "ctxClarified")[:200])
     conf = any_text(domc, "ctxConflicts")
     check("conflict block renders both seeded conflicts",
           "C1" in conf and "C3" in conf and "需判断" in conf, conf[:240])
     raw_tb = tbody_html(domc, "ctxRawBody")
     check("raw evidence table marks unusable board clock",
           "observations#" in raw_tb and "未对时，不可用" in raw_tb, raw_tb[:240])
+    check("raw evidence table carries type and time basis columns",
+          'data-evidence-type="model_inference"' in raw_tb
+          and "模型推断" in raw_tb and "观测" in raw_tb
+          and ("按原观测时间" in raw_tb or "按服务端接收时刻" in raw_tb),
+          raw_tb[:260])
     hist_tb = tbody_html(domc, "ctxConflictHistoryBody")
     check("conflict history table shows archived samples",
-          "C1" in hist_tb and "ctx-2" in hist_tb
+          "C1" in hist_tb and "ctx-3" in hist_tb
           and "摄像头初始化失败" in hist_tb, hist_tb[:260])
     check("context hint states per-source windows not aligned sampling",
           "不要求设备端同时采样" in domc and "有效时间窗" in domc, "hint")
+    check("context hint explains time basis and short-lived clarification",
+          "补传按原观测时间解释" in domc and "模型推断与观测单列" in domc
+          and "记录你的澄清" in domc, "hint")
+
+    # 21') 待确认回答（第 11 周 R10）：记录回答 → 短期移入「已澄清」→ 回复带上澄清段；
+    #      冲突本身仍留在「证据冲突」里，只是不再追问；不改底层源状态。
+    c1_opts = next(p["options"] for p in ctx["pending"]
+                   if p["pending_id"] == "conflict#C1")
+    st, body = post_json("/api/v1/context/pending/answer", {
+        "device_id": DEV, "pending_id": "conflict#C1",
+        "answer": c1_opts[0], "by": "web"})
+    check("context pending answer is accepted",
+          st == 200 and body["ok"] is True
+          and body["answer"]["answer"] == c1_opts[0]
+          and body["answer"]["by"] == "web" and body["ttl_s"] > 0,
+          str(body)[:240])
+    st, ctx2 = get_json("/api/v1/context?device_id=" + DEV)
+    check("answered pending moves to clarified and leaves the open list",
+          any(c["pending_id"] == "conflict#C1" and c["answer"] == c1_opts[0]
+              and c["answer_ttl_s"] > 0 for c in ctx2["clarified"])
+          and all(p["pending_id"] != "conflict#C1" for p in ctx2["pending"])
+          and "已澄清（用户回答，短期有效）：" in ctx2["reply"]
+          and any(c["rule_id"] == "C1" for c in ctx2["conflicts"]),
+          str(ctx2["clarified"])[:240])
+    domc2 = dump_dom(browser, BASE + "/ui/#tab=context")
+    clar = any_text(domc2, "ctxClarified")
+    check("clarified block renders the recorded answer",
+          "conflict#C1" in clar and "回答：" + c1_opts[0] in clar
+          and "已回答" in clar and "TTL" in clar, clar[:260])
+    check("answered item is no longer asked again",
+          "conflict#C1" not in inner_html(domc2, "ctxPending")
+          and "conflict#C1" in any_text(domc2, "ctxReply"),
+          inner_html(domc2, "ctxPending")[:220])
 
     # 22) 主动提醒与用户纠错（第 12 周）：显式偏好 → 五种有限反馈 → 配置逐版留档
     #     → 回退 → 前后等长窗口对照。同第 17''' 节的理由，本机 e2e 没有 torch，

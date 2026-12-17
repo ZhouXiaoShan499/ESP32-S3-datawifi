@@ -464,6 +464,10 @@
   .ctx-item.conflict { border-left-color: #cf222e; }
   .ctx-item.explained { border-left-color: #d29922; }
   .ctx-item.pending { border-left-color: #0969da; }
+  .ctx-item.clarified { border-left-color: #1a7f37; }
+  .ctx-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
+  .ctx-answer-btn { font-size: var(--fs-xs); cursor: pointer; }
+  .ctx-answer-hint { margin: 5px 0 0; font-size: var(--fs-xs); color: var(--muted); }
   .ctx-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .ctx-text { margin: 5px 0 0; font-size: var(--fs-xs); line-height: 1.75; }
   .ctx-meta {
@@ -1033,6 +1037,8 @@
   </div>
 
   <p class="hint">
+    <b>运行位置</b>：视觉推理当前运行在<b>近端边缘主机（电脑端服务端）</b>，不是目标设备端侧推理 ——
+    属于<b>近端边缘验证，目标设备验收待补</b>；推理不可用时如实显示原因，不拿模拟输出替代。<br>
     每张照片入库后自动跑一次推理（<code>server/vision/</code>，MobileNetV3-Small 双头）：
     <b>head A</b> 判画面可用性（<code>clear</code> / <code>blocked</code> / <code>degraded</code>，第 8 周的保底任务），
     <b>head B</b> 判室内/室外（<code>indoor</code> / <code>outdoor</code>，拓展任务）。<br>
@@ -1085,7 +1091,7 @@
 <div id="panel-sources" class="tab-panel" role="tabpanel" aria-labelledby="tab-sources">
 
 <section id="sourcesCard" class="card">
-  <h2>多源状态（未尝试 / 失败 / 成功 / 陈旧）<span id="sourcesBadge" class="badge off">—</span>
+  <h2>多源状态（未尝试 / 失败 / 无解 / 成功 / 陈旧）<span id="sourcesBadge" class="badge off">—</span>
       <span id="sourcesInfo" class="poll-hint"></span></h2>
 
   <div id="sourcesCounts" class="src-counts"></div>
@@ -1125,6 +1131,41 @@
   </table>
 </section>
 
+<!-- 位置源 P1：人工登记 AP → 区域名（无经纬度、无外部库） -->
+<section id="positionCard" class="card">
+  <h2>位置源 AP 登记（BSSID → 区域名）<span id="positionBadge" class="badge off">—</span>
+      <span id="positionInfo" class="poll-hint"></span></h2>
+  <div id="positionCurrent" class="src-note">—（正在读取当前 AP…）</div>
+  <div class="photo-controls">
+    <input id="apBssid" type="text" maxlength="32"
+           placeholder="BSSID：AA:BB:CC:DD:EE:FF" autocomplete="off">
+    <input id="apLabel" type="text" maxlength="64"
+           placeholder="区域名，例如 3F-A 区 / 会议室" autocomplete="off">
+    <input id="apNote" type="text" maxlength="200"
+           placeholder="备注（可选）" autocomplete="off">
+    <button id="apFillCurrent" type="button">填入当前 AP</button>
+    <button id="apRegisterBtn" type="button">登记 / 更新</button>
+    <span id="apFormMsg">—</span>
+  </div>
+  <table>
+    <caption>已登记的 AP 位置（位置源只给区域名，不给经纬度）</caption>
+    <thead>
+      <tr><th>BSSID</th><th>区域</th><th>备注</th><th>更新时间</th><th>登记人</th><th>操作</th></tr>
+    </thead>
+    <tbody id="apLocationsBody"><tr><td colspan="6">—</td></tr></tbody>
+  </table>
+  <p class="hint">
+    位置源来自 network 观测里的 <code>bssid</code>：命中本表 → 位置源 <b>成功</b>（区域名）；
+    未命中 → <b>无解</b>（橙，<b>不是设备故障</b>，只是这个 AP 还没登记）；
+    没带 <code>bssid</code>（未连接 / 老固件）→ 不派生。<br>
+    登记 / 注销需要 <code>operator</code> 及以上权限（token 模式用「摄像头」页「采集权限与审计」
+    里的 operator Token；open 模式只记录不拦截）。登记后仍连在该 AP 上的设备会立刻重算位置源，
+    不用等下一轮 60 s 上报；未登记就一直是「无解」，这是设计而非缺陷。<br>
+    接口：<code>GET / POST /api/v1/position/ap-locations</code>、
+    <code>DELETE /api/v1/position/ap-locations/&lt;bssid&gt;</code>。
+  </p>
+</section>
+
 </div>
 
 <!-- ===================== 分区：交互上下文（第 11 周） ===================== -->
@@ -1144,10 +1185,17 @@
     <b>不要求设备端同时采样</b>：每个源各有自己的有效时间窗（惯性 60s、照片 600s……），
     只按「这条证据还在不在自己的窗口内」判断，不做跨源时间戳对齐 ——
     板子没对时的时候 <code>ts_ms</code> 是 1970 起的开机秒数，拿来对齐只会算出假结论。<br>
+    <b>补传按原观测时间解释</b>：板端时刻可信且不超前时，年龄与时间窗按原始 <code>ts_ms</code> 算
+    （补传旧数据回看当时，不当作刚发生）；未对时或明显超前才回退服务端接收时刻。<br>
+    <b>模型推断与观测单列</b>：<code>vision_results</code> 只作为「模型推断」证据（规则 R9）列在
+    L1 与已知事实里，不是观测事实、不改变七源五态；画面遮挡或不可用不解释为危险。<br>
     回复分成<b>已知事实</b>和<b>待确认信息</b>两段：缺失（未尝试）只进待确认，不算故障；
     两条证据互相矛盾时列进<b>冲突</b>并给出「哪条更晚」，不静默取一条当真相；
     主动暂停导致的陈旧进<b>豁免</b>，明确写「不是故障」。<br>
+    待确认项里可点选项直接记录你的澄清（规则 R10，短期有效，超时后重新列为待确认；
+    不改变底层源状态）；进行中的提醒/任务需要到「提醒与纠错」或「事件闭环」页处理。<br>
     接口：<code>GET /api/v1/context?device_id=…</code>（本卡片，按需下钻，不进 800 ms 轮询）、
+    <code>POST /api/v1/context/pending/answer</code>（记录待确认回答）、
     <code>GET /api/v1/context/conflicts</code>（下表，冲突样例留档）。
     AI 助手的 <code>query_context</code> 工具读的是同一份 <code>reply</code>，口径不会两处各写一套。
   </p>
@@ -1172,6 +1220,9 @@
   <h3>待确认信息（追问）<span id="ctxPendingCount" class="poll-hint"></span></h3>
   <div id="ctxPending" class="ctx-list"><div class="photo-empty">—</div></div>
 
+  <h3>已澄清（用户回答，短期有效）<span id="ctxClarifiedCount" class="poll-hint"></span></h3>
+  <div id="ctxClarified" class="ctx-list"><div class="photo-empty">—</div></div>
+
   <h3>证据冲突<span id="ctxConflictsCount" class="poll-hint"></span></h3>
   <div id="ctxConflicts" class="ctx-list"><div class="photo-empty">—</div></div>
 
@@ -1179,12 +1230,12 @@
   <div id="ctxExplained" class="ctx-list"><div class="photo-empty">—</div></div>
 
   <table>
-    <caption>原始观测明细（L1，每源最多 3 条：最近成功 / 最近失败 / 最近板端观测）</caption>
+    <caption>原始观测明细（L1，每源最多 3 条：最近成功 / 最近失败 / 最近板端观测 / 最新模型推断）；只作证据记录，不直接改源状态</caption>
     <thead>
-      <tr><th>证据 ID</th><th>源</th><th>结果</th><th>说明</th><th>服务端接收</th>
+      <tr><th>证据 ID</th><th>源</th><th>类型</th><th>结果</th><th>说明</th><th>服务端接收</th>
           <th>年龄 / 窗口</th><th>板端时刻</th></tr>
     </thead>
-    <tbody id="ctxRawBody"><tr><td colspan="7">—</td></tr></tbody>
+    <tbody id="ctxRawBody"><tr><td colspan="8">—</td></tr></tbody>
   </table>
 
   <table>
