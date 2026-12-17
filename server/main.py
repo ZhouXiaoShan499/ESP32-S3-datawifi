@@ -330,6 +330,118 @@ def _obs_time_sql(ts_col="ts_ms", recv_col="received_at"):
     ).format(ts=ts_col, recv=recv_col, sane=int(EPOCH_SANE_MS),
              tol=CLOCK_SKEW_TOL_S)
 
+
+# ---------------------------------------------------------------------------
+# 第 14 周：离线与补传（outbox / msg_id 幂等 / 补传元数据 / 同步状态 / 故障注入）
+#
+# 核心口径（与第 10 周的观察时钟一致）：
+#   * 板端把「还没发出去的东西」放进自己的待发队列（outbox），断网也不丢；
+#   * 每条消息带 msg_id，重试/补传时服务端按 (device_id, msg_id) 幂等去重，
+#     板端不知道上次到底有没有写成功也没关系 —— 重发同一 msg_id 即可；
+#   * 补传不伪装成「刚刚发生」：ts_ms 可信时 origin_at = 原观测时间，
+#     received_at 仍是到达服务端的时间，backfill_s = received_at - origin_at，
+#     超过 BACKFILL_FLAG_S 就标 backfilled=true（界面显示「补传」）；
+#   * 「在线/离线」必须标明依据：server_observed（服务端最近收到过证据）、
+#     device_reported（板端同步报告自述）、injected（故障注入模拟）三者不混淆；
+#   * 故障注入分两类：
+#       - 真闸门（offline / reject503 / rate429）：命中期间真的拒绝板端请求
+#         （503/429 + X-Injected-Fault 头），响应体带 source=injected；
+#       - 仅展示（queue_full_hint / switching_notice）：「队列满提示」「4G 切换
+#         提示」只登记给页面看，不拦任何请求、不改链路，也绝不宣称真的切了 4G
+#         （本项目没有 4G 模块，这是硬边界）。
+#   * 原始数据保留期 与 控制指令有效期 是两件事：/sync/policy 分开列出，不混成
+#     一个「过期时间」。
+# ---------------------------------------------------------------------------
+SYNC_POLICY_VERSION = "sync-v1"
+# 补传判定阈值（秒）：原观测时间与接收时间相差超过它即视为补传。
+BACKFILL_FLAG_S = float(os.environ.get("SENSOR_BACKFILL_FLAG_S", "15"))
+# 多久没有收到设备任何证据、且板端也没自述在线，就不再声称「在线」。
+SYNC_ONLINE_WINDOW_S = float(os.environ.get("SENSOR_SYNC_ONLINE_WINDOW_S", "180"))
+SYNC_DEFAULT_LIMIT = 20
+SYNC_MAX_LIMIT = 100
+SYNC_REPORT_RETENTION_S = 7 * 86400.0      # 同步报告是运行日志，留 7 天足够排查
+SYNC_REPORT_MAX_ROWS = 500                 # 单设备最多保留条数（兜底，防刷）
+SYNC_REPORT_EVENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+SYNC_MAX_DETAIL_LEN = 300
+
+SYNC_INJECTION_MODES = ("offline", "reject503", "rate429",
+                        "queue_full_hint", "switching_notice")
+# 真闸门：命中期间板端请求真的被拒（503/429 + X-Injected-Fault）。
+SYNC_INJECTION_GATE_MODES = ("offline", "reject503", "rate429")
+# 仅展示：只登记给页面看，不拦任何请求。
+SYNC_INJECTION_HINT_MODES = ("queue_full_hint", "switching_notice")
+SYNC_INJECTION_MODE_CN = {
+    "offline": "模拟断网（板端侧无网络）",
+    "reject503": "服务端不可用（503）",
+    "rate429": "服务端限流（429）",
+    "queue_full_hint": "待发队列已满提示（仅展示，不拦请求）",
+    "switching_notice": "网络切换提示（仅展示，不真的切换 4G）",
+}
+SYNC_INJECTION_HINT_NOTE = {
+    "queue_full_hint": "仅展示注入：页面据此提示「队列满时会丢最旧消息」，不代表板端队列现在真的满了",
+    "switching_notice": "仅展示注入：本设备没有 4G 模块，不会发生真实网络切换；这条只用于展示提示样式",
+}
+SYNC_INJECTION_DEFAULT_DURATION_S = 120.0
+SYNC_INJECTION_MAX_DURATION_S = 3600.0
+
+# 同步消息流水里的「消息种类」中文名（uploads/photos/observations/events/voice）。
+SYNC_MESSAGE_KIND_CN = {
+    "upload": "采样批次",
+    "photo": "照片",
+    "observation": "板端观测",
+    "event": "闭环事件",
+    "voice": "语音留言",
+}
+SYNC_REPORT_EVENT_CN = {
+    "hello": "固件上线",
+    "periodic": "周期同步报告",
+    "offline": "进入离线",
+    "online": "恢复在线",
+    "flush": "补传完成",
+    "queue_full": "队列已满",
+    "drop": "丢弃最旧消息",
+    "tx_error": "发送失败",
+    "tx_rejected": "被服务端拒绝",
+}
+SYNC_MSG_ID_RULE = "expect 6-64 chars of [A-Za-z0-9_-]"
+
+
+def _parse_msg_id(raw):
+    """校验可选幂等键 msg_id：返回 (ok, value|error)。空/缺省 = None（向后兼容）。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return True, None
+    if not isinstance(raw, str):
+        return False, f"invalid 'msg_id' ({SYNC_MSG_ID_RULE})"
+    value = raw.strip()
+    if not REQUEST_ID_RE.match(value):
+        return False, f"invalid 'msg_id' ({SYNC_MSG_ID_RULE})"
+    return True, value
+
+
+def _backfill_meta(ts_ms, received_at):
+    """补传元数据：原观测时间 / 时间依据 / 接收时间 / 补传延迟 / 是否补传。
+
+    与 _observation_clock 同一口径：ts_ms 可信且不超前时按原观测时间，
+    否则按接收时刻（time_basis='server'，此时 backfill_s 无意义 = None）。
+    backfill_s 只在 time_basis='device' 时给出；大于 BACKFILL_FLAG_S 才标补传。
+    """
+    origin_at, basis = _observation_clock(ts_ms, received_at)
+    recv = float(received_at) if received_at is not None else None
+    delay = None
+    if basis == "device" and origin_at is not None and recv is not None:
+        delay = round(max(0.0, recv - origin_at), 1)
+    return {
+        "origin_at": origin_at,
+        "origin_at_str": _fmt_time(origin_at),
+        "time_basis": basis,
+        "time_basis_cn": ("按原观测时间" if basis == "device"
+                          else "按服务端接收时刻"),
+        "received_at": recv,
+        "received_at_str": _fmt_time(recv),
+        "backfill_s": delay,
+        "backfilled": bool(delay is not None and delay > BACKFILL_FLAG_S),
+    }
+
 # 摄像头实时直播（板端长按 Button A 开启）：
 #   板端循环 POST /api/v1/live（body 即 JPEG 字节）→ 服务端只在内存里保留每台设备的
 #   「最新一帧」，供 Web「摄像头实时画面」卡片按 seq 轮询取图（<img> 即实时画面）。
@@ -750,7 +862,8 @@ _initialized = False
 
 # _table_columns() 的白名单（见该函数 docstring）。
 _SQL_TABLES = ("uploads", "samples", "tasks", "device_control", "photos", "events",
-               "voice_notes", "vision_results", "vision_feedback", "observations")
+               "voice_notes", "vision_results", "vision_feedback", "observations",
+               "sync_reports", "link_injections")
 
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1119,28 @@ def _migrate_photos_purged(conn):
     conn.execute("DROP INDEX IF EXISTS idx_photos_request_uq")
 
 
+def _migrate_sync_columns(conn):
+    """第 14 周：给 uploads / photos / observations 补 msg_id + (device_id, msg_id) 唯一索引。
+
+    老库的历史行 msg_id 为 NULL（不参与唯一性，部分唯一索引 WHERE msg_id IS NOT NULL），
+    所以不需要像 request_id 那样先查重复 —— 新列一加全是 NULL，必然能建索引。
+    新库建表时已带 msg_id 列，这里补列是幂等的（只在缺列时 ALTER）。
+    sync_reports 的 msg_id 唯一索引也在迁移里建（老库不存在这张表由 executescript 建）。
+    """
+    for table in ("uploads", "photos", "observations"):
+        cols = _table_columns(conn, table)
+        if "msg_id" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN msg_id TEXT")
+        conn.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_msg_uq"
+            f" ON {table} (device_id, msg_id) WHERE msg_id IS NOT NULL"
+        )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_reports_msg_uq"
+        " ON sync_reports (device_id, msg_id) WHERE msg_id IS NOT NULL"
+    )
+
+
 def init_db():
     """建表：uploads(每个批次) + samples(每批内的每个采样点) + tasks(按需采集任务)。"""
     global _initialized
@@ -1028,6 +1163,7 @@ def init_db():
                     sample_count  INTEGER NOT NULL,
                     ip            TEXT,
                     request_id    TEXT,               -- 按需采集任务 id（manual 批次才有）
+                    msg_id        TEXT,               -- 第 14 周：outbox 幂等键（断网补传重发去重）
                     trigger       TEXT NOT NULL DEFAULT 'periodic',  -- periodic / manual
                     payload       TEXT NOT NULL       -- 原始 JSON，便于追溯原始记录
                 );
@@ -1094,6 +1230,7 @@ def init_db():
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id   TEXT NOT NULL,
                     request_id  TEXT,             -- 来自 kind=camera 任务（手动拍照才有）
+                    msg_id      TEXT,             -- 第 14 周：outbox 幂等键
                     ts_ms       INTEGER,          -- 板端拍摄时刻(epoch ms)
                     received_at REAL NOT NULL,    -- 服务端入库时间(epoch s)
                     bytes       INTEGER NOT NULL,
@@ -1235,7 +1372,8 @@ def init_db():
                     metrics     TEXT,               -- JSON：rssi_dbm/ip/epoch_ms/whoami…
                     ts_ms       INTEGER,            -- 板端观测时刻（未对时时不可信）
                     received_at REAL NOT NULL,      -- 服务端入库时刻（新鲜度只认这个）
-                    ip          TEXT
+                    ip          TEXT,
+                    msg_id      TEXT                -- 第 14 周：outbox 幂等键
                 );
                 -- 判据要按「同设备同源最近一条」查，保留策略也按这个索引删。
                 CREATE INDEX IF NOT EXISTS idx_obs_device_source
@@ -1348,6 +1486,51 @@ def init_db():
                     ON photo_deletions (deleted_at);
                 CREATE INDEX IF NOT EXISTS idx_photo_deletions_photo
                     ON photo_deletions (photo_id);
+
+                -- 第 14 周：板端同步报告（outbox 队列水位 / 链路自述 / 补传计数）。
+                -- 为什么单独一张表而不是塞 observations：observations 是「某源现在好
+                -- 不好」的源状态证据；同步报告是「这条链路和待发队列现在怎么样」的
+                -- 运行事实，两者保留期、判据、消费方都不同。
+                -- source: device=板端上报；injected/server_derived 预留。msg_id 幂等：
+                -- 报告本身也走 outbox，断网后补报不会在流水里刷出重复行。
+                CREATE TABLE IF NOT EXISTS sync_reports (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id    TEXT NOT NULL,
+                    event        TEXT NOT NULL,   -- hello/periodic/offline/online/flush/queue_full/drop/...
+                    link_state   TEXT,            -- online / offline（板端自述，可空）
+                    pending      INTEGER,         -- 待发送条数
+                    flushed      INTEGER,         -- 累计已发出条数（板端口径）
+                    dropped      INTEGER,         -- 因队列满/超龄丢弃的条数
+                    rejected     INTEGER,         -- 4xx 被服务端拒绝（不再重试）的条数
+                    queue_limit  INTEGER,         -- 队列容量上限（条）
+                    bytes_used   INTEGER,         -- 队列当前占用字节
+                    oldest_ts_ms INTEGER,         -- 队列中最旧一条的原观测时刻
+                    newest_ts_ms INTEGER,         -- 队列中最新一条的原观测时刻
+                    detail       TEXT,
+                    ts_ms        INTEGER,         -- 板端生成报告时刻
+                    msg_id       TEXT,
+                    source       TEXT NOT NULL DEFAULT 'device',
+                    received_at  REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sync_reports_device
+                    ON sync_reports (device_id, received_at);
+                -- 第 14 周：链路故障注入台账。真闸门（offline/reject503/rate429）
+                -- 命中期间真的拒绝板端请求；仅展示（queue_full_hint/switching_notice）
+                -- 只登记给页面看。expires_at 到点自动失效（惰性判定，无后台线程）。
+                CREATE TABLE IF NOT EXISTS link_injections (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id    TEXT NOT NULL,
+                    mode         TEXT NOT NULL,
+                    reason       TEXT,
+                    duration_s   REAL,
+                    expires_at   REAL,            -- NULL=不过期（需手动清除）
+                    created_by   TEXT,
+                    created_at   REAL NOT NULL,
+                    cleared_at   REAL,            -- 非空=已手工/替代清除
+                    clear_reason TEXT             -- manual / superseded
+                );
+                CREATE INDEX IF NOT EXISTS idx_link_inj_device
+                    ON link_injections (device_id, id);
                 """
             )
             _migrate_uploads_columns(conn)
@@ -1357,6 +1540,7 @@ def init_db():
             _migrate_photos_purged(conn)
             _migrate_photos_index(conn)
             _migrate_observations_columns(conn)
+            _migrate_sync_columns(conn)
             # 第 7 周权限/审计：采集会话 + 只追加流水；首次启动回填历史 camera 任务。
             capture_svc.ensure_schema(conn)
             capture_svc.backfill(conn)
@@ -1468,6 +1652,10 @@ def validate_payload(payload):
     else:
         trigger = "manual" if request_id else "periodic"
 
+    ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not ok:
+        return False, msg_id
+
     return True, {
         "device_id": device_id,
         "source": source,
@@ -1476,6 +1664,7 @@ def validate_payload(payload):
         "samples": cleaned,
         "request_id": request_id,
         "trigger": trigger,
+        "msg_id": msg_id,
     }
 
 
@@ -1544,9 +1733,14 @@ def validate_photo_payload(payload):
         return False, "invalid 'note'"
     note = (note or "").strip()[:PHOTO_MAX_NOTE_LEN] or None
 
+    ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not ok:
+        return False, msg_id
+
     return True, {
         "device_id": device_id,
         "request_id": request_id,
+        "msg_id": msg_id,
         "ts_ms": ts_ms,
         "width": dims["width"],
         "height": dims["height"],
@@ -1742,6 +1936,7 @@ def store_upload(data, ip=None):
     本次没有写任何行（板端重试 / 重复点击不会重复写样本）。
     """
     request_id = data.get("request_id")
+    msg_id = data.get("msg_id")
     trigger = data.get("trigger") or ("manual" if request_id else "periodic")
     conn = _connect()
     try:
@@ -1757,6 +1952,16 @@ def store_upload(data, ip=None):
             if row is not None:
                 conn.rollback()      # 未写任何行，回滚只是保险
                 return row["id"], True
+        if msg_id:
+            # 第 14 周：outbox 重试/补传按 (device_id, msg_id) 幂等 —— 板端断网时
+            # 不知道上次是否写成功，重发同一 msg_id 不会重复入库样本。
+            row = conn.execute(
+                "SELECT id FROM uploads WHERE device_id=? AND msg_id=?",
+                (data["device_id"], msg_id),
+            ).fetchone()
+            if row is not None:
+                conn.rollback()
+                return row["id"], True
 
         samples = data["samples"]
         payload_json = json.dumps(
@@ -1766,6 +1971,7 @@ def store_upload(data, ip=None):
                 "unit": data["unit"],
                 "ts_ms": data["ts_ms"],
                 "request_id": request_id,
+                "msg_id": msg_id,
                 "trigger": trigger,
                 "samples": samples,
             },
@@ -1773,8 +1979,8 @@ def store_upload(data, ip=None):
         )
         cur = conn.execute(
             "INSERT INTO uploads (device_id, source, unit, ts_ms, received_at,"
-            " sample_count, ip, payload, request_id, trigger)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " sample_count, ip, payload, request_id, msg_id, trigger)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data["device_id"],
                 data["source"],
@@ -1785,6 +1991,7 @@ def store_upload(data, ip=None):
                 ip,
                 payload_json,
                 request_id,
+                msg_id,
                 trigger,
             ),
         )
@@ -1810,12 +2017,19 @@ def store_upload(data, ip=None):
         return upload_id, False
     except sqlite3.IntegrityError:
         # 兜底（BEGIN IMMEDIATE 已经把窗口堵住，这里是双保险）：唯一索引拒绝说明
-        # 另一路并发请求刚写了同一个 request_id —— 按幂等契约回它已落库的 id，
-        # 而不是把 500 丢给正在重试的板端。
+        # 另一路并发请求刚写了同一个 request_id / msg_id —— 按幂等契约回它已落库
+        # 的 id，而不是把 500 丢给正在重试的板端。
         conn.rollback()
         if request_id:
             row = conn.execute(
                 "SELECT id FROM uploads WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if row is not None:
+                return row["id"], True
+        if msg_id:
+            row = conn.execute(
+                "SELECT id FROM uploads WHERE device_id=? AND msg_id=?",
+                (data["device_id"], msg_id),
             ).fetchone()
             if row is not None:
                 return row["id"], True
@@ -1860,6 +2074,8 @@ def _photo_view(row, capture=None):
                               if photo.get("purged_at") else None)
     photo["origin"] = photo.get("origin") or PHOTO_ORIGIN_DEVICE
     photo["origin_cn"] = PHOTO_ORIGIN_CN.get(photo["origin"], photo["origin"])
+    # 第 14 周：补传元数据（原拍摄时间 / 接收时间 / 补传延迟 / 是否补传）。
+    photo.update(_backfill_meta(photo.get("ts_ms"), photo.get("received_at")))
     digest = photo.get("sha256")
     photo["sha256"] = digest
     photo["sha256_short"] = (digest[:12] + "…") if digest else None
@@ -2294,6 +2510,7 @@ def _store_photo_row(data):
     半张 JPEG 被当成完整照片。
     """
     request_id = data.get("request_id")
+    msg_id = data.get("msg_id")
     conn = _connect()
     abs_path = None
     try:
@@ -2308,6 +2525,16 @@ def _store_photo_row(data):
             ).fetchone()
             if row is not None:
                 conn.rollback()      # 未写任何行，回滚只是保险
+                return row["id"], True
+        if msg_id:
+            # 第 14 周：outbox 重试/补传按 (device_id, msg_id) 幂等，不重复落盘。
+            row = conn.execute(
+                "SELECT id FROM photos WHERE device_id=? AND msg_id=?"
+                " ORDER BY id LIMIT 1",
+                (data["device_id"], msg_id),
+            ).fetchone()
+            if row is not None:
+                conn.rollback()
                 return row["id"], True
 
         received_at = time.time()
@@ -2327,12 +2554,13 @@ def _store_photo_row(data):
         expires_at = (received_at + float(retention_days) * 86400.0
                       if retention_days else None)
         cur = conn.execute(
-            "INSERT INTO photos (device_id, request_id, ts_ms, received_at, bytes,"
-            " width, height, ip, path, note, origin, sha256, expires_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO photos (device_id, request_id, msg_id, ts_ms, received_at,"
+            " bytes, width, height, ip, path, note, origin, sha256, expires_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data["device_id"],
                 request_id,
+                msg_id,
                 data["ts_ms"],
                 received_at,
                 len(data["jpeg"]),
@@ -2388,6 +2616,14 @@ def _store_photo_row(data):
                 "SELECT id FROM photos WHERE request_id=? AND purged_at IS NULL"
                 " ORDER BY id LIMIT 1",
                 (request_id,),
+            ).fetchone()
+            if row is not None:
+                return row["id"], True
+        if msg_id:
+            row = conn.execute(
+                "SELECT id FROM photos WHERE device_id=? AND msg_id=?"
+                " ORDER BY id LIMIT 1",
+                (data["device_id"], msg_id),
             ).fetchone()
             if row is not None:
                 return row["id"], True
@@ -2718,6 +2954,10 @@ def validate_observation(payload):
             return False, "'ts_ms' must be an integer epoch millisecond"
         ts_ms = int(ts_ms)
 
+    mid_ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not mid_ok:
+        return False, msg_id
+
     return True, {
         "device_id": device_id,
         "source": source,
@@ -2726,6 +2966,86 @@ def validate_observation(payload):
         "detail": detail,
         "metrics": metrics_json,
         "ts_ms": ts_ms,
+        "msg_id": msg_id,
+    }
+
+
+def validate_sync_report(payload):
+    """校验板端同步报告（第 14 周），返回 (ok, data|error)。
+
+    计数列都允许缺省（None）：老固件/半升级的板端只报 event 也能收；
+    给了就必须是非负整数 —— 负的 pending/dropped 会让页面画出负条。
+    """
+    if not isinstance(payload, dict):
+        return False, "payload must be a JSON object"
+
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return False, "missing or empty 'device_id'"
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN:
+        return False, f"'device_id' too long (max {MAX_DEVICE_ID_LEN})"
+    if not _device_id_ok(device_id):
+        return False, ("invalid 'device_id' (only letters, digits, '.', '-' and '_'"
+                       " are accepted)")
+
+    event = payload.get("event")
+    if not isinstance(event, str) or not SYNC_REPORT_EVENT_RE.match(event.strip()):
+        return False, "invalid or missing 'event' (expect 1-32 chars of [a-z0-9_])"
+    event = event.strip()
+
+    link_state = payload.get("link_state")
+    if link_state is not None:
+        if not isinstance(link_state, str) or link_state.strip() not in ("online", "offline"):
+            return False, "invalid 'link_state' (expect 'online' or 'offline')"
+        link_state = link_state.strip()
+
+    counts = {}
+    for name in ("pending", "flushed", "dropped", "rejected",
+                 "queue_limit", "bytes_used", "oldest_ts_ms", "newest_ts_ms"):
+        raw = payload.get(name)
+        if raw is None or raw == "":
+            counts[name] = None
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            return False, f"invalid '{name}' (expect a non-negative integer)"
+        counts[name] = raw
+
+    detail = payload.get("detail")
+    if detail is not None and not isinstance(detail, str):
+        return False, "'detail' must be a string"
+    if isinstance(detail, str):
+        detail = detail.strip()[:SYNC_MAX_DETAIL_LEN] or None
+
+    ts_ms = payload.get("ts_ms")
+    if ts_ms is not None:
+        if not isinstance(ts_ms, int) and not (
+            isinstance(ts_ms, float) and ts_ms.is_integer()
+        ):
+            return False, "'ts_ms' must be an integer epoch millisecond"
+        ts_ms = int(ts_ms)
+
+    ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not ok:
+        return False, msg_id
+    # 同一 msg_id 可能同时用来标记「outbox 非周期消息」；sync/report 的幂等
+    # 只按 sync_reports 自己那张表的一对 (device_id, msg_id) 判断，不跨表。
+
+    return True, {
+        "device_id": device_id,
+        "event": event,
+        "link_state": link_state,
+        "pending": counts["pending"],
+        "flushed": counts["flushed"],
+        "dropped": counts["dropped"],
+        "rejected": counts["rejected"],
+        "queue_limit": counts["queue_limit"],
+        "bytes_used": counts["bytes_used"],
+        "oldest_ts_ms": counts["oldest_ts_ms"],
+        "newest_ts_ms": counts["newest_ts_ms"],
+        "detail": detail,
+        "ts_ms": ts_ms,
+        "msg_id": msg_id,
     }
 
 
@@ -3010,6 +3330,9 @@ async def upload(request: Request):
         )
 
     request_id = result.get("request_id")
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
     if request_id:
         # 带任务号的上传先校验归属；不匹配则把任务置 failed 并返回 4xx（板端不重试）
         mismatch = await run_in_threadpool(_check_task_match, request_id, result)
@@ -3031,7 +3354,7 @@ async def upload(request: Request):
             content={"code": "DB_ERROR", "ok": False,
                      "error": f"store failed: {e}"},
         )
-    # 同一 request_id 重复上传 → 200 + idempotent=True（没有重复写样本）
+    # 同一 request_id / msg_id 重复上传 → 200 + idempotent=True（没有重复写样本）
     return JSONResponse(
         status_code=200 if idempotent else 201,
         content={
@@ -3043,6 +3366,7 @@ async def upload(request: Request):
             "unit": result["unit"],
             "ts_ms": result["ts_ms"],
             "request_id": request_id,
+            "msg_id": result.get("msg_id"),
             "trigger": result["trigger"],
             "idempotent": idempotent,
             "clock_synced": clock_synced,
@@ -3078,6 +3402,7 @@ async def upload_photo(request: Request):
     params = {
         "device_id": qp.get("device_id"),
         "request_id": qp.get("request_id"),
+        "msg_id": qp.get("msg_id"),
         "ts_ms": qp.get("ts_ms"),
         "width": qp.get("w"),
         "height": qp.get("h"),
@@ -3093,6 +3418,9 @@ async def upload_photo(request: Request):
         )
 
     request_id = result.get("request_id")
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
     if request_id:
         # 带任务号的照片先校验归属；不匹配则把任务置 failed 并返回 4xx（板端不重试）
         mismatch = await run_in_threadpool(_check_photo_task_match, request_id, result)
@@ -3141,6 +3469,7 @@ async def upload_photo(request: Request):
             "clock_synced": clock_synced,
             "device_id": result["device_id"],
             "request_id": request_id,
+            "msg_id": result.get("msg_id"),
             # 顶层 bytes 取**库里那一行**的值，而不是本次请求体的长度：幂等重放时
             # 板端若重传了长度不同的字节，store_photo 会忽略新字节、只回老 photo_id，
             # 此时用 len(result["jpeg"]) 会让顶层 bytes / photo.bytes 互相矛盾。
@@ -5046,6 +5375,9 @@ def next_task(request: Request):
             status_code=400,
             content={"code": "INVALID", "ok": False, "error": "missing 'device_id'"},
         )
+    gate = _sync_gate(device_id)
+    if gate is not None:
+        return gate
 
     conn = _connect()
     try:
@@ -5535,6 +5867,10 @@ async def trigger_event(request: Request):
             content={"code": "INVALID", "ok": False, "error": result},
         )
 
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
+
     ip = request.client.host if request.client else None
     now = time.time()
     conn = _connect()
@@ -5944,6 +6280,7 @@ def _observation_view(row):
             metrics = None
     usable = bool(ts is not None and ts >= EPOCH_SANE_MS)
     observed_at, time_basis = _observation_clock(ts, d["received_at"])
+    bf = _backfill_meta(ts, d["received_at"])
     return {
         "id": d["id"],
         "device_id": d["device_id"],
@@ -5968,6 +6305,12 @@ def _observation_view(row):
         "time_basis": time_basis,
         "time_basis_cn": ("按原观测时间" if time_basis == "device"
                           else "按服务端接收时刻"),
+        # 第 14 周：补传元数据（backfill_s / backfilled / origin_at*/received_at*）。
+        "origin_at": bf["origin_at"],
+        "origin_at_str": bf["origin_at_str"],
+        "backfill_s": bf["backfill_s"],
+        "backfilled": bf["backfilled"],
+        "msg_id": d.get("msg_id"),
         "received_at": d["received_at"],
         "received_at_str": _fmt_time(d["received_at"]),
         "ip": d.get("ip"),
@@ -6421,18 +6764,41 @@ async def post_observation(request: Request):
         return JSONResponse(status_code=400,
                             content={"code": "INVALID", "ok": False, "error": result})
 
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
+
     ip = request.client.host if request.client else None
     now = time.time()
+    msg_id = result.get("msg_id")
     conn = _connect()
     try:
+        if msg_id:
+            # 第 14 周：outbox 重试/补传按 (device_id, msg_id) 幂等，不重复写观测。
+            dup = conn.execute(
+                "SELECT * FROM observations WHERE device_id=? AND msg_id=?",
+                (result["device_id"], msg_id)).fetchone()
+            if dup is not None:
+                sources = _device_sources(conn, result["device_id"], now)
+                state = next((s for s in sources
+                              if s["source"] == result["source"]), None)
+                pos_state = next((s for s in sources
+                                  if s["source"] == "position"), None)
+                return JSONResponse(status_code=200,
+                                    content={"code": "OK", "ok": True,
+                                             "idempotent": True,
+                                             "observation": _observation_view(dup),
+                                             "source_state": state,
+                                             "position_observation": None,
+                                             "position_state": pos_state})
         _prune_observations(conn, result["device_id"], result["source"], now)
         cur = conn.execute(
             "INSERT INTO observations (device_id, source, ok, outcome, origin,"
-            " detail, metrics, ts_ms, received_at, ip)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " detail, metrics, ts_ms, received_at, ip, msg_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (result["device_id"], result["source"], 1 if result["ok"] else 0,
              result["outcome"], "device", result["detail"], result["metrics"],
-             result["ts_ms"], now, ip))
+             result["ts_ms"], now, ip, msg_id))
         # 位置源 P1：network 连接成功且带了 bssid → 当场查表派生 position 观测。
         # 未带 bssid（老固件）、未连接，或这条是「补传的旧网络观测且已超网络
         # 陈旧阈值」时不派生：旧链路不能给当前位置背书（补传按原观测时间解释）。
@@ -6455,6 +6821,21 @@ async def post_observation(request: Request):
         row = conn.execute("SELECT * FROM observations WHERE id=?",
                            (cur.lastrowid,)).fetchone()
         sources = _device_sources(conn, result["device_id"], now)
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        dup = (conn.execute(
+            "SELECT * FROM observations WHERE device_id=? AND msg_id=?",
+            (result["device_id"], msg_id)).fetchone() if msg_id else None)
+        if dup is None:
+            return JSONResponse(status_code=500,
+                                content={"code": "DB_ERROR", "ok": False,
+                                         "error": "create observation failed"})
+        return JSONResponse(status_code=200,
+                            content={"code": "OK", "ok": True, "idempotent": True,
+                                     "observation": _observation_view(dup),
+                                     "source_state": None,
+                                     "position_observation": None,
+                                     "position_state": None})
     except sqlite3.Error as e:
         conn.rollback()
         return JSONResponse(status_code=500,
@@ -6467,6 +6848,7 @@ async def post_observation(request: Request):
     pos_state = next((s for s in sources if s["source"] == "position"), None)
     return JSONResponse(status_code=201,
                         content={"code": "OK", "ok": True,
+                                 "idempotent": False,
                                  "observation": _observation_view(row),
                                  "source_state": state,
                                  "position_observation": (
@@ -6702,6 +7084,738 @@ def delete_ap_location(bssid: str, request: Request):
         "code": "OK", "ok": True, "deleted": bssid,
         "recomputed_for": recomputed,
     })
+
+
+# ---------------------------------------------------------------------------
+# 第 14 周：离线与补传 —— 同步面接口
+#   POST   /api/v1/sync/report      板端同步报告（outbox 水位 / 链路自述 / 计数）
+#   GET    /api/v1/sync/status      同步总览（链路依据 + 队列 + 消息流水 + 注入 + 策略）
+#   GET    /api/v1/sync/policy      保留策略 与 控制有效期（分开列）
+#   POST   /api/v1/sync/inject      登记故障注入（真闸门 / 仅展示）
+#   DELETE /api/v1/sync/inject/{device_id}  立即清除该设备的注入
+#   GET    /api/v1/trace?q=…        按 msg_id / request_id / 行号跨表追溯
+#   GET    /api/v1/versions         各周能力版本汇总（验收留档用）
+# ---------------------------------------------------------------------------
+def _sync_operator_auth(request):
+    """同步面写操作（故障注入）的权限：与位置登记/采集权限同一套 Principal/Role。"""
+    principal = capture_svc.resolve_principal(request)
+    decision = capture_svc.authorize(principal, "sync.inject")
+    if decision.allowed:
+        return principal, None
+    return None, JSONResponse(
+        status_code=decision.status_code,
+        content={"code": ("FORBIDDEN" if decision.status_code == 403
+                          else "UNAUTHORIZED"),
+                 "ok": False, "error": decision.reason})
+
+
+def _sync_active_injection(conn, device_id, now):
+    """该设备当前生效的注入（至多一条；新注入会顶掉旧的，见 post_sync_inject）。"""
+    return conn.execute(
+        "SELECT * FROM link_injections WHERE device_id=? AND cleared_at IS NULL"
+        " AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC LIMIT 1",
+        (device_id, now)).fetchone()
+
+
+def _sync_injection_view(row, now=None):
+    """link_injections 行 → 对外结构（标明真闸门 / 仅展示，不混淆）。"""
+    now = time.time() if now is None else now
+    d = dict(row)
+    active = (d.get("cleared_at") is None
+              and (d.get("expires_at") is None or d["expires_at"] > now))
+    mode = d["mode"]
+    d["mode_cn"] = SYNC_INJECTION_MODE_CN.get(mode, mode)
+    is_gate = mode in SYNC_INJECTION_GATE_MODES
+    d["kind"] = "gate" if is_gate else "hint"
+    d["kind_cn"] = "真闸门（会拒绝板端请求）" if is_gate else "仅展示（不拦请求）"
+    d["affects_gate"] = bool(active and is_gate)
+    d["display_only"] = not is_gate
+    d["active"] = bool(active)
+    d["created_at_str"] = _fmt_time(d.get("created_at"))
+    d["expires_at_str"] = (_fmt_time(d["expires_at"])
+                           if d.get("expires_at") else None)
+    d["expires_in_s"] = (round(d["expires_at"] - now, 1)
+                         if active and d.get("expires_at") else None)
+    d["cleared_at_str"] = (_fmt_time(d["cleared_at"])
+                           if d.get("cleared_at") else None)
+    d["note"] = (SYNC_INJECTION_HINT_NOTE.get(mode)
+                 if not is_gate else
+                 "真闸门：命中期间板端请求会被真实拒绝"
+                 "（503/429 + X-Injected-Fault 响应头，响应体 source=injected）")
+    return d
+
+
+def _sync_gate(device_id):
+    """故障注入闸门：命中 offline/reject503/rate429 时返回要直接回给板端的响应。
+
+    仅展示类注入（queue_full_hint / switching_notice）不会走到拒绝分支。
+    这个函数直连 SQLite，在同步处理器里请走 run_in_threadpool。
+    """
+    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return None
+    now = time.time()
+    try:
+        conn = _connect()
+    except sqlite3.Error:
+        return None
+    try:
+        active = _sync_active_injection(conn, device_id, now)
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if active is None or active["mode"] not in SYNC_INJECTION_GATE_MODES:
+        return None
+    mode = active["mode"]
+    status = 429 if mode == "rate429" else 503
+    code = {"offline": "INJECTED_OFFLINE",
+            "reject503": "INJECTED_503",
+            "rate429": "INJECTED_429"}[mode]
+    headers = {"X-Injected-Fault": mode}
+    if mode == "rate429":
+        headers["Retry-After"] = "5"
+    return JSONResponse(
+        status_code=status,
+        headers=headers,
+        content={
+            "code": code,
+            "ok": False,
+            "source": "injected",
+            "injected": mode,
+            "injected_cn": SYNC_INJECTION_MODE_CN[mode],
+            "error": (f"故障注入进行中（{SYNC_INJECTION_MODE_CN[mode]}），"
+                      "本次请求被模拟拒绝；清除注入后重发同一 msg_id 即可补传"),
+            "retry_after_s": 5 if mode == "rate429" else None,
+        },
+    )
+
+
+def _sync_report_view(row):
+    """sync_reports 行 → 对外结构（附中文事件名、补传元数据）。"""
+    d = dict(row)
+    meta = _backfill_meta(d.get("ts_ms"), d.get("received_at"))
+    d["event_cn"] = SYNC_REPORT_EVENT_CN.get(d["event"], d["event"])
+    d["link_state_cn"] = ({"online": "在线", "offline": "离线"}.get(d["link_state"])
+                          if d.get("link_state") else None)
+    d["received_at_str"] = meta["received_at_str"]
+    d["ts_ms_str"] = _fmt_epoch_ms(d["ts_ms"]) if d.get("ts_ms") else None
+    d["ts_basis"] = meta["time_basis"]
+    d["backfill_s"] = meta["backfill_s"]
+    d["backfilled"] = meta["backfilled"]
+    d["oldest_str"] = (_fmt_epoch_ms(d["oldest_ts_ms"])
+                       if d.get("oldest_ts_ms") else None)
+    d["newest_str"] = (_fmt_epoch_ms(d["newest_ts_ms"])
+                       if d.get("newest_ts_ms") else None)
+    return d
+
+
+def _sync_policy():
+    """同步/保留策略总览：原始数据保留期 与 控制指令有效期 分开列，不混为一谈。"""
+    photos = photo_retention_policy()
+    return {
+        "version": SYNC_POLICY_VERSION,
+        "backfill_flag_s": BACKFILL_FLAG_S,
+        "clock_skew_tol_s": CLOCK_SKEW_TOL_S,
+        "epoch_sane_ms": EPOCH_SANE_MS,
+        "online_window_s": SYNC_ONLINE_WINDOW_S,
+        "backfill_note": (
+            "板端时钟可信且不超前时，按原观测时间 ts_ms 解释；接收时间与原观测时间"
+            f"相差超过 {BACKFILL_FLAG_S:g} s 标为「补传」。未对时或时钟明显超前时"
+            "退回服务端接收时刻，并把时间依据写明（不猜）。"),
+        "raw_retention": [
+            {"kind": "uploads", "label": "采样批次与样本", "retention_s": None,
+             "retention_cn": "不自动清理（人工归档）",
+             "note": "交付主数据，无自动删除策略"},
+            {"kind": "photos", "label": "照片（字节 + 元数据）", "retention_s": None,
+             "retention_days": photos["retention_days"],
+             "retention_cn": (f"默认 {PHOTO_RETENTION_DAYS:g} 天后失效；每设备至少保留"
+                              f"最近 {PHOTO_RETENTION_MIN_KEEP} 张，硬上限"
+                              f" {PHOTO_MAX_AGE_DAYS:g} 天"),
+             "note": "失效 = 删 JPEG 字节，元数据与 sha256 留墓碑"},
+            {"kind": "observations", "label": "板端观测", "retention_s": OBS_RETENTION_S,
+             "retention_cn": f"{OBS_RETENTION_S / 3600:g} 小时",
+             "note": "写入时惰性清理"},
+            {"kind": "context_conflicts", "label": "上下文冲突样例",
+             "retention_s": CONTEXT_CONFLICT_RETENTION_S,
+             "retention_cn": f"{CONTEXT_CONFLICT_RETENTION_S / 86400:g} 天",
+             "note": "按设备清理"},
+            {"kind": "voice_notes", "label": "语音留言", "retention_s": None,
+             "retention_cn": "不自动清理（人工归档）", "note": "音频与元数据未设自动清理"},
+            {"kind": "sync_reports", "label": "同步报告",
+             "retention_s": SYNC_REPORT_RETENTION_S,
+             "retention_cn": (f"{SYNC_REPORT_RETENTION_S / 86400:g} 天"
+                              f"（每设备最多 {SYNC_REPORT_MAX_ROWS} 条）"),
+             "note": "运行日志，滚动清理"},
+        ],
+        "control_ttl": {
+            "task_default_timeout_s": TASK_DEFAULT_TIMEOUT_S,
+            "task_timeout_range_s": [TASK_MIN_TIMEOUT_S, TASK_MAX_TIMEOUT_S],
+            "event_default_ttl_s": EVENT_DEFAULT_TTL_S,
+            "note": ("任务/事件的有效期回答「这条控制指令还能不能执行」：过期任务判"
+                     " timeout、过期事件判 expired。它与原始数据保留期是两件事，"
+                     "不能混成一个「过期时间」。"),
+        },
+        "link_injection": {
+            "gate_modes": list(SYNC_INJECTION_GATE_MODES),
+            "hint_modes": list(SYNC_INJECTION_HINT_MODES),
+            "mode_cn": dict(SYNC_INJECTION_MODE_CN),
+            "hint_note": dict(SYNC_INJECTION_HINT_NOTE),
+            "default_duration_s": SYNC_INJECTION_DEFAULT_DURATION_S,
+            "max_duration_s": SYNC_INJECTION_MAX_DURATION_S,
+            "note": ("offline/reject503/rate429 是真闸门：命中期间真拒绝板端请求"
+                     "（503/429 + X-Injected-Fault 头）；queue_full_hint/switching_notice "
+                     "只登记给页面展示、不拦请求。本设备没有 4G 模块，切换提示不冒充真实切换。"),
+        },
+    }
+
+
+def _sync_msg_item(kind, ref, msg_id, request_id, detail, meta):
+    """同步流水的一条消息：原观测时间、接收时间、补传延迟与状态都在。"""
+    return {
+        "kind": kind,
+        "kind_cn": SYNC_MESSAGE_KIND_CN.get(kind, kind),
+        "ref": f"{kind}#{ref}",
+        "id": ref,
+        "msg_id": msg_id,
+        "request_id": request_id,
+        "detail": detail,
+        "state": "backfilled" if meta["backfilled"] else "received",
+        "state_cn": "补传" if meta["backfilled"] else "实时",
+        **meta,
+    }
+
+
+def _sync_messages(conn, device_id, limit):
+    """「服务端到底收到了什么、什么时候收到的、原本是什么时候的」—— 消息流水。
+
+    五类入库消息合在一起按接收时间倒序取最近 limit 条：
+    uploads / photos / observations / events / voice_notes。
+    每条都带补传元数据（origin_at / received_at / backfill_s / backfilled）。
+    """
+    picked = []
+    rows = conn.execute(
+        "SELECT id, request_id, msg_id, source, ts_ms, received_at, sample_count"
+        " FROM uploads WHERE device_id=?"
+        " ORDER BY received_at DESC, id DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        picked.append(_sync_msg_item(
+            "upload", r["id"], r["msg_id"], r["request_id"],
+            f"{r['source']} × {r['sample_count']} 点",
+            _backfill_meta(r["ts_ms"], r["received_at"])))
+    rows = conn.execute(
+        "SELECT id, request_id, msg_id, origin, ts_ms, received_at, bytes, purged_at"
+        " FROM photos WHERE device_id=?"
+        " ORDER BY received_at DESC, id DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        detail = f"{r['bytes']} B" + ("（已过期，字节已清理）" if r["purged_at"] else "")
+        picked.append(_sync_msg_item(
+            "photo", r["id"], r["msg_id"], r["request_id"], detail,
+            _backfill_meta(r["ts_ms"], r["received_at"])))
+    rows = conn.execute(
+        "SELECT id, msg_id, source, outcome, ok, ts_ms, received_at"
+        " FROM observations WHERE device_id=?"
+        " ORDER BY received_at DESC, id DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        oc = r["outcome"] or ("ok" if r["ok"] else "fail")
+        picked.append(_sync_msg_item(
+            "observation", r["id"], r["msg_id"], None,
+            f"{r['source']} · {oc}",
+            _backfill_meta(r["ts_ms"], r["received_at"])))
+    rows = conn.execute(
+        "SELECT request_id, kind, status, device_ts_ms, created_at FROM events"
+        " WHERE device_id=? ORDER BY created_at DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        picked.append(_sync_msg_item(
+            "event", r["request_id"], None, r["request_id"],
+            f"{r['kind']} · {r['status']}",
+            _backfill_meta(r["device_ts_ms"], r["created_at"])))
+    rows = conn.execute(
+        "SELECT id, request_id, duration_ms, status, created_at FROM voice_notes"
+        " WHERE device_id=? ORDER BY created_at DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        picked.append(_sync_msg_item(
+            "voice", r["id"], None, r["request_id"],
+            f"{r['duration_ms']} ms · {r['status']}",
+            _backfill_meta(None, r["created_at"])))
+    picked.sort(key=lambda m: (m["received_at"] or 0, str(m["ref"])), reverse=True)
+    return picked[:limit]
+
+
+def _sync_link_view(conn, device_id, now, active_inj):
+    """在线/离线判断 + 依据。三种依据绝不混用：injected / device_reported / server_observed。"""
+    window = SYNC_ONLINE_WINDOW_S
+    last_seen, last_table = None, None
+    for table, col in (("uploads", "received_at"), ("photos", "received_at"),
+                       ("observations", "received_at"), ("voice_notes", "created_at"),
+                       ("sync_reports", "received_at")):
+        row = conn.execute(
+            f"SELECT MAX({col}) AS t FROM {table} WHERE device_id=?",
+            (device_id,)).fetchone()
+        if row is not None and row["t"] is not None:
+            if last_seen is None or row["t"] > last_seen:
+                last_seen, last_table = row["t"], table
+    base = {
+        "last_evidence_at": last_seen,
+        "last_evidence_at_str": _fmt_time(last_seen) if last_seen else None,
+        "last_evidence_table": last_table,
+        "last_evidence_age_s": round(now - last_seen, 1) if last_seen else None,
+        "window_s": window,
+        "injected": False,
+        "injected_mode": None,
+    }
+    # 1) 真闸门注入优先：模拟断网时，服务端这侧就是「拒绝服务」
+    if active_inj is not None and active_inj["mode"] in SYNC_INJECTION_GATE_MODES:
+        mode = active_inj["mode"]
+        return {**base,
+                "state": "offline", "state_cn": "离线（注入）",
+                "source": "injected", "source_cn": "故障注入模拟",
+                "injected": True, "injected_mode": mode,
+                "basis": (f"故障注入 {mode}（{SYNC_INJECTION_MODE_CN[mode]}）期间"
+                          "板端请求被模拟拒绝 —— 这是注入出来的离线，不是现场观测")}
+    # 2) 板端同步报告自述（窗口内有效）
+    link_report = conn.execute(
+        "SELECT * FROM sync_reports WHERE device_id=? AND link_state IS NOT NULL"
+        " ORDER BY id DESC LIMIT 1", (device_id,)).fetchone()
+    if link_report is not None and 0 <= (now - link_report["received_at"]) <= window:
+        state = link_report["link_state"]
+        return {**base,
+                "state": state,
+                "state_cn": "在线（板端自述）" if state == "online" else "离线（板端自述）",
+                "source": "device_reported", "source_cn": "板端同步报告",
+                "basis": (f"板端同步报告 #{link_report['id']}"
+                          f"（{_fmt_time(link_report['received_at'])}）自述"
+                          f" {state}；{window:g} s 内有效")}
+    # 3) 服务端最近确实收到过该设备的证据
+    if last_seen is not None and 0 <= (now - last_seen) <= window:
+        return {**base,
+                "state": "online", "state_cn": "在线（服务端观测）",
+                "source": "server_observed", "source_cn": "服务端收到数据",
+                "basis": (f"{round(now - last_seen, 1):g} s 前刚收到 {last_table}"
+                          f" 的证据（窗口 {window:g} s）")}
+    # 4) 没有任何依据：不把「没消息」当在线
+    return {**base,
+            "state": "unknown", "state_cn": "未知",
+            "source": "none", "source_cn": "无依据",
+            "basis": (f"最近 {window:g} s 内既没收到设备数据，也没有板端同步报告 ——"
+                      "「没有消息」不能当作在线")}
+
+
+def _sync_outbox_view(report):
+    """板端队列水位（来自最近一条同步报告）。没有报告 ≠ 队列为空。"""
+    if report is None:
+        return {
+            "reported": False, "report_id": None, "event": None, "event_cn": None,
+            "pending": None, "flushed": None, "dropped": None, "rejected": None,
+            "queue_limit": None, "bytes_used": None,
+            "oldest_ts_ms": None, "newest_ts_ms": None,
+            "oldest_str": None, "newest_str": None,
+            "reported_at": None, "reported_at_str": None,
+            "note": "板端尚未上报同步状态（固件未升级或尚未联网）；未知不等于 0",
+        }
+    r = _sync_report_view(report)
+    return {
+        "reported": True,
+        "report_id": r["id"], "event": r["event"], "event_cn": r["event_cn"],
+        "pending": r["pending"], "flushed": r["flushed"],
+        "dropped": r["dropped"], "rejected": r["rejected"],
+        "queue_limit": r["queue_limit"], "bytes_used": r["bytes_used"],
+        "oldest_ts_ms": r["oldest_ts_ms"], "newest_ts_ms": r["newest_ts_ms"],
+        "oldest_str": r["oldest_str"], "newest_str": r["newest_str"],
+        "detail": r.get("detail"),
+        "reported_at": r["received_at"], "reported_at_str": r["received_at_str"],
+        "note": "板端自报的队列水位；dropped/rejected 是板端计数，服务端无法独立复核",
+    }
+
+
+@app.post("/api/v1/sync/report")
+async def post_sync_report(request: Request):
+    """板端同步报告（outbox 水位 / 链路自述 / 计数）；带 msg_id 时幂等。"""
+    if not _device_auth_ok(request):
+        return _unauthorized()
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    ok, result = validate_sync_report(payload)
+    if not ok:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False, "error": result})
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
+
+    now = time.time()
+    msg_id = result.get("msg_id")
+    conn = _connect()
+    try:
+        if msg_id:
+            existing = conn.execute(
+                "SELECT * FROM sync_reports WHERE device_id=? AND msg_id=?",
+                (result["device_id"], msg_id)).fetchone()
+            if existing is not None:
+                return JSONResponse(status_code=200, content={
+                    "code": "OK", "ok": True, "idempotent": True,
+                    "report": _sync_report_view(existing)})
+        cur = conn.execute(
+            "INSERT INTO sync_reports (device_id, event, link_state, pending, flushed,"
+            " dropped, rejected, queue_limit, bytes_used, oldest_ts_ms, newest_ts_ms,"
+            " detail, ts_ms, msg_id, source, received_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (result["device_id"], result["event"], result["link_state"],
+             result["pending"], result["flushed"], result["dropped"],
+             result["rejected"], result["queue_limit"], result["bytes_used"],
+             result["oldest_ts_ms"], result["newest_ts_ms"], result["detail"],
+             result["ts_ms"], msg_id, "device", now))
+        if SYNC_REPORT_RETENTION_S > 0:
+            conn.execute(
+                "DELETE FROM sync_reports WHERE device_id=? AND received_at<?",
+                (result["device_id"], now - SYNC_REPORT_RETENTION_S))
+        conn.execute(
+            "DELETE FROM sync_reports WHERE device_id=? AND id NOT IN ("
+            " SELECT id FROM sync_reports WHERE device_id=?"
+            " ORDER BY id DESC LIMIT ?)",
+            (result["device_id"], result["device_id"], SYNC_REPORT_MAX_ROWS))
+        conn.commit()
+        row = conn.execute("SELECT * FROM sync_reports WHERE id=?",
+                           (cur.lastrowid,)).fetchone()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        if msg_id:
+            existing = conn.execute(
+                "SELECT * FROM sync_reports WHERE device_id=? AND msg_id=?",
+                (result["device_id"], msg_id)).fetchone()
+            if existing is not None:
+                return JSONResponse(status_code=200, content={
+                    "code": "OK", "ok": True, "idempotent": True,
+                    "report": _sync_report_view(existing)})
+        return JSONResponse(status_code=409, content={
+            "code": "CONFLICT", "ok": False, "error": "duplicate sync report"})
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"store sync report failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=201, content={
+        "code": "OK", "ok": True, "idempotent": False,
+        "report": _sync_report_view(row)})
+
+
+@app.get("/api/v1/sync/status")
+def get_sync_status(request: Request):
+    """离线与补传总览：?device_id=…（必填）&limit=…（消息流水条数 1-100，默认 20）。"""
+    device_id = (request.query_params.get("device_id") or "").strip()
+    if not device_id:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing 'device_id'"})
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    raw_limit = request.query_params.get("limit")
+    if raw_limit in (None, ""):
+        limit = SYNC_DEFAULT_LIMIT
+    else:
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False, "error": "invalid 'limit'"})
+        if limit < 1 or limit > SYNC_MAX_LIMIT:
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False,
+                "error": f"invalid 'limit' (expect 1-{SYNC_MAX_LIMIT})"})
+
+    now = time.time()
+    conn = _connect()
+    try:
+        active = _sync_active_injection(conn, device_id, now)
+        latest = conn.execute(
+            "SELECT * FROM sync_reports WHERE device_id=? ORDER BY id DESC LIMIT 1",
+            (device_id,)).fetchone()
+        link = _sync_link_view(conn, device_id, now, active)
+        outbox = _sync_outbox_view(latest)
+        messages = _sync_messages(conn, device_id, limit)
+        injections = [
+            _sync_injection_view(r, now) for r in conn.execute(
+                "SELECT * FROM link_injections WHERE device_id=?"
+                " ORDER BY id DESC LIMIT 10", (device_id,)).fetchall()]
+    except sqlite3.Error as e:
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False, "error": f"sync status failed: {e}"})
+    finally:
+        conn.close()
+
+    notices = []
+    if active is not None and active["mode"] in SYNC_INJECTION_HINT_MODES:
+        notices.append({
+            "mode": active["mode"],
+            "label": SYNC_INJECTION_MODE_CN[active["mode"]],
+            "note": SYNC_INJECTION_HINT_NOTE[active["mode"]],
+            "source": "injected",
+            "display_only": True,
+            "affects_gate": False,
+            "expires_at": active["expires_at"],
+            "expires_at_str": (_fmt_time(active["expires_at"])
+                               if active["expires_at"] else None),
+            "expires_in_s": (round(active["expires_at"] - now, 1)
+                             if active["expires_at"] else None),
+        })
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "device_id": device_id,
+        "generated_at": now,
+        "generated_at_str": _fmt_time(now),
+        "link": link,
+        "injection": (_sync_injection_view(active, now)
+                      if active is not None else None),
+        "injections": injections,
+        "notices": notices,
+        "outbox": outbox,
+        "report": _sync_report_view(latest) if latest is not None else None,
+        "messages": messages,
+        "policy": _sync_policy(),
+    })
+
+
+@app.get("/api/v1/sync/policy")
+def get_sync_policy():
+    """原始数据保留期 与 控制指令有效期（/sync/status 里也带同一份）。"""
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "policy": _sync_policy()})
+
+
+@app.post("/api/v1/sync/inject")
+async def post_sync_inject(request: Request):
+    """登记链路故障注入（operator+）。真闸门会真的拒绝板端请求；仅展示类不会。
+
+    body: {device_id, mode, duration_s?=120, reason?}
+    同一设备同时只保留一条生效注入（新注入顶掉旧的，旧行记 clear_reason=superseded）。
+    """
+    principal, denied = _sync_operator_auth(request)
+    if denied is not None:
+        return denied
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "payload must be a JSON object"})
+
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing or empty 'device_id'"})
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+
+    mode = payload.get("mode")
+    if not isinstance(mode, str) or mode.strip() not in SYNC_INJECTION_MODES:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": f"invalid 'mode' (expect one of {'/'.join(SYNC_INJECTION_MODES)})"})
+    mode = mode.strip()
+
+    raw_dur = payload.get("duration_s")
+    if raw_dur in (None, ""):
+        duration_s = SYNC_INJECTION_DEFAULT_DURATION_S
+    else:
+        if isinstance(raw_dur, bool):
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False, "error": "invalid 'duration_s'"})
+        try:
+            duration_s = float(raw_dur)
+        except (TypeError, ValueError):
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False, "error": "invalid 'duration_s'"})
+        if duration_s < 1 or duration_s > SYNC_INJECTION_MAX_DURATION_S:
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False,
+                "error": (f"invalid 'duration_s' (expect 1-"
+                          f"{SYNC_INJECTION_MAX_DURATION_S:g} seconds)")})
+
+    reason = payload.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "'reason' must be a string"})
+    reason = (reason or "").strip()[:200] or None
+
+    now = time.time()
+    expires_at = now + duration_s
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE link_injections SET cleared_at=?, clear_reason='superseded'"
+            " WHERE device_id=? AND cleared_at IS NULL"
+            " AND (expires_at IS NULL OR expires_at > ?)",
+            (now, device_id, now))
+        cur = conn.execute(
+            "INSERT INTO link_injections (device_id, mode, reason, duration_s,"
+            " expires_at, created_by, created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (device_id, mode, reason, duration_s, expires_at,
+             principal.actor, now))
+        conn.commit()
+        row = conn.execute("SELECT * FROM link_injections WHERE id=?",
+                           (cur.lastrowid,)).fetchone()
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"create injection failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=201, content={
+        "code": "OK", "ok": True,
+        "injection": _sync_injection_view(row, now),
+        "affects_gate": row["mode"] in SYNC_INJECTION_GATE_MODES,
+    })
+
+
+@app.delete("/api/v1/sync/inject/{device_id}")
+def delete_sync_inject(device_id: str, request: Request):
+    """立即清除该设备当前生效的注入（幂等：没有生效注入时 cleared=0）。"""
+    _principal, denied = _sync_operator_auth(request)
+    if denied is not None:
+        return denied
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    now = time.time()
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE link_injections SET cleared_at=?, clear_reason='manual'"
+            " WHERE device_id=? AND cleared_at IS NULL"
+            " AND (expires_at IS NULL OR expires_at > ?)",
+            (now, device_id, now))
+        conn.commit()
+        cleared = cur.rowcount
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"clear injection failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id,
+        "cleared": cleared, "cleared_at": now, "cleared_at_str": _fmt_time(now)})
+
+
+# /trace 的跨表追溯表：每张表按哪些列匹配 q（text=字符串相等，int=数字相等）。
+_TRACE_COLUMNS = (
+    ("uploads", (("msg_id", "text"), ("request_id", "text"), ("id", "int"))),
+    ("photos", (("msg_id", "text"), ("request_id", "text"), ("id", "int"))),
+    ("observations", (("msg_id", "text"), ("id", "int"))),
+    ("events", (("request_id", "text"),)),
+    ("voice_notes", (("request_id", "text"), ("id", "int"))),
+    ("tasks", (("request_id", "text"), ("upload_id", "int"))),
+    ("sync_reports", (("msg_id", "text"), ("id", "int"))),
+    ("vision_results", (("photo_id", "int"),)),
+)
+_TRACE_TIME_FIELDS = {
+    "uploads": ("received_at", "ts_ms"),
+    "photos": ("received_at", "ts_ms"),
+    "observations": ("received_at", "ts_ms"),
+    "events": ("created_at", "device_ts_ms"),
+    "voice_notes": ("created_at", None),
+    "tasks": ("created_at", None),
+    "sync_reports": ("received_at", "ts_ms"),
+    "vision_results": ("created_at", None),
+}
+
+
+@app.get("/api/v1/trace")
+def trace_lookup(request: Request):
+    """按 msg_id / request_id / 行号跨表追溯一条消息的前后经过（验收排障用）。"""
+    q = (request.query_params.get("q") or "").strip()
+    if not q:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing 'q'"})
+    if len(q) > 64:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "'q' too long (max 64)"})
+    is_num = q.isdigit() and len(q) <= 18
+    conn = _connect()
+    try:
+        matches = []
+        for table, cols in _TRACE_COLUMNS:
+            clauses, args = [], []
+            for col, typ in cols:
+                if typ == "int":
+                    if not is_num:
+                        continue
+                    clauses.append(f"{col}=?")
+                    args.append(int(q))
+                else:
+                    clauses.append(f"{col}=?")
+                    args.append(q)
+            if not clauses:
+                continue
+            rows = conn.execute(
+                f"SELECT * FROM {table} WHERE " + " OR ".join(clauses)
+                + " LIMIT 10", args).fetchall()
+            rcol, tcol = _TRACE_TIME_FIELDS[table]
+            for r in rows:
+                d = dict(r)
+                d["_table"] = table
+                if d.get(rcol) is not None:
+                    d[rcol + "_str"] = _fmt_time(d[rcol])
+                if tcol and d.get(tcol) is not None:
+                    d[tcol + "_str"] = _fmt_epoch_ms(d[tcol])
+                matches.append(d)
+    except sqlite3.Error as e:
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False, "error": f"trace failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "q": q, "count": len(matches),
+        "matches": matches})
+
+
+def _versions_payload():
+    """各周能力版本汇总：验收时一眼看到「这份服务端带了哪些口径」。"""
+    return {
+        "generated_at": time.time(),
+        "features": [
+            {"id": "multi_source", "name": "多源五态与原观测时间", "since": "week10",
+             "detail": {"sources": list(SOURCE_ORDER), "states": list(SOURCE_STATES),
+                        "stale_after_s": {k: v["stale_after_s"]
+                                          for k, v in SOURCE_SPECS.items()},
+                        "clock_skew_tol_s": CLOCK_SKEW_TOL_S}},
+            {"id": "context", "name": "三层交互上下文", "since": "week11",
+             "detail": {"rule_version": CONTEXT_RULE_VERSION}},
+            {"id": "reminders", "name": "主动提醒与用户纠错", "since": "week12",
+             "detail": {"actions": list(REMINDER_ACTIONS),
+                        "quiet_s": REMINDER_QUIET_S}},
+            {"id": "runtime_catalog", "name": "运行位置与能力清单", "since": "week13",
+             "detail": {"runtime_location": "near_edge_host_pc",
+                        "target_device_inference": False}},
+            {"id": "offline_sync", "name": "离线与补传", "since": "week14",
+             "detail": {"policy_version": SYNC_POLICY_VERSION,
+                        "backfill_flag_s": BACKFILL_FLAG_S,
+                        "msg_id_tables": ["uploads", "photos", "observations"],
+                        "injection_modes": list(SYNC_INJECTION_MODES)}},
+        ],
+    }
+
+
+@app.get("/api/v1/versions")
+def get_versions():
+    """各周能力版本汇总（验收留档用）。"""
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, **_versions_payload()})
 
 
 # ---------------------------------------------------------------------------
@@ -8522,6 +9636,8 @@ def _upload_view(row):
     up.pop("payload", None)
     up["received_at_str"] = _fmt_time(up.get("received_at"))
     up["ts_ms_str"] = _fmt_epoch_ms(up.get("ts_ms"))
+    # 第 14 周：补传元数据（原观测时间 / 接收时间 / 补传延迟 / 是否补传）。
+    up.update(_backfill_meta(up.get("ts_ms"), up.get("received_at")))
     return up
 
 
@@ -8810,6 +9926,10 @@ async def upload_voice(request: Request):
         return _voice_bad_request(
             "invalid 'device_id' (only letters, digits, '.', '-' and '_'"
             " are accepted)")
+
+    gate = await run_in_threadpool(_sync_gate, device_id)
+    if gate is not None:
+        return gate
 
     request_id = (params.get("request_id") or "").strip()
     if request_id and not REQUEST_ID_RE.match(request_id):
