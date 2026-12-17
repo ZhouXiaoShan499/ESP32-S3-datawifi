@@ -38,7 +38,7 @@ jobs:
       - name: 机密回归检查（check_secrets.py）
         run: python check_secrets.py
 
-      # 十二个自测脚本各自用独立临时库（server/data/ 已在 .gitignore 里），
+      # 各模块自测脚本用独立临时库（server/data/ 已在 .gitignore 里），
       # 互不干扰；任何一个失败都直接让 job 红。
       - name: 接收 / 校验 / 存储 / 查询（test_receive.py）
         run: python server/test_receive.py
@@ -84,6 +84,12 @@ jobs:
       # 前后等长窗口对照。打桩推理，不装 torch。
       - name: 主动提醒与用户纠错（test_reminders.py）
         run: python server/test_reminders.py
+
+      # 离线与补传（第 14 周）：msg_id 幂等 + 补传元数据（原观测时间 / 接收时间 /
+      # 补传延迟）+ 同步报告 + 故障注入（真闸门 vs 仅展示）+ 注入权限 + /trace +
+      # /versions + /devices 字段不变。不装 torch。
+      - name: 离线与补传（test_sync.py）
+        run: python server/test_sync.py
 
       - name: 真实网络端到端（e2e_server_check.py，自起 uvicorn 子进程）
         run: python server/e2e_server_check.py

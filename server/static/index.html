@@ -574,6 +574,8 @@
           aria-controls="panel-context" aria-selected="false">交互上下文</button>
   <button id="tab-reminders" class="tab" type="button" role="tab" data-tab="reminders"
           aria-controls="panel-reminders" aria-selected="false">提醒与纠错</button>
+  <button id="tab-sync" class="tab" type="button" role="tab" data-tab="sync"
+          aria-controls="panel-sync" aria-selected="false">离线与补传</button>
 </nav>
 
 <div id="statusBar"></div>
@@ -1331,6 +1333,116 @@
     <thead><tr><th>源</th><th>修改前</th><th>修改后</th><th>增量</th><th>说明</th></tr></thead>
     <tbody id="rmSourceBody"><tr><td colspan="5">—</td></tr></tbody>
   </table>
+</section>
+
+</div>
+
+<!-- ===================== 分区：离线与补传（第 14 周） ===================== -->
+<div id="panel-sync" class="tab-panel" role="tabpanel" aria-labelledby="tab-sync">
+
+<section id="syncCard" class="card">
+  <h2>离线与补传<span id="syncBadge" class="badge off">—</span>
+      <span id="syncInfo" class="poll-hint"></span></h2>
+
+  <div id="syncCounts" class="src-counts"></div>
+  <div id="syncNotices" class="ctx-list"><div class="photo-empty">—（没有注入提示）</div></div>
+
+  <h3>链路依据（在线 / 离线 / 未知 必须说清凭什么是这么判的）</h3>
+  <div id="syncLink" class="src-note">—（正在读取链路依据…）</div>
+
+  <h3>待发队列水位（板端自述）</h3>
+  <div id="syncOutbox" class="src-note">—（正在读取板端队列水位…）</div>
+
+  <h3>服务端收到的消息流水（新 → 旧，含补传元数据）<span id="syncMsgCount" class="poll-hint"></span></h3>
+  <table>
+    <caption>原观测时间 = 板端记录这条消息的时刻；接收时间 = 服务端收到它的时刻；
+             补传延迟 = 两者之差（只在板端时钟可信时才有意义，否则记为「按服务端接收时刻」）</caption>
+    <thead>
+      <tr><th>接收时间</th><th>类型</th><th>标识</th><th>原观测时间</th>
+          <th>补传延迟</th><th>状态</th><th>说明</th></tr>
+    </thead>
+    <tbody id="syncMessagesBody"><tr><td colspan="7">—</td></tr></tbody>
+  </table>
+
+  <p class="hint">
+    断网时板子不会假装「已经上报」：消息先进板载 <b>outbox</b>（待发队列），恢复联网后按
+    原顺序依次补传，每条都带固定的 <code>msg_id</code>；服务端按 <code>(device_id, msg_id)</code>
+    幂等 —— <b>重发同一 msg_id 不会重复入库</b>，只会把原来的行号还给你。<br>
+    <b>原观测时间</b>与<b>接收时间</b>是两回事：板端时钟对过（SNTP）且不超前时，按原观测时间
+    <code>ts_ms</code> 解释，两者相差超过阈值就标「<b>补传</b>」并给出补传延迟；没对过时或明显超前时
+    退回服务端接收时刻，并把时间依据写明（<code>按服务端接收时刻</code>），不猜。<br>
+    <b>在线/离线必须带依据</b>：故障注入（<code>injected</code>）/ 板端同步报告自述
+    （<code>device_reported</code>）/ 服务端最近确实收到数据（<code>server_observed</code>）三选一；
+    窗口内既没消息也没报告就写「<b>未知</b>」——「没有消息」不能当作在线。
+    板端还没上报队列水位时显示「未上报」而不是 0 —— <b>未知不等于队列为空</b>。<br>
+    接口：<code>GET /api/v1/sync/status?device_id=…</code>、
+    <code>POST /api/v1/sync/report</code>（板端上报）、<code>/api/v1/uploads</code> 等列表也带补传元数据。
+  </p>
+</section>
+
+<section id="syncPolicyCard" class="card">
+  <h2>同步策略与故障注入<span id="syncInjectBadge" class="badge off">—</span>
+      <span id="syncPolicyInfo" class="poll-hint"></span></h2>
+
+  <table>
+    <caption>原始数据保留期 与 控制指令有效期（两回事，分开列）</caption>
+    <thead><tr><th>类别</th><th>项目</th><th>保留 / 有效期</th><th>说明</th></tr></thead>
+    <tbody id="syncPolicyBody"><tr><td colspan="4">—</td></tr></tbody>
+  </table>
+
+  <h3>故障注入（operator 及以上权限）</h3>
+  <div class="photo-controls">
+    <label for="syncInjectMode">模式</label>
+    <select id="syncInjectMode" title="注入模式"></select>
+    <label for="syncInjectDur">持续 (s)</label>
+    <input id="syncInjectDur" type="number" min="1" max="3600" step="1" value="120">
+    <input id="syncInjectReason" type="text" maxlength="200"
+           placeholder="原因（可选）" autocomplete="off">
+    <button id="syncInjectBtn" type="button">注入</button>
+    <button id="syncInjectClearBtn" type="button">清除注入</button>
+    <span id="syncInjectMsg">—</span>
+  </div>
+  <p id="syncInjectNote" class="hint">—</p>
+  <div id="syncInjection" class="src-note">—（当前没有生效中的注入）</div>
+
+  <table>
+    <caption>注入记录（最近 10 条，新的在前）</caption>
+    <thead>
+      <tr><th>#</th><th>模式</th><th>类别</th><th>生效时间</th><th>到期</th>
+          <th>状态</th><th>原因</th><th>操作人</th></tr>
+    </thead>
+    <tbody id="syncInjectionsBody"><tr><td colspan="8">—</td></tr></tbody>
+  </table>
+
+  <h3>排查：按 msg_id / 请求号 / 行号追溯（<code>/api/v1/trace</code>）</h3>
+  <div class="photo-controls">
+    <input id="syncTraceInput" type="text" maxlength="64"
+           placeholder="msg_id / request_id / 行号" autocomplete="off">
+    <button id="syncTraceBtn" type="button">追溯</button>
+    <span id="syncTraceMsg">—</span>
+  </div>
+  <table>
+    <caption>命中的行（跨表，最多每表 10 条）</caption>
+    <thead>
+      <tr><th>表</th><th>行号</th><th>msg_id / request_id</th><th>设备时刻</th>
+          <th>接收时间</th><th>摘要</th></tr>
+    </thead>
+    <tbody id="syncTraceBody"><tr><td colspan="6">—</td></tr></tbody>
+  </table>
+
+  <p class="hint">
+    注入分两类，页面与接口都写明，<b>不混为一谈</b>：<br>
+    <b>真闸门</b>（<code>offline</code> / <code>reject503</code> / <code>rate429</code>）：
+    命中期间板端的上传、照片、观测、事件触发、任务拉取、同步报告都会被<b>真实拒绝</b> ——
+    离线/503 返回 <code>503</code>，限流返回 <code>429 + Retry-After: 5</code>，响应头带
+    <code>X-Injected-Fault</code>，响应体 <code>source: "injected"</code>。被拒的请求一行都不入库；
+    清除或到期后板端用同一 <code>msg_id</code> 补传即可。<br>
+    <b>仅展示</b>（<code>queue_full_hint</code> / <code>switching_notice</code>）：
+    只登记给页面展示提示样式，<b>不拦任何请求</b>，也不改链路判断。
+    本设备没有 4G 模块，<b>不会发生真实网络切换</b>，切换提示不冒充真实切换结果。<br>
+    策略接口：<code>GET /api/v1/sync/policy</code>、<code>GET /api/v1/versions</code>；
+    注入接口：<code>POST /api/v1/sync/inject</code>、<code>DELETE /api/v1/sync/inject/&lt;device_id&gt;</code>。
+  </p>
 </section>
 
 </div>

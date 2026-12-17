@@ -108,6 +108,13 @@ const RM_QUEUE_ACTIONS = ['confirm', 'correct', 'ignore', 'later'];
 const RM_BTN_CN = { confirm: '确认', correct: '纠正', ignore: '忽略', later: '稍后' };
 const RM_LABEL_CN = { clear: '画面可用', blocked: '镜头被遮挡', degraded: '画面不可用' };
 
+/* 第 14 周：离线与补传。同理靠上 —— 深链 #tab=sync 时首轮 poll() 就会调
+   refreshSync()。注入模式顺序固定，与 /api/v1/sync/policy 的 mode_cn 对照。 */
+const SYNC_MSG_LIMIT = 20;
+const SYNC_INJECT_MODE_ORDER = ['offline', 'reject503', 'rate429',
+                                'queue_full_hint', 'switching_notice'];
+const SYNC_CLEAR_REASON_CN = { superseded: '被新注入顶替', manual: '手动清除' };
+
 const el = (id) => document.getElementById(id);
 const $ = {
   deviceSel: el('deviceSel'),
@@ -705,6 +712,11 @@ async function poll() {
       refreshReminders({ syncForm: true });
     }
 
+    // 同理：深链直达「离线与补传」tab 时，设备到手后补刷一次。
+    if (activeTab === 'sync' && state.current && syncState.device !== state.current) {
+      refreshSync();
+    }
+
     // 3') 摄像头实时画面：主轮询里也顺手试一次（内部有 LIVE_POLL_MIN_MS 最小
     //     间隔 + busy 保护，与下面的独立定时器重复调用无副作用，还顺带覆盖了
     //     切设备 / 点「刷新」后的即时反应）。真正的高频取图由文件末尾的
@@ -762,6 +774,9 @@ async function poll() {
     // 「提醒与纠错」同理走节流，且不传 syncForm：五个接口一起打已经很重，
     // 更不能在用户正往冷却/有效期输入框里打字时把值覆盖掉。
     if (activeTab === 'reminders' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshReminders();
+
+    // 「离线与补传」同理走节流：/sync/status 要聚合五张表的消息流水 + 注入 + 策略。
+    if (activeTab === 'sync' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshSync();
 
     // 「实时拍照」分区可见时跟一次画廊与定时器：定时轮拍每拍一张都是新照片，
     // 只在切 tab 时刷新会让「已拍 3/10」和画廊对不上。首轮必刷（深链直达时
@@ -6261,9 +6276,511 @@ function initBoardVoice() {
 initBoardVoice();
 
 /* ------------------------------------------------------------------ *
+ *  离线与补传（第 14 周）
+ *
+ *  回答三个问题：① 板子现在算在线、离线还是未知，凭什么（故障注入 /
+ *  板端自述 / 服务端观测，三种依据不混用，「没有消息」不当作在线）；
+ *  ② 断网期间攒了什么、恢复后补传了什么（消息流水带原观测时间 / 接收时间 /
+ *  补传延迟 / 实时或补传）；③ 原始数据保留期与控制指令有效期各是多少
+ *  （分开列，不混成一个「过期时间」）。
+ *  数据来自 /api/v1/sync/status 等下钻接口，不进 800 ms 常驻请求。
+ *  渲染一律 createElement + textContent：basis / detail / reason 里有自由文本。
+ * ------------------------------------------------------------------ */
+const syncState = { device: '', busy: false, policyKey: '' };
+
+function syncVal(v) {
+  return (v === null || v === undefined) ? '—（未报）' : String(v);
+}
+
+function syncTextLines(box, lines) {
+  if (!box) return;
+  box.innerHTML = '';
+  for (const line of lines) {
+    const p = document.createElement('p');
+    p.className = 'src-note';
+    p.textContent = line;
+    box.appendChild(p);
+  }
+}
+
+function renderSyncCounts(st) {
+  const box = el('syncCounts');
+  if (!box) return;
+  box.innerHTML = '';
+  const link = st.link || {};
+  const ob = st.outbox || {};
+  const inj = st.injection;
+  const chips = [
+    ['链路', (link.state_cn || '—') + ' · ' + (link.source_cn || '—')],
+    ['待发', ob.reported ? syncVal(ob.pending) : '未上报'],
+    ['已补传', ob.reported ? syncVal(ob.flushed) : '未上报'],
+    ['丢弃', ob.reported ? syncVal(ob.dropped) : '未上报'],
+    ['被拒', ob.reported ? syncVal(ob.rejected) : '未上报'],
+    ['队列上限', ob.reported ? syncVal(ob.queue_limit) : '未上报'],
+    ['占用', ob.reported ? syncVal(ob.bytes_used) : '未上报'],
+    ['注入', inj ? (inj.mode_cn || inj.mode) : '无'],
+  ];
+  for (const [k, v] of chips) {
+    const chip = document.createElement('span');
+    chip.className = 'src-count';
+    const b = document.createElement('b');
+    b.textContent = k;
+    chip.appendChild(b);
+    chip.appendChild(document.createTextNode(' ' + v));
+    box.appendChild(chip);
+  }
+}
+
+function renderSyncNotices(notices) {
+  const items = (notices || []).map((n) => ctxItem({
+    kind: 'pending',
+    itemId: n.mode,
+    title: n.label || n.mode,
+    chip: '仅展示 · 不拦请求',
+    chipCls: 'stale',
+    text: n.note || '—',
+    meta: 'source=' + (n.source || 'injected') + ' · display_only=' +
+          String(!!n.display_only) + ' · affects_gate=' + String(!!n.affects_gate) +
+          ' · 生效至 ' + (n.expires_at_str || '—') +
+          (n.expires_in_s !== null && n.expires_in_s !== undefined
+            ? '（剩 ' + Math.round(n.expires_in_s) + ' s）' : ''),
+  }));
+  fillCtxList('syncNotices', items, '—（没有仅展示类注入提示）');
+}
+
+function renderSyncLink(link) {
+  const box = el('syncLink');
+  if (!box) return;
+  const l = link || {};
+  box.dataset.state = l.state || '';
+  box.dataset.source = l.source || '';
+  const ev = l.last_evidence_at_str
+    ? (l.last_evidence_at_str + '（' + (l.last_evidence_table || '—') + '，' +
+       (l.last_evidence_age_s !== null && l.last_evidence_age_s !== undefined
+         ? l.last_evidence_age_s + ' s 前' : '') + '）')
+    : ('窗口 ' + (l.window_s != null ? l.window_s : '—') + ' s 内没有任何证据');
+  syncTextLines(box, [
+    '判断：' + (l.state_cn || '—') + '（state=' + (l.state || '—') + '） · 依据来源：' +
+      (l.source_cn || '—') + '（source=' + (l.source || '—') + '）',
+    '凭什么：' + (l.basis || '—'),
+    '最近证据：' + ev,
+    '判断窗口：' + (l.window_s != null ? l.window_s : '—') + ' s' +
+      (l.injected ? ' · 注入模式 ' + (l.injected_mode || '—') : ' · 非注入'),
+  ]);
+}
+
+function renderSyncOutbox(ob) {
+  const box = el('syncOutbox');
+  if (!box) return;
+  const o = ob || {};
+  box.dataset.reported = o.reported ? 'true' : 'false';
+  if (!o.reported) {
+    syncTextLines(box, ['未上报：' + (o.note || '板端尚未上报同步状态') +
+      '（pending 等字段均为 null，不显示为 0）']);
+    return;
+  }
+  const lim = o.queue_limit;
+  const used = o.bytes_used;
+  const fill = (lim && used !== null && used !== undefined)
+    ? '（占上限 ' + Math.round(used / lim * 100) + '%）' : '';
+  syncTextLines(box, [
+    '报告 #' + (o.report_id != null ? o.report_id : '—') + ' · 事件 ' +
+      (o.event_cn || '—') + '（' + (o.event || '—') + '） · 上报于 ' +
+      (o.reported_at_str || '—'),
+    '待发 pending ' + syncVal(o.pending) + ' / 队列上限 ' + syncVal(o.queue_limit) +
+      ' · 已补传 flushed ' + syncVal(o.flushed) + ' · 丢弃 dropped ' +
+      syncVal(o.dropped) + ' · 被拒 rejected ' + syncVal(o.rejected),
+    '占用字节 ' + syncVal(o.bytes_used) + fill + ' · 最旧 ' + (o.oldest_str || '—') +
+      ' · 最新 ' + (o.newest_str || '—'),
+    (o.note || '') + (o.detail ? ' · 板端备注：' + o.detail : ''),
+  ]);
+}
+
+function renderSyncMessages(list) {
+  const tb = el('syncMessagesBody');
+  const cnt = el('syncMsgCount');
+  if (cnt) cnt.textContent = '· ' + list.length + ' 条';
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.textContent = '—（还没有消息：板端上网后上传 / 拍照 / 观测 / 事件 / 语音都会出现在这里）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const m of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.state = m.state || '';
+    tr.dataset.kind = m.kind || '';
+    if (m.msg_id) tr.dataset.msgId = m.msg_id;
+    const cells = [
+      m.received_at_str || '—',
+      (m.kind_cn || m.kind || '—') + ' · ' + (m.ref || '—'),
+      m.msg_id ? ('msg_id ' + m.msg_id) : (m.request_id ? 'rid ' + m.request_id : '—'),
+      (m.origin_at_str || '—') + '（' + (m.time_basis_cn || '—') + '）',
+      (m.backfill_s === null || m.backfill_s === undefined)
+        ? '—（未对时，不计）'
+        : (Number(m.backfill_s).toFixed(1) + ' s' + (m.backfilled ? ' · 超阈值' : '')),
+      m.state_cn || '—',
+      m.detail || '—',
+    ];
+    cells.forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+function renderSyncPolicy(p) {
+  const tb = el('syncPolicyBody');
+  if (!tb || !p) return;
+  tb.innerHTML = '';
+  const add = (cat, item, val, note) => {
+    const tr = document.createElement('tr');
+    [cat, item, val, note].forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  };
+  for (const r of (p.raw_retention || [])) {
+    add('原始数据保留', r.label || r.kind, r.retention_cn || '—', r.note || '');
+  }
+  const ctl = p.control_ttl || {};
+  const rng = ctl.task_timeout_range_s || [];
+  add('控制指令有效期', '采集任务默认超时',
+      (ctl.task_default_timeout_s != null ? ctl.task_default_timeout_s + ' s' : '—'),
+      '可设范围 ' + (rng.length === 2 ? rng[0] + '–' + rng[1] + ' s' : '—'));
+  add('控制指令有效期', '闭环事件默认有效期',
+      (ctl.event_default_ttl_s != null ? ctl.event_default_ttl_s + ' s' : '—'),
+      ctl.note || '');
+  const info = el('syncPolicyInfo');
+  if (info) {
+    info.textContent = '· 策略版本 ' + p.version + ' · 补传阈值 ' + p.backfill_flag_s +
+      ' s · 时钟容差 ' + p.clock_skew_tol_s + ' s · 在线窗口 ' + p.online_window_s + ' s';
+  }
+  // 注入模式下拉框：固定顺序；只在模式清单变化时重建，避免每轮刷新重置用户的选择
+  const sel = el('syncInjectMode');
+  const li = p.link_injection || {};
+  const cn = li.mode_cn || {};
+  const key = Object.keys(cn).join(',');
+  if (sel && syncState.policyKey !== key) {
+    const prev = sel.value;
+    sel.innerHTML = '';
+    for (const mode of SYNC_INJECT_MODE_ORDER) {
+      if (!(mode in cn)) continue;
+      const op = document.createElement('option');
+      op.value = mode;
+      const gate = (li.gate_modes || []).indexOf(mode) >= 0;
+      op.textContent = (cn[mode] || mode) + (gate ? ' [真闸门]' : ' [仅展示]');
+      sel.appendChild(op);
+    }
+    if (prev) sel.value = prev;
+    syncState.policyKey = key;
+  }
+  const note = el('syncInjectNote');
+  if (note) {
+    note.textContent = (li.note || '') + ' 默认 ' + li.default_duration_s +
+      ' s，最长 ' + li.max_duration_s + ' s。';
+  }
+}
+
+function renderSyncInjections(list) {
+  const tb = el('syncInjectionsBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 8;
+    td.textContent = '—（还没有注入记录）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const x of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.mode = x.mode || '';
+    tr.dataset.active = x.active ? 'true' : 'false';
+    let statusTxt;
+    if (x.active) {
+      statusTxt = '生效中' + (x.expires_in_s !== null && x.expires_in_s !== undefined
+        ? '（剩 ' + Math.round(x.expires_in_s) + ' s）' : '');
+    } else if (x.clear_reason) {
+      statusTxt = '已结束（' + (SYNC_CLEAR_REASON_CN[x.clear_reason] || x.clear_reason) + '）';
+    } else {
+      statusTxt = '已到期';
+    }
+    const cells = [
+      '#' + x.id,
+      x.mode_cn || x.mode || '—',
+      x.kind_cn || '—',
+      x.created_at_str || '—',
+      x.expires_at_str || '—',
+      statusTxt,
+      x.reason || '—',
+      x.created_by || '—',
+    ];
+    cells.forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+function renderSync(st) {
+  const link = st.link || {};
+  const badge = el('syncBadge');
+  if (badge) {
+    if (link.state === 'offline') {
+      badge.className = 'badge err';
+      badge.textContent = (link.state_cn || '离线') + ' · ' + (link.source_cn || '—');
+    } else if (link.state === 'online') {
+      badge.className = 'badge ok';
+      badge.textContent = (link.state_cn || '在线') + ' · ' + (link.source_cn || '—');
+    } else {
+      badge.className = 'badge off';
+      badge.textContent = '未知 · ' + (link.source_cn || '无依据');
+    }
+  }
+  const info = el('syncInfo');
+  if (info) {
+    info.textContent = '· 设备 ' + (st.device_id || '—') + ' · 生成于 ' +
+      (st.generated_at_str || '—') + ' · 策略 ' +
+      ((st.policy && st.policy.version) || '—');
+  }
+  renderSyncCounts(st);
+  renderSyncNotices(st.notices || []);
+  renderSyncLink(link);
+  renderSyncOutbox(st.outbox);
+  renderSyncMessages(st.messages || []);
+  renderSyncPolicy(st.policy);
+
+  const inj = st.injection;
+  const ib = el('syncInjectBadge');
+  if (ib) {
+    if (!inj) {
+      ib.className = 'badge off';
+      ib.textContent = '无注入';
+    } else if (inj.affects_gate) {
+      ib.className = 'badge warn';
+      ib.textContent = '真闸门注入中：' + (inj.mode_cn || inj.mode);
+    } else {
+      ib.className = 'badge warn';
+      ib.textContent = '仅展示注入中：' + (inj.mode_cn || inj.mode);
+    }
+  }
+  const box = el('syncInjection');
+  if (box) {
+    if (!inj) {
+      box.dataset.mode = '';
+      syncTextLines(box, ['当前没有生效中的注入（链路判断不受注入影响）。']);
+    } else {
+      box.dataset.mode = inj.mode || '';
+      syncTextLines(box, [
+        '生效中：' + (inj.mode_cn || inj.mode) + '（' + inj.mode + '） · ' +
+          (inj.kind_cn || '—') + ' · affects_gate=' + String(!!inj.affects_gate) +
+          ' · display_only=' + String(!!inj.display_only),
+        '生效于 ' + (inj.created_at_str || '—') + ' · 到期 ' +
+          (inj.expires_at_str || '—') +
+          (inj.expires_in_s !== null && inj.expires_in_s !== undefined
+            ? '（剩 ' + Math.round(inj.expires_in_s) + ' s）' : '') +
+          ' · 操作人 ' + (inj.created_by || '—') +
+          (inj.reason ? ' · 原因：' + inj.reason : ''),
+        inj.note || '',
+      ]);
+    }
+  }
+  renderSyncInjections(st.injections || []);
+}
+
+async function refreshSync() {
+  const badge = el('syncBadge');
+  const info = el('syncInfo');
+  if (!state.current) {
+    syncState.device = '';
+    if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    if (info) info.textContent = '';
+    return;
+  }
+  if (syncState.busy) return;
+  syncState.busy = true;
+  try {
+    const st = await apiGet('/api/v1/sync/status?device_id=' +
+      encodeURIComponent(state.current) + '&limit=' + SYNC_MSG_LIMIT);
+    syncState.device = state.current;
+    renderSync(st);
+  } catch (e) {
+    if (badge) { badge.className = 'badge err'; badge.textContent = '不可用'; }
+    if (info) info.textContent = '· 同步状态查询失败：' + e.message;
+  } finally {
+    syncState.busy = false;
+  }
+}
+
+function setSyncInjectMsg(text) {
+  const m = el('syncInjectMsg');
+  if (m) m.textContent = text;
+}
+
+async function syncInjectSubmit() {
+  if (!state.current) { setSyncInjectMsg('请先选择设备'); return; }
+  const sel = el('syncInjectMode');
+  const mode = sel ? sel.value : '';
+  const durEl = el('syncInjectDur');
+  const dur = durEl ? Number(durEl.value) : 120;
+  const reasonEl = el('syncInjectReason');
+  const body = { device_id: state.current, mode: mode, duration_s: dur };
+  if (reasonEl && reasonEl.value.trim()) body.reason = reasonEl.value.trim();
+  try {
+    const res = await apiPost('/api/v1/sync/inject', body);
+    const inj = res.injection || {};
+    setSyncInjectMsg('已登记注入 ' + (inj.mode_cn || mode) + '：' +
+      (inj.kind_cn || '—') + '，到期 ' + (inj.expires_at_str || '—'));
+    renderStatus('已登记故障注入：' + (inj.mode_cn || mode), 'info');
+    await refreshSync();
+  } catch (e) {
+    setSyncInjectMsg('注入失败：' + e.message);
+    renderStatus('⚠ 注入失败：' + e.message, 'error');
+  }
+}
+
+async function syncInjectClear() {
+  if (!state.current) return;
+  try {
+    const res = await apiDelete('/api/v1/sync/inject/' +
+      encodeURIComponent(state.current));
+    setSyncInjectMsg(res.cleared
+      ? ('已清除 ' + res.cleared + ' 条生效中的注入')
+      : '当前没有生效中的注入');
+    await refreshSync();
+  } catch (e) {
+    setSyncInjectMsg('清除失败：' + e.message);
+  }
+}
+
+function syncTraceSummary(m) {
+  const t = m._table;
+  const v = (x) => (x === null || x === undefined || x === '' ? '—' : String(x));
+  if (t === 'uploads') {
+    return '批次 #' + m.id + ' · ' + v(m.source) + ' × ' + v(m.sample_count) + ' 点' +
+      (m.request_id ? ' · 任务 ' + m.request_id : '') + ' · ' + v(m.trigger);
+  }
+  if (t === 'photos') {
+    return '照片 #' + m.id + ' · ' + v(m.bytes) + ' B' +
+      (m.request_id ? ' · 任务 ' + m.request_id : '') + ' · ' + v(m.origin);
+  }
+  if (t === 'observations') {
+    return '观测 #' + m.id + ' · ' + v(m.source) + ' · ' +
+      v(m.outcome || (m.ok ? 'ok' : 'fail')) + ' · ' + v(m.detail);
+  }
+  if (t === 'events') {
+    return '事件 ' + v(m.request_id) + ' · ' + v(m.kind) + ' · ' + v(m.status);
+  }
+  if (t === 'voice_notes') {
+    return '语音 #' + m.id + ' · ' + v(m.status) + ' · ' + v(m.duration_ms) + ' ms';
+  }
+  if (t === 'tasks') {
+    return '任务 ' + v(m.request_id) + ' · ' + v(m.kind) + ' · ' + v(m.status) +
+      (m.upload_id != null ? ' · 批次 #' + m.upload_id : '');
+  }
+  if (t === 'sync_reports') {
+    return '同步报告 #' + m.id + ' · ' + v(m.event) +
+      (m.link_state ? ' · ' + m.link_state : '') + ' · pending ' + v(m.pending);
+  }
+  if (t === 'vision_results') {
+    return '视觉结果（照片 #' + v(m.photo_id) + '） · ' + v(m.label) + ' · ' +
+      v(m.decision) + ' · ' + v(m.model_version);
+  }
+  return Object.keys(m).filter((k) => k !== '_table').slice(0, 4).join(' ');
+}
+
+function renderSyncTrace(matches, q, count) {
+  const tb = el('syncTraceBody');
+  const msg = el('syncTraceMsg');
+  if (msg) msg.textContent = '命中 ' + count + ' 条（q=' + q + '）';
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!matches.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（没有表命中 ' + q + '：确认 msg_id / request_id / 行号是否完整）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const m of matches) {
+    const tr = document.createElement('tr');
+    tr.dataset.table = m._table || '';
+    const recvStr = m.received_at_str || m.created_at_str || '—';
+    const devStr = m.ts_ms_str || m.device_ts_ms_str || '—';
+    const ident = m.msg_id
+      ? ('msg_id ' + m.msg_id + (m.request_id ? ' / rid ' + m.request_id : ''))
+      : (m.request_id ? ('rid ' + m.request_id) : '—');
+    const cells = [
+      m._table || '—',
+      (m.id != null ? ('#' + m.id) : (m.photo_id != null ? ('#' + m.photo_id) : '—')),
+      ident,
+      devStr,
+      recvStr,
+      syncTraceSummary(m),
+    ];
+    cells.forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+async function syncTraceSearch() {
+  const inp = el('syncTraceInput');
+  const msg = el('syncTraceMsg');
+  const q = inp ? inp.value.trim() : '';
+  if (!q) {
+    if (msg) msg.textContent = '请输入 msg_id / request_id / 行号';
+    return;
+  }
+  try {
+    const res = await apiGet('/api/v1/trace?q=' + encodeURIComponent(q));
+    renderSyncTrace(res.matches || [], res.q || q, res.count || 0);
+  } catch (e) {
+    if (msg) msg.textContent = '追溯失败：' + e.message;
+  }
+}
+
+if (el('syncInjectBtn')) {
+  el('syncInjectBtn').addEventListener('click', () => { void syncInjectSubmit(); });
+}
+if (el('syncInjectClearBtn')) {
+  el('syncInjectClearBtn').addEventListener('click', () => { void syncInjectClear(); });
+}
+if (el('syncTraceBtn')) {
+  el('syncTraceBtn').addEventListener('click', () => { void syncTraceSearch(); });
+}
+if (el('syncTraceInput')) {
+  el('syncTraceInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void syncTraceSearch();
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ *
  *  功能分区（同一页面内切换，避免十几张卡片竖着堆成一长条）
  *
- *  11 个分区按钮 ↔ 11 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
+ *  12 个分区按钮 ↔ 12 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
  *  所有卡片/控件的元素 id 都没改，隐藏只是给面板加/去 .active；DOM 一直在，
  *  所以 800 ms 主轮询照常把数据写进"看不见"的卡片，切过去看到的就是最新的。
  *
@@ -6275,7 +6792,7 @@ initBoardVoice();
  * ------------------------------------------------------------------ */
 
 const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event',
-              'sources', 'context', 'reminders'];
+              'sources', 'context', 'reminders', 'sync'];
 const TAB_KEY = 'imu_web_tab';    // localStorage：记住上次停留的分区，下次打开还停在那页
 let activeTab = 'data';
 
@@ -6335,6 +6852,8 @@ function refreshTab(id) {
     refreshContext();          // 三层对照 + 已知事实 / 待确认 / 冲突（第 11 周）
   } else if (id === 'reminders') {
     refreshReminders({ syncForm: true });   // 偏好 / 反馈 / 版本 / 前后对照（第 12 周）
+  } else if (id === 'sync') {
+    refreshSync();             // 链路依据 / 队列水位 / 消息流水 / 策略 / 注入（第 14 周）
   }
 }
 

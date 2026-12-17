@@ -44,11 +44,17 @@ Web 界面端到端自检（可选，需要本机已安装 Edge 或 Chrome 的�
     待确认追问、冲突与豁免四块列表，以及冲突样例留档表；顺带断言重复读取不会把
     同一条冲突重复留档，且 /api/v1/devices 字段集合依旧没变。
 
-  * 主动提醒与用户纠错（第 12 周，最后两次 dump）：显式改偏好写出第 1 版 →
+  * 主动提醒与用户纠错（第 12 周，第 22 次 dump）：显式改偏好写出第 1 版 →
     四条待回应提醒各走一种反馈（纠正 / 稍后 / 忽略 / 确认）→ 断言各自的后续影响
     （类型静默 / 全局稍后且不收口 / 冷却翻倍 / 下发重拍且偏好不变）→ 恢复默认 →
     回退到第 1 版（写新版本、历史一行不删）→ 前后等长窗口对照与多源增量表；
     页面侧断言偏好条、四个动作按钮、版本 diff 表、反馈流水表与两张对照表。
+
+  * 离线与补传（第 14 周，最后四次 dump）：msg_id 幂等重发 → 旧时刻消息标补传 →
+    同步报告 → #tab=sync 渲染（链路依据 / 队列水位 / 消息流水 / 策略分开列 /
+    注入模式下拉）→ offline 真闸门真拒绝（503 + X-Injected-Fault）→ 清除后同
+    msg_id 补传成功 → switching_notice 仅展示注入（不拦请求、不冒充 4G 切换、
+    顶掉旧注入）→ 清除；并断言 /api/v1/devices 字段集合不变。
 
 运行：python server/e2e_ui_check.py
   未找到浏览器时打印 [SKIP] 并以 0 退出；可用 EDGE_PATH 指定浏览器可执行文件。
@@ -1472,6 +1478,198 @@ def main_run():
     check("multi-source increment table covers six sources",
           tbody_rows(domr2, "rmSourceBody") == len(main.SOURCE_ORDER) and "查不到" in stb
           and "直播只在内存留最新一帧" in stb, stb[:260])
+
+    # 23) 离线与补传（第 14 周）：msg_id 幂等 + 补传元数据 → 同步报告 → #tab=sync
+    #     渲染（未知不冒充在线 / 队列未上报≠0 / 在线离线必须带依据 / 策略分开列）
+    #     → 真闸门注入（offline 真拒绝，清除后同 msg_id 补传成功）→ 仅展示注入
+    #     （不拦请求、不冒充 4G 切换）→ 清除。
+    now_s = time.time()
+    old_ts = int((now_s - 300) * 1000)
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2", "ts_ms": old_ts,
+        "msg_id": "e2e-sync-up-0001", "samples": make_samples(2)})
+    check("sync seed backfilled upload accepted",
+          st == 201 and body.get("idempotent") is False
+          and body.get("msg_id") == "e2e-sync-up-0001", str(body)[:160])
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2", "ts_ms": old_ts,
+        "msg_id": "e2e-sync-up-0001", "samples": make_samples(2)})
+    check("same msg_id resend is idempotent (200, same upload id)",
+          st == 200 and body.get("idempotent") is True, str(body)[:160])
+    sync_up_id = body["upload_id"]
+
+    old_photo_ts = int((now_s - 90) * 1000)
+    st, body = post_jpeg(
+        "/api/v1/photos?device_id=%s&w=320&h=240&ts_ms=%d&msg_id=e2e-sync-ph-0001"
+        % (DEV, old_photo_ts), jpeg_bytes(200, 0x55))
+    check("sync seed backfilled photo accepted",
+          st == 201 and body.get("msg_id") == "e2e-sync-ph-0001"
+          and body["photo"].get("backfilled") is True, str(body)[:200])
+    st, body = post_json("/api/v1/observations", {
+        "device_id": DEV, "source": "clock", "ok": True,
+        "detail": "SNTP 已同步（e2e 补传）", "ts_ms": int((now_s - 120) * 1000),
+        "msg_id": "e2e-sync-obs-0001"})
+    check("sync seed backfilled observation accepted",
+          st == 201 and body.get("idempotent") is False
+          and body["observation"].get("backfilled") is True, str(body)[:200])
+
+    st, rep = post_json("/api/v1/sync/report", {
+        "device_id": DEV, "event": "periodic", "link_state": "online",
+        "pending": 2, "flushed": 7, "dropped": 0, "rejected": 1,
+        "queue_limit": 50, "bytes_used": 2048,
+        "oldest_ts_ms": old_ts, "newest_ts_ms": int(now_s * 1000),
+        "detail": "E2E 周期报告", "msg_id": "e2e-sync-rep-0001"})
+    check("sync report accepted", st == 201 and rep["report"]["pending"] == 2,
+          str(rep)[:200])
+    st, rep2 = post_json("/api/v1/sync/report", {
+        "device_id": DEV, "event": "periodic", "msg_id": "e2e-sync-rep-0001"})
+    check("sync report resend is idempotent",
+          st == 200 and rep2.get("idempotent") is True, str(rep2)[:160])
+
+    doms1 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    check("sync tab is the active panel",
+          "tab-panel active" in elem_class(doms1, "panel-sync"),
+          elem_class(doms1, "panel-sync"))
+    b1 = field(doms1, "syncBadge")
+    check("sync badge says online with device-reported basis",
+          "在线（板端自述）" in b1 and "板端同步报告" in b1, b1)
+    ln = any_text(doms1, "syncLink")
+    check("link card states the basis (source=device_reported, self-report online)",
+          "source=device_reported" in ln and "自述 online" in ln, ln[:260])
+    ob = any_text(doms1, "syncOutbox")
+    check("outbox card shows board-reported water marks",
+          "pending 2 / 队列上限 50" in ob and "已补传 flushed 7" in ob
+          and "被拒 rejected 1" in ob and "板端自报" in ob, ob[:260])
+    cnt = any_text(doms1, "syncCounts")
+    check("sync counts summarize link / queue / injection",
+          "<b>链路</b> 在线（板端自述）" in cnt and "<b>待发</b> 2" in cnt
+          and "<b>注入</b> 无" in cnt, cnt[:260])
+    mtb = tbody_html(doms1, "syncMessagesBody")
+    check("message flow marks the old messages as backfilled with delay",
+          tbody_rows(doms1, "syncMessagesBody") >= 3
+          and "msg_id e2e-sync-up-0001" in mtb and "补传" in mtb
+          and "超阈值" in mtb and "按原观测时间" in mtb, mtb[:320])
+    ptb = tbody_html(doms1, "syncPolicyBody")
+    check("policy table separates raw retention from control ttl",
+          tbody_rows(doms1, "syncPolicyBody") == 8
+          and "原始数据保留" in ptb and "控制指令有效期" in ptb
+          and "采样批次与样本" in ptb and "采集任务默认超时" in ptb, ptb[:300])
+    selh = inner_html(doms1, "syncInjectMode")
+    check("inject mode selector marks gate vs display-only modes",
+          "offline" in selh and "reject503" in selh and "rate429" in selh
+          and "queue_full_hint" in selh and "switching_notice" in selh
+          and "[真闸门]" in selh and "[仅展示]" in selh, selh[:260])
+    check("trace section exists in the sync panel",
+          'id="syncTraceBody"' in doms1 and 'id="syncTraceBtn"' in doms1, "")
+
+    st, tr = get_json("/api/v1/trace?q=e2e-sync-up-0001")
+    check("trace finds the upload by msg_id",
+          st == 200 and tr["count"] == 1 and tr["matches"][0]["_table"] == "uploads",
+          str(tr)[:200])
+    st, tr = get_json("/api/v1/trace?q=%d" % sync_up_id)
+    check("trace finds the upload by row id (once, despite idempotent resend)",
+          st == 200 and any(m["_table"] == "uploads" and m["id"] == sync_up_id
+                            for m in tr["matches"]), str(tr)[:200])
+
+    # 真闸门：offline 注入期间上传被真实拒绝（503 + X-Injected-Fault），清除后同 msg_id 可补传
+    st, inj = post_json("/api/v1/sync/inject", {
+        "device_id": DEV, "mode": "offline", "duration_s": 60,
+        "reason": "E2E 模拟断网"})
+    check("offline injection registered as a real gate",
+          st == 201 and inj["injection"]["affects_gate"] is True
+          and inj["injection"]["kind"] == "gate", str(inj)[:200])
+    gate_status, gate_hdr, gate_body = 0, "", ""
+    try:
+        req = urllib.request.Request(
+            BASE + "/api/v1/upload",
+            data=json.dumps({
+                "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+                "ts_ms": int(time.time() * 1000), "msg_id": "e2e-sync-gate-0001",
+                "samples": make_samples(2)}).encode("utf-8"),
+            method="POST", headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                gate_status = resp.status
+        except urllib.error.HTTPError as exc:
+            gate_status = exc.code
+            gate_hdr = exc.headers.get("X-Injected-Fault", "")
+            gate_body = exc.read().decode("utf-8")
+    except Exception as exc:                       # noqa: BLE001
+        gate_body = str(exc)
+    check("offline gate really rejects an upload (503 + X-Injected-Fault)",
+          gate_status == 503 and gate_hdr == "offline"
+          and "INJECTED_OFFLINE" in gate_body,
+          "%s %s %s" % (gate_status, gate_hdr, gate_body[:120]))
+
+    doms2 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    b2 = field(doms2, "syncBadge")
+    check("sync badge flips to injected offline while the gate is active",
+          "离线（注入）" in b2 and "故障注入模拟" in b2, b2)
+    l2 = any_text(doms2, "syncLink")
+    check("link card marks the offline as injected, not observed",
+          "source=injected" in l2 and "不是现场观测" in l2, l2[:260])
+    ib2 = field(doms2, "syncInjectBadge")
+    check("inject badge names the active gate",
+          "真闸门注入中" in ib2 and "模拟断网" in ib2, ib2)
+    inj2 = any_text(doms2, "syncInjection")
+    check("injection card states affects_gate and display_only flags",
+          "affects_gate=true" in inj2 and "display_only=false" in inj2
+          and "E2E 模拟断网" in inj2, inj2[:260])
+
+    st, cleared = delete_json("/api/v1/sync/inject/" + DEV)
+    check("offline gate cleared",
+          st == 200 and cleared.get("cleared") == 1, str(cleared)[:120])
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+        "ts_ms": old_ts, "msg_id": "e2e-sync-gate-0001",
+        "samples": make_samples(2)})
+    check("after clearing the gate the same msg_id uploads (backfill)",
+          st == 201 and body.get("idempotent") is False, str(body)[:160])
+
+    # 仅展示注入：不拦请求、不冒充 4G，且把刚才的 offline 行顶成 superseded
+    st, inj3 = post_json("/api/v1/sync/inject", {
+        "device_id": DEV, "mode": "switching_notice", "duration_s": 60})
+    check("switching_notice injection is display-only",
+          st == 201 and inj3["affects_gate"] is False
+          and inj3["injection"]["display_only"] is True, str(inj3)[:200])
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+        "ts_ms": int(time.time() * 1000), "msg_id": "e2e-sync-hint-up-0001",
+        "samples": make_samples(2)})
+    check("display-only injection does not block uploads", st == 201,
+          str(body)[:140])
+    doms3 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    nt = any_text(doms3, "syncNotices")
+    check("display-only notice is shown and marked display-only",
+          "仅展示 · 不拦请求" in nt and "不会发生真实网络切换" in nt, nt[:260])
+    b3 = field(doms3, "syncBadge")
+    check("display-only injection does not fake an offline link",
+          "在线（板端自述）" in b3 and "故障注入模拟" not in b3, b3)
+    ib3 = field(doms3, "syncInjectBadge")
+    check("inject badge names the display-only mode",
+          "仅展示注入中" in ib3 and "网络切换提示" in ib3, ib3)
+    itb = tbody_html(doms3, "syncInjectionsBody")
+    check("injection history shows the cleared gate and the active hint",
+          tbody_rows(doms3, "syncInjectionsBody") >= 2
+          and "手动清除" in itb and "生效中" in itb, itb[:320])
+
+    st, cleared = delete_json("/api/v1/sync/inject/" + DEV)
+    check("display-only injection cleared",
+          st == 200 and cleared.get("cleared") == 1, str(cleared)[:120])
+    doms4 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    ib4 = field(doms4, "syncInjectBadge")
+    inj4 = any_text(doms4, "syncInjection")
+    check("after clearing, the panel shows no active injection",
+          "无注入" in ib4 and "当前没有生效中的注入" in inj4,
+          ib4 + " | " + inj4[:160])
+    check("notices box is empty after clearing",
+          "没有仅展示类注入提示" in any_text(doms4, "syncNotices"),
+          any_text(doms4, "syncNotices")[:160])
+    st, body = get_json("/api/v1/devices")
+    row = next(d for d in body["devices"] if d["device_id"] == DEV)
+    check("devices endpoint unchanged after sync writes",
+          set(row) == {"device_id", "uploads", "photos", "last_seen",
+                       "pending_tasks", "periodic_paused"}, str(row)[:200])
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 
