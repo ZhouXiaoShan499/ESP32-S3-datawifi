@@ -52,6 +52,7 @@
 #include "lvgl.h"
 #include "cJSON.h"
 #include "esp_http_client.h"
+#include "mbedtls/base64.h"   /* Basic auth header (VPS behind nginx auth_basic) */
 #include "nvs_flash.h"
 #include "sdmmc_cmd.h"
 /* Shared BSP I2C bus (IMU + camera SCCB) - the NEW driver, never driver/i2c.h */
@@ -200,9 +201,15 @@
  * 知道「系统在问我」，并且能用实体键回答——这是「语音 + 视觉 + 实体」三合一
  * 里实体那一半。
  *
- *   inquiry_task（独立任务）每 15 s 拉一次 /vision/inquiries?active=1&limit=1
- *     → 有：屏幕第 188 行显示 "ASK:遮挡 3f2a"，绿灯慢闪两下
+ *   inquiry_task（独立任务）每 15 s 拉一次 /vision/inquiries?active=1&limit=3
+ *     → 有 pending：屏幕第 188 行显示 "ASK:遮挡 3f2a"，绿灯常亮到收口
+ *     → 只有 ack：不显示（人已经选过「稍后」，屏幕不该继续催）
  *     → 无：清掉提示，恢复原来的闭环/状态显示
+ *
+ * 为什么是 limit=3 而不是 1：active=1 同时包含 pending 与 ack，服务端按
+ * created_at 倒序。取 1 条时，一条更晚的 ack 会把真正的 pending 顶掉，
+ * 屏幕上看着「有询问」，按下去却是在回答那条「稍后」——前端修过同一个坑
+ * （app.js 的 refreshInquirySignal 取 3 条再 find pending），板端这里补齐。
  *   Button D 单击 = 确认重拍（POST /events/respond action=confirm）
  *   Button D 长按 = 忽略（action=cancel）
  *
@@ -214,7 +221,7 @@
 #define INQUIRY_POLL_INTERVAL_MS 15000
 #define INQUIRY_TASK_STACK       4096
 #define INQUIRY_TASK_PRIO        2        /* 低于 loop_task(3)：询问不该抢闭环的时序 */
-#define INQUIRY_RESP_BUF_LEN     1024
+#define INQUIRY_RESP_BUF_LEN     4096     /* 实测 3 条约 2.9 KB（中文按 3 字节），留余量 */
 #define INQUIRY_TEXT_LEN         40
 /* 闪烁字节高位置 1 = 慢闪：低 7 位仍是次数。用它把「有询问」与闭环的
  * 1/2/3/4 次快闪区分开，不必再造一个队列或第二个 LED 状态机。
@@ -360,6 +367,16 @@
 #endif
 #ifndef CONFIG_SENSOR_TOKEN
 #define CONFIG_SENSOR_TOKEN ""    /* empty = no auth (LAN debugging only) */
+#endif
+/* Platforms that publish the app behind nginx auth_basic (e.g. a school VPS
+ * served from /groups/<account>/) reject every request with 401 before it
+ * reaches the Python receiver. Both are empty by default so a plain LAN
+ * server keeps behaving exactly as before. */
+#ifndef CONFIG_SENSOR_BASIC_USER
+#define CONFIG_SENSOR_BASIC_USER ""
+#endif
+#ifndef CONFIG_SENSOR_BASIC_PASS
+#define CONFIG_SENSOR_BASIC_PASS ""
 #endif
 
 /* 6-face calibration config */
@@ -4045,6 +4062,48 @@ static void upload_accumulate(uint64_t ts_ms, float ax, float ay, float az)
     }
 }
 
+/* Apply the configured authorization header, if any.
+ *
+ * Basic takes precedence over the Bearer token: when a proxy terminates
+ * auth_basic in front of the app it challenges every request before the app
+ * ever sees the token, so sending only "Bearer" there yields 401 forever.
+ * A plain LAN server keeps using Bearer (SENSOR_TOKEN) exactly as before, and
+ * a board with neither configured sends no Authorization header at all.
+ * Returns true when a header was set. */
+static bool apply_auth_header(esp_http_client_handle_t client)
+{
+    if (CONFIG_SENSOR_BASIC_USER[0] != '\0') {
+        char raw[128];
+        unsigned char b64[192];
+        char header[224];
+        size_t olen = 0;
+        int n = snprintf(raw, sizeof(raw), "%s:%s",
+                         CONFIG_SENSOR_BASIC_USER, CONFIG_SENSOR_BASIC_PASS);
+        if (n <= 0 || (size_t)n >= sizeof(raw)) {
+            ESP_LOGW(TAG, "[auth] basic credentials too long, header skipped");
+            return false;
+        }
+        int rc = mbedtls_base64_encode(b64, sizeof(b64) - 1, &olen,
+                                       (const unsigned char *)raw, (size_t)n);
+        memset(raw, 0, sizeof(raw));   /* do not leave the password on the stack */
+        if (rc != 0) {
+            ESP_LOGW(TAG, "[auth] base64 encode failed (rc=%d)", rc);
+            return false;
+        }
+        b64[olen] = '\0';
+        snprintf(header, sizeof(header), "Basic %s", (char *)b64);
+        esp_http_client_set_header(client, "Authorization", header);
+        return true;
+    }
+    if (CONFIG_SENSOR_TOKEN[0] != '\0') {
+        char auth[160];
+        snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_SENSOR_TOKEN);
+        esp_http_client_set_header(client, "Authorization", auth);
+        return true;
+    }
+    return false;
+}
+
 /* Build JSON and POST one batch to the configured FastAPI receiver.
  * Uses bounded retries so a transient WiFi/AP hiccup does not throw away a
  * whole second of samples on the first failure.
@@ -4106,7 +4165,6 @@ static bool upload_post_batch(upload_batch_t *batch)
     /* Retrying here (not in uploader_task) keeps batches in order and does not
      * touch the drift-free 100 Hz sampler. A 4xx means the server rejected the
      * payload itself, so that is not retried; 5xx / network errors are. */
-    const bool has_token = (CONFIG_SENSOR_TOKEN[0] != '\0');
     esp_err_t err = ESP_FAIL;
     int status = 0;
 
@@ -4122,13 +4180,7 @@ static bool upload_post_batch(upload_batch_t *batch)
         status = 0;
         if (client) {
             esp_http_client_set_header(client, "Content-Type", "application/json");
-            if (has_token) {
-                /* Optional shared-secret auth; server only enforces it when
-                 * SENSOR_TOKEN is configured there too. */
-                char auth[160];
-                snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_SENSOR_TOKEN);
-                esp_http_client_set_header(client, "Authorization", auth);
-            }
+            apply_auth_header(client);   /* Basic (VPS) or Bearer (LAN), if configured */
             esp_http_client_set_post_field(client, payload, (int)strlen(payload));
             err = esp_http_client_perform(client);
             status = esp_http_client_get_status_code(client);
@@ -4531,13 +4583,13 @@ static bool server_api_url(char *out, size_t out_len, const char *path)
     return (n > 0 && (size_t)n < out_len);
 }
 
+/* Attach auth to every board -> server call (task poll/ack, live frames,
+ * events, photos). Same precedence as the uploader: Basic for platforms that
+ * sit behind auth_basic, Bearer for a token-protected LAN server, nothing
+ * when neither is configured. */
 static void task_http_common(esp_http_client_handle_t client)
 {
-    if (CONFIG_SENSOR_TOKEN[0] != '\0') {
-        char auth[160];
-        snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_SENSOR_TOKEN);
-        esp_http_client_set_header(client, "Authorization", auth);
-    }
+    apply_auth_header(client);
 }
 
 /* GET url and copy the (truncated) body into out. true = HTTP 2xx. */
@@ -5854,7 +5906,7 @@ static int inquiry_fetch(char *rid_out, size_t rid_len,
     if (!server_api_url(base, sizeof(base), INQUIRY_API_PATH)) {
         return -1;
     }
-    snprintf(url, sizeof(url), "%s?device_id=%s&active=1&limit=1",
+    snprintf(url, sizeof(url), "%s?device_id=%s&active=1&limit=3",
              base, CONFIG_SENSOR_DEVICE_ID);
 
     /* 响应缓冲优先 PSRAM：1 KB 放在任务栈里会挤掉 HTTP 客户端的余量 */
@@ -5873,20 +5925,28 @@ static int inquiry_fetch(char *rid_out, size_t rid_len,
         cJSON *root = cJSON_Parse(resp);
         if (root != NULL) {
             cJSON *arr = cJSON_GetObjectItem(root, "inquiries");
-            cJSON *first = cJSON_IsArray(arr) ? cJSON_GetArrayItem(arr, 0) : NULL;
-            if (first == NULL) {
+            /* 只认 pending：ack 是「稍后」，人已经选过了，屏幕不该继续催；
+             * 而且倒序下一条更晚的 ack 会把 pending 顶掉（见文件头注释）。 */
+            cJSON *pick = NULL;
+            if (cJSON_IsArray(arr)) {
+                int n = cJSON_GetArraySize(arr);
+                for (int i = 0; i < n; i++) {
+                    cJSON *it = cJSON_GetArrayItem(arr, i);
+                    cJSON *st = cJSON_GetObjectItem(it, "status");
+                    if (cJSON_IsString(st) && strcmp(st->valuestring, "pending") == 0) {
+                        pick = it;
+                        break;
+                    }
+                }
+            }
+            if (pick == NULL) {
                 result = 0;
             } else {
-                cJSON *j_rid = cJSON_GetObjectItem(first, "request_id");
-                cJSON *j_kind = cJSON_GetObjectItem(first, "kind");
-                cJSON *j_status = cJSON_GetObjectItem(first, "status");
+                cJSON *j_rid = cJSON_GetObjectItem(pick, "request_id");
+                cJSON *j_kind = cJSON_GetObjectItem(pick, "kind");
                 const char *rid = cJSON_IsString(j_rid) ? j_rid->valuestring : NULL;
                 const char *kind = cJSON_IsString(j_kind) ? j_kind->valuestring : NULL;
-                const char *status = cJSON_IsString(j_status) ? j_status->valuestring : NULL;
-                bool still_open = (status == NULL ||
-                                   strcmp(status, "pending") == 0 ||
-                                   strcmp(status, "ack") == 0);
-                if (rid != NULL && rid[0] != '\0' && still_open) {
+                if (rid != NULL && rid[0] != '\0') {
                     snprintf(rid_out, rid_len, "%s", rid);
                     snprintf(text_out, text_len, "ASK:%s %.4s",
                              inquiry_kind_short(kind), rid);
@@ -6456,6 +6516,14 @@ static void obs_report_network(void)
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         rssi = ap.rssi;
         cJSON_AddNumberToObject(m, "rssi_dbm", rssi);
+        /* 位置源 P1：只多带一个 BSSID（小写冒号分隔），服务端查 ap_locations
+         * 派生 position 观测（未登记 → no_fix）。不新增扫描、不改上报节拍。 */
+        char bssid[18];
+        snprintf(bssid, sizeof(bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 (unsigned)ap.bssid[0], (unsigned)ap.bssid[1],
+                 (unsigned)ap.bssid[2], (unsigned)ap.bssid[3],
+                 (unsigned)ap.bssid[4], (unsigned)ap.bssid[5]);
+        cJSON_AddStringToObject(m, "bssid", bssid);
     }
     esp_netif_ip_info_t ip_info = {0};
     if (s_sta_netif != NULL &&
@@ -7856,11 +7924,41 @@ static void voice_module_init(void)
 #endif
 }
 
+/* Report the upload endpoint once at boot.
+ *
+ * The expensive misconfiguration is a URL that is syntactically valid and
+ * reachable but points at the wrong path: the server answers 404 only after
+ * the first batch, one WAN round trip later, and the serial log then shows a
+ * bare "http=404" with no hint of *which* path was requested. Even worse,
+ * server_api_url() requires the URL to END with "/api/v1/upload" -- without
+ * that tail every derived endpoint (tasks/live/events) silently disables
+ * itself. Both cases are reported here, before Wi-Fi comes up, so a wrong
+ * endpoint costs one glance instead of a flash cycle. */
+static void log_upload_endpoint(void)
+{
+    const char *url = CONFIG_SENSOR_SERVER_URL;
+    const char *suffix = "/api/v1/upload";
+    const size_t url_len = strlen(url);
+    const size_t suffix_len = strlen(suffix);
+    const bool tail_ok = (url_len >= suffix_len) &&
+                         (strcmp(url + (url_len - suffix_len), suffix) == 0);
+    const char *auth = (CONFIG_SENSOR_BASIC_USER[0] != '\0') ? "basic" :
+                       (CONFIG_SENSOR_TOKEN[0] != '\0')     ? "bearer" : "none";
+
+    ESP_LOGI(TAG, "[cfg] upload url = %s (auth=%s)", url, auth);
+    if (!tail_ok) {
+        ESP_LOGE(TAG, "[cfg] url MUST end with %s -- uploads will 404 and "
+                      "tasks/live/events stay disabled", suffix);
+    }
+}
+
 /* ================================================================
  *  Main — Boot Sequence
  * ================================================================ */
 void app_main(void)
 {
+    log_upload_endpoint();
+
     /* 0. Mutex */
     s_state_mutex = xSemaphoreCreateMutex();
     assert(s_state_mutex != NULL);
@@ -7978,6 +8076,22 @@ void app_main(void)
      *      优先级 2（与 housekeeping 同级，最低）：三条阻塞 HTTP 最坏 15 s，
      *      绝不能让它抢采样(8)/上报(4)/领任务(3) 的 CPU。栈放 PSRAM。 */
     app_task_create(obs_report_task, "obs_report", OBS_TASK_STACK, 2, NULL);
+
+#if CONFIG_SENSOR_AUTO_START
+    /* Unattended deployment: open the 100 Hz session without waiting for a key
+     * press. Placed after the upload queue + uploader task exist, so the first
+     * batch has somewhere to go. Wi-Fi is already up (step 3); if it is not,
+     * start_collection_locked() logs the "neither SD nor Wi-Fi" warning and
+     * samples are dropped until it reconnects. Button A keeps its toggle
+     * behaviour, so one press now stops the session. */
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        esp_err_t auto_ret = start_collection_locked();
+        xSemaphoreGive(s_state_mutex);
+        ESP_LOGI(TAG, "[cfg] auto-start collection: %s",
+                 esp_err_to_name(auto_ret));
+        refresh_ui();
+    }
+#endif
 
     /* (sizeof(upload_batch_t) + 100 samples) x UPLOAD_QUEUE_LEN is the worst-case
      * heap held by in-flight periodic batches; one on-demand capture adds

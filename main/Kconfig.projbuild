@@ -143,4 +143,48 @@ menu "Real-Sensor Upload Configuration"
             local "sdkconfig" file (git-ignored, NOT committed).
             Keep placeholder values for any committed config.
 
+    config SENSOR_BASIC_USER
+        string "Optional HTTP Basic auth user"
+        default ""
+        help
+            Some hosting platforms put the app behind nginx "auth_basic"
+            instead of an application token -- for example a school VPS that
+            publishes each group under /groups/<account>/. Such a proxy
+            answers 401 to every request, including POST /api/v1/upload,
+            before it ever reaches the Python receiver. When this is
+            non-empty the board sends "Authorization: Basic base64(user:pass)"
+            (and keeps sending it on the sibling task/live/event endpoints).
+            Leave empty for a plain LAN server (no auth).
+            When both this and SENSOR_TOKEN are set, Basic wins because it is
+            the layer that actually challenges the request.
+            Set it via "idf.py menuconfig" or the local "sdkconfig"
+            (git-ignored, NOT committed). Keep the default in this file.
+
+    config SENSOR_BASIC_PASS
+        string "Optional HTTP Basic auth password"
+        default ""
+        help
+            Password paired with SENSOR_BASIC_USER. Ignored while the user is
+            empty. Same storage rules: local sdkconfig only.
+            Note that Basic auth over plain http exposes the password as
+            trivially reversible base64 on every request; use it only on a
+            network you trust, or ask for HTTPS.
+
+    config SENSOR_AUTO_START
+        bool "Start 100 Hz streaming automatically at boot"
+        default n
+        help
+            Unattended deployments (a board that should push data to a
+            server without anyone pressing Button A) start the normal
+            logging session right after boot instead of waiting for a key.
+            Button A keeps its toggle behaviour: one press still stops the
+            session, the next press starts it again.
+
+            Leave this off for interactive use -- with it on, the first
+            Button A press stops logging instead of starting it.
+
+            NOTE: an always-on session uploads roughly 25 MB/hour (100 Hz,
+            one batch per second), so make sure the server enforces a
+            retention policy before leaving this enabled for days.
+
 endmenu

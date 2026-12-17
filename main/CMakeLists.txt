@@ -25,4 +25,6 @@ idf_component_register(SRCS "main.c"
                         soc
                         esp_video
                         esp_cam_sensor
-                        esp_jpeg)
+                        esp_jpeg
+                    PRIV_REQUIRES
+                        mbedtls)   # base64 for the HTTP Basic auth header
