@@ -68,6 +68,7 @@ data_capture_sim/
 │   ├── test_reminders.py       # 主动提醒偏好 + 五种用户反馈 + 回退（不需要 torch）
 │   ├── e2e_server_check.py     # 端到端自检
 │   ├── e2e_ui_check.py
+│   ├── e2e_offline_check.py    # 第 13 周离线/本地可用自检（外网不可达隔离）
 │   ├── e2e_full_task.py        # 中期完整任务链路（原始记录 + 归因清单）
 │   ├── e2e_device_check.py
 │   ├── e2e_live_check.py
@@ -257,7 +258,23 @@ network（RSSI / IP / 关联状态）、clock（SNTP 是否同步）、imu（是
 `/api/v1/devices` **一字未改** —— 它每 0.8 s 被轮询，必须轻；明细走独立的
 `GET /api/v1/sources?device_id=…`。详见
 [`docs/multi_source_week10.md`](docs/multi_source_week10.md)。
-**固件只做了编译验证（IDF v5.4.3，BUILD_EXIT=0），未上板实测。**
+
+**位置源（区域级，无经纬度）**：板端 `obs_report_network` 在既有 `esp_wifi_sta_get_ap_info`
+里多带一个 `bssid`（小写冒号分隔），服务端收到 network 观测后查 `ap_locations` 表派生
+一条 `origin=server_derived` 的 position 观测：命中 → `ok`（detail 为区域名）；未命中 →
+`no_fix`（「该 AP 未登记位置」）；未带 bssid（未连接/老固件）→ 不派生。登记表在
+「多源状态」页的「位置源 AP 登记」卡片人工维护（`GET/POST /api/v1/position/ap-locations`、
+`DELETE /api/v1/position/ap-locations/{bssid}`，写操作需 operator/admin）；登记或注销后
+仍连在该 AP 上的设备会立刻重算位置源。设计原文见
+[`docs/position_source_design.md`](docs/position_source_design.md)（含 P0/P1 落地记录）。
+**固件只做了编译验证（IDF v5.4.3，BUILD_EXIT=0），`bssid` 字段未上板实测。**
+
+**时间口径（第 13 周）**：补传 / 延迟到达的观测**按原观测时间解释**，不用「刚刚收到」
+冒充「刚刚发生」——板端 `ts_ms` 可信（达到 `EPOCH_SANE_MS`）且不超前服务端接收时刻时，
+状态与上下文窗口都以 `ts_ms` 为准；未对时（1970 基准）或时钟超前时回退到服务端接收时刻
+（容差 `SENSOR_CLOCK_SKEW_TOL_S`，默认 5 s）。`/api/v1/observations` 与 `/api/v1/context`
+的原始明细都带 `observed_at` / `time_basis`（`device` 或 `received`）/ `time_basis_cn`。
+旧固件上报的 `network` 观测不会被用来派生位置（只有带 `bssid` 的新观测才查 `ap_locations`）。
 
 ### 根据多源证据组织交互上下文（第 11 周）
 
@@ -275,13 +292,26 @@ network（RSSI / IP / 关联状态）、clock（SNTP 是否同步）、imu（是
 对齐 —— 板子没对时时 `ts_ms` 是 1970 起的开机秒数，拿来对齐只会算出假结论。
 
 回复分成**已知事实**与**待确认信息**两段，每条都带证据来源、更新时间、时间窗与
-规则号（七条规则 `R1`–`R7`，版本 `ctx-2`）。缺失（未尝试）只进待确认，不算故障；
+规则号（十条规则 `R1`–`R10`，版本 `ctx-3`）。缺失（未尝试）只进待确认，不算故障；
 四条冲突规则（摄像头失败但有新照片 / 网络通但没在采 / 报未对时但带可信 epoch /
 询问未收口但源已恢复）命中就摆出来并说明「哪条更晚」，不静默取一条；主动暂停造成
 的陈旧进「豁免」，明确写不是故障。冲突样例落 `context_conflicts` 表留档，逐行存
 规则版本，同规则同类型 300 s 内去重、超 7 天清理。
 
-AI 助手的 `query_context` 工具（问「为什么没有数据」「凭什么」「有没有矛盾」）读的是
+`ctx-3` 的三条增量（第 11/13 周补齐）：
+
+- **R3 时间口径**：可信且不超前的记录按原观测时间（`observed_at`）解释，补传回看当时；
+  未对时 / 超前回退服务端接收时刻；原始明细新增 `evidence_type`（观测 / 模型推断）与
+  `time_basis`。
+- **R9 模型推断不是观测**：`vision_results` 作为 `origin=model_inference`、
+  `is_model_inference=true` 的证据单列，文本写明「模型推断，不是观测事实，不解释为危险」；
+  已知事实里以 `inference#vision_results#…` 单独列出，不与观测混写。
+- **R10 待确认回答短期有效**：页面对待确认项点选回答 → `POST /api/v1/context/pending/answer`
+  （未知 404、不可回答 409 `NOT_ANSWERABLE`）→ 写入 `context_answers` 表（TTL 默认 600 s，
+  可环境变量 `SENSOR_CONTEXT_ANSWER_TTL_S` 调整）；回答进入 `clarified` 段和 `reply` 的
+  「已澄清（用户回答，短期有效）：」；过 TTL 后该项重新回到待确认，不修改底层源状态。
+
+AI 助手的 `query_context` 工具（问「为什么没有数据」「凭什么」「有没有矛盾」「设备在哪」）读的是
 同一份 `reply`，页面与助手不会各说一套。`/api/v1/devices` 依旧**一字未改**。详见
 [`docs/evidence_context_week11.md`](docs/evidence_context_week11.md)。
 
@@ -309,6 +339,33 @@ AI 助手的 `query_context` 工具（问「为什么没有数据」「凭什么
 就没有提醒时会明说「这次对照说明不了抑制效果」。偏好与抑制窗同时作为 `R7` 事实进
 第 11 周的同一份 `reply`，静默窗内不再追问。`/api/v1/devices` 依旧**一字未改**。详见
 [`docs/user_feedback_week12.md`](docs/user_feedback_week12.md)。
+
+### 连接目标端推理与联网服务（第 13 周）
+
+| 能力 | 运行位置 | 断网 / 无 Key 时 |
+|---|---|---|
+| 采集 / 拍照 / 直播 / 录音 / 观测上报 | 设备端 ESP32-S3-EYE（**无端侧推理**） | 局域网可用 |
+| 视觉推理（可用性判别） | 近端边缘主机（电脑，本机 TorchScript 模型） | 可用；缺依赖 / 缺模型时 `ready=false` + 原因 |
+| 离线语音识别 | 近端边缘主机（本机 Vosk 中文模型，无 Key） | 可用；缺库 / 缺模型时 `asr_unavailable` + 提示 |
+| Agent 意图解析 | 本机关键词解析（默认）；可选联网 LLM 或本机 Ollama | 自动回退本地关键词 |
+| 三分层上下文 / 提醒纠错 / 多源状态 | 近端边缘主机 | 可用 |
+| Web 页面 | 近端边缘主机本地静态托管（无外链、无 CDN） | 可用 |
+
+- **实际解析模式如实标注**：`/api/v1/agent/chat` 与 `/clarify` 的响应带
+  `parser_mode`（`llm` / `keyword_fallback`）、`parser_model`、`fallback_reason`；
+  页面 `#voiceNluState` 写 `data-parser-mode` / `data-fallback-reason`，按**实际**模式显示
+  「LLM · 模型名」或「关键词回退」（附原因），不会把回退说成 LLM。
+- **必须本地可用的交互**：`BOOT 键说话 → 板端录 5 s（屏显 Voice: rec 5s）→ POST /api/v1/voice →
+  本机 Vosk 离线识别 → 页面填进输入框 → Agent 本地关键词解析 → 反馈`，全链无外网域名。
+- **目标端推理缺口如实标注**：固件 `main/CMakeLists.txt` 没有任何端侧推理依赖，视觉 / 语音
+  推理都发生在电脑端。`/api/v1/vision/status` 与视觉策略固定返回
+  `runtime_location=near_edge_host_pc`、`runtime_location_cn=近端边缘主机（电脑）`、
+  `target_device_inference=false`、`acceptance_note=近端边缘验证，目标设备验收待补`，页面
+  「视觉」分区直接展示；**目标端真实推理接入记录待补（需上板），不以模拟输出替代**。
+- **断网验收**（外网不可达隔离，本机无法物理拔网线）：`python server/e2e_offline_check.py`
+  （5 项：静态无外链 / Agent 离线回退 + `fallback_reason` / 视觉运行位置 / 本机 TorchScript
+  推理 / 本机 Vosk 离线识别）。运行位置清单、能力表、本机依赖探测、真实样本识别结果与局限见
+  [`docs/runtime_capabilities_week13.md`](docs/runtime_capabilities_week13.md)。
 
 ---
 
@@ -368,7 +425,7 @@ stand,1767123456789,0.02,-0.15,9.81
 | 摄像头实时直播 | 长按板端按钮 A 开启 → 页面显示实时画面（2–4 fps） |
 | 三维姿态视图 | 纯 Canvas 手写，拖拽旋转 / 滚轮缩放 / 双击复位 |
 | 闭环事件 | 板端按钮 C 触发 → 页面显示「待处理」→ 可回应 / 取消 / 确认完成 |
-| 多源状态 | 点顶部分区「多源状态」→ 七张源卡片各自的五态徽标 + 数据年龄 + 一句话归因，下面是板端观测历史（网络 RSSI / 对时 / 惯性自检） |
+| 多源状态 | 点顶部分区「多源状态」→ 七张源卡片各自的五态徽标 + 数据年龄 + 一句话归因，下面是板端观测历史（网络 RSSI / 对时 / 惯性自检 / 位置派生）与「位置源 AP 登记」卡片（当前 AP、登记/更新、注销） |
 | 交互上下文 | 点顶部分区「交互上下文」→ 可解释回复（已知事实 / 待确认追问）+ 三层数据对照表（原始证据 ID → 派生五态 → 交互决策）+ 证据冲突与豁免 + 冲突样例留档 |
 | 提醒与纠错 | 点顶部分区「提醒与纠错」→ 改提醒偏好（开关 / 冷却 / 有效期）+ 每条提醒四个动作（确认 / 纠正 / 忽略 / 稍后）+ 配置逐版 diff 与一键回退 + 修改前后等长窗口对照 |
 
@@ -402,6 +459,9 @@ stand,1767123456789,0.02,-0.15,9.81
 | `POST` | `/api/v1/observations` | 板端上报一条多源观测（网络 / 时钟 / 惯性自检 / 位置），回执带该源当前五态 |
 | `GET` | `/api/v1/sources?device_id=…` | 七个源的五态（未尝试 / 失败 / 无解 / 成功 / 陈旧）+ 数据年龄 + 归因；`device_id` 必填 |
 | `GET` | `/api/v1/observations?device_id=…&source=…` | 板端观测历史（下钻排障） |
+| `GET` | `/api/v1/position/ap-locations?device_id=…` | AP 位置登记表 + 当前设备最近 network 观测里的 AP（BSSID / RSSI / 已登记或未登记 / `current_hint`）+ 位置源当前五态 |
+| `POST` | `/api/v1/position/ap-locations` | 登记 / 更新 AP → 区域名（BSSID 归一化为小写冒号分隔；`label` 必填 ≤64，`note` ≤200）；写操作需 operator/admin，在线设备立刻重算位置源（`recomputed_for`） |
+| `DELETE` | `/api/v1/position/ap-locations/{bssid}` | 注销 AP（之后的观测派生 `no_fix`；在线设备立刻重算）；写操作需 operator/admin |
 | `GET` | `/api/v1/context?device_id=…` | 交互上下文：三层对照 + 已知事实 + 待确认 + 冲突 + 豁免 + `reply`；`device_id` 必填 |
 | `GET` | `/api/v1/context/conflicts?device_id=…&rule_id=C1&limit=20` | 冲突样例留档（带规则版本；`limit` 1–200） |
 | `GET` `POST` | `/api/v1/reminders/prefs?device_id=…` | 提醒偏好：读当前版 + 默认值；写只认 `enabled`/`cooldown_s`/`ttl_s` |
@@ -441,22 +501,25 @@ stand,1767123456789,0.02,-0.15,9.81
 服务端内置一个**受限**智能体：把一句中文解析成**意图**，再分发给**受控工具**调用既有接口。
 AI 不直接碰硬件，也不能凭空说「成功」——只有设备真实回传的数据才算证据。
 
-支持 11 个意图：`query_history` / `query_latest` / `query_devices` / `query_health` /
+支持 12 个意图：`query_history` / `query_latest` / `query_devices` / `query_health` /
 `query_tasks` / `query_events` / `query_context` / `start_capture` / `take_photo` /
-`pause_periodic` / `resume_periodic`。
+`respond_inquiry` / `pause_periodic` / `resume_periodic`。
 
 | 说一句 | 实际动作 |
 |--------|----------|
 | 「看看最新的数据」「有哪些设备」「系统状态」 | 只读查询 SQLite，不动设备 |
 | 「帮我采集一次数据」「采集 200 个点」 | 建 `kind=capture` 任务 → 等板端回传 → 有证据才报成功 |
 | 「拍一张照片」 | 建 `kind=camera` 任务 → 等 JPEG 落盘 |
+| 「这个询问选重拍」「确认 / 忽略这个询问」 | 调 `respond_inquiry` 回应板端/视觉主动询问（等同页面按钮） |
 | 「暂停周期上报」「恢复上报」 | 建 `kind=pause`/`resume` 任务 → 等板端 `/applied` 确认 |
 | 「为什么没有数据」「凭什么这么说」「有没有矛盾」 | 读 `/context` 的三层证据，回「已知事实 + 待确认」并列出冲突，不动设备 |
+| 「设备在哪里」「查一下位置」「给我坐标」 | 读 `position` 源五态：有解只报区域名（无经纬度）；未尝试 / 无解 / 陈旧 / 失败时如实说明位置不足，**绝不编造坐标** |
 
 - **防幻觉**：没有设备完成证据时状态是 `no_evidence`（`evidence` 恒为 `null`），绝不返回 `success`；
   连点第二次同样是 `no_evidence`（复用同一条任务，不重复建）。
 - **权限**：只能操作 `AGENT_ALLOWED_DEVICES` 白名单内的设备，校验发生在工具执行之前。
-- **降级可用**：未装 `openai`、无 key 或断网时自动退回**本地关键词解析**，接口照常可用。
+- **降级可用**：未装 `openai`、无 key 或断网时自动退回**本地关键词解析**，接口照常可用，
+  并在响应里如实标注 `parser_mode=keyword_fallback` 与 `fallback_reason`。
 - **追问**：意图不明确或置信度低于阈值时返回 `type=clarification` + 候选 `options`，再用 `/clarify` 继续。
 
 ```bash
@@ -465,10 +528,12 @@ curl -X POST http://127.0.0.1:8000/api/v1/agent/chat \
   -d "{\"message\":\"帮我采集一次数据\",\"device_id\":\"esp32s3-eye-0001\"}"
 ```
 
-响应：`{session_id, request_id, type, status, message, data, options, evidence, elapsed_ms}`，其中
+响应：`{session_id, request_id, type, status, message, data, options, evidence, elapsed_ms,
+parser_mode, parser_model, fallback_reason}`，其中
 `status` = `success`（有设备证据）/ `no_evidence`（任务已提交但设备没回执）/
 `not_found`（查无数据）/ `failure`（参数或权限错误）/ `ambiguous`（需要追问）/
-`cancelled`（用户已停止）。
+`cancelled`（用户已停止）；`parser_mode` = `llm` 或 `keyword_fallback`（实际使用的解析方式），
+回退时 `fallback_reason` 写明原因。
 会话存在服务端进程内存里（TTL 15 分钟），重启即丢。
 
 ### 接入真实 LLM（可选）
@@ -501,8 +566,8 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 `/api/v1/agent/cancel` 通知服务端；页面用单调递增 generation 丢弃迟到结果。
 
 自测 `python server/test_agent.py` **不需要 `openai`、不联网**（内部强制走关键词回退分支）。
-页面右侧「语言解析」会显示当前实际模式；只有 `LLM · 模型名` 才表示真实语言模型已配置，
-`关键词回退` 表示当前没有启用语言模型。状态接口不会暴露 API Key。
+页面右侧「语言解析」会按**实际响应**的模式显示：`LLM · 模型名` 才表示真实语言模型已解析，
+`关键词回退` 表示本次响应由本地关键词解析（悬停可见 `fallback_reason`）。状态接口不会暴露 API Key。
 
 无 Key 使用、录音步骤及 `not-allowed` 麦克风权限排查见
 [`docs/local_no_key_voice.md`](docs/local_no_key_voice.md)。
@@ -530,8 +595,10 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 | `SENSOR_PHOTO_CLEANUP_INTERVAL_S` | `3600` | 常驻定时清理间隔（秒），启动时先清一次 |
 | `SENSOR_VOICE_DIR` | `server/data/voice` | 板端语音音频目录（`<request_id>.wav`） |
 | `VOICE_MODEL_DIR` | `server/models/vosk-model-small-cn-0.22` | 离线识别模型目录，换模型时指这里 |
+| `SENSOR_CLOCK_SKEW_TOL_S` | `5` | 设备 `ts_ms` 超前服务端接收时刻的容差（秒）；超过则回退按接收时刻解释 |
+| `SENSOR_CONTEXT_ANSWER_TTL_S` | `600` | 待确认回答（`context_answers`）短期有效秒数，过期后该项重新列为待确认 |
 
-数据库共 18 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`photo_timers`（定时轮拍调度意图：一台设备一行）、`photo_deletions`（照片去向台账：每次删除/自动失效一行，只追加）、`capture_sessions`（一次按需拍照一行：请求人/权限/时间/状态/照片）、`capture_audit`（采集权限事件流水，只追加）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（多源观测：网络/时钟/惯性自检/位置，带 `outcome` 与 `origin`）、`context_conflicts`（证据冲突样例留档，带规则版本）、`reminder_prefs`（每台设备当前生效的提醒偏好）、`reminder_pref_versions`（配置逐版留档，只追加）、`reminder_feedback`（用户反馈流水，带版本变化）。
+数据库共 20 张表：`uploads`（上传批次）、`samples`（采样点）、`tasks`（任务）、`device_control`（暂停状态）、`photos`（照片记录）、`photo_timers`（定时轮拍调度意图：一台设备一行）、`photo_deletions`（照片去向台账：每次删除/自动失效一行，只追加）、`capture_sessions`（一次按需拍照一行：请求人/权限/时间/状态/照片）、`capture_audit`（采集权限事件流水，只追加）、`events`（闭环事件，含视觉主动询问）、`voice_notes`（板端语音识别记录）、`vision_results`（视觉结论）、`vision_feedback`（人工纠正）、`observations`（多源观测：网络/时钟/惯性自检/位置，带 `outcome` 与 `origin`）、`ap_locations`（AP 位置登记：BSSID → 区域名，位置源的区域级查表）、`context_conflicts`（证据冲突样例留档，带规则版本）、`context_answers`（待确认项的用户澄清回答，短期有效带 TTL）、`reminder_prefs`（每台设备当前生效的提醒偏好）、`reminder_pref_versions`（配置逐版留档，只追加）、`reminder_feedback`（用户反馈流水，带版本变化）。
 
 ---
 
@@ -541,17 +608,18 @@ Web 页的「语音助手」分区已经接入同一套 Agent：文字和语音�
 python server/test_receive.py      # 单元自测（校验/入库/查询/任务全流程）
 python server/test_photos.py       # 拍照链路自测
 python server/test_capture_permission.py  # 按需拍照权限/审计（39 项；open/token/agent/超时/遮挡/回填）
-python server/test_events.py       # 闭环事件自测（27 项）
-python server/test_agent.py        # AI Agent 自测（24 项；不需要 openai、不联网）
-python server/test_voice.py        # 板端语音自测（不需要 vosk/麦克风，合成音频 + mock 识别）
+python server/test_events.py       # 闭环事件自测（33 项）
+python server/test_agent.py        # AI Agent 自测（26 项；位置五态/防编造坐标/实际解析模式，不需要 openai、不联网）
+python server/test_voice.py        # 板端语音自测（10 项；不需要 vosk/麦克风，合成音频 + mock 识别）
 python server/test_synergy.py      # 语音+视觉+实体协同（44 项；真 WAV + 打桩识别，不联网）
 python server/test_vision_inquiry.py  # 视觉主动询问闭环（16 项；打桩推理，不需要 torch）
 python server/test_vision.py       # 视觉推理/反馈/重拍（15 项；需要 torch）
-python server/test_sources.py      # 多源状态区分（25 项；五态判据 + 无解保鲜期 + 板端观测，不需要 torch）
-python server/test_context.py      # 交互上下文（18 项；三层对照 + 冲突规则 + 留档，不需要 torch）
-python server/test_reminders.py    # 提醒与纠错（18 项；偏好 + 五种反馈 + 回退 + 前后对照，不需要 torch）
+python server/test_sources.py      # 多源状态区分（33 项；五态判据 + 无解保鲜期 + 时间口径 + 位置派生/AP 登记，不需要 torch）
+python server/test_context.py      # 交互上下文（21 项；三层对照 + R1–R10/ctx-3 + 模型推断单列 + 待确认回答，不需要 torch）
+python server/test_reminders.py    # 提醒与纠错（19 项；偏好 + 五种反馈 + 回退 + 前后对照 + photo_id 幂等，不需要 torch）
 python server/e2e_server_check.py  # 真实 HTTP 端到端自检
-python server/e2e_ui_check.py      # 界面自检（228 项；可选，无浏览器则 SKIP）
+python server/e2e_ui_check.py      # 界面自检（254 项；含七卡五态 + 位置登记 + 上下文回答/已澄清 + 实际解析模式，可选，无浏览器则 SKIP）
+python server/e2e_offline_check.py # 离线/本地可用自检（5 项；外网端点与代理指向不可达端口）
 python server/e2e_full_task.py     # 中期完整任务链路（35 项 + 原始记录/归因清单；需要 torch）
 python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
@@ -579,7 +647,10 @@ python server/e2e_live_check.py    # 直播自检
 - **第 9 周交付总结（主动问人 · 全局可见 · 三通道协同 · 演示剧本 · 答辩口径）** → `docs/week9_synergy_delivery_summary.md`
 - **中期完整任务测试（原始记录 53 条 + 归因清单）** → `docs/midterm_full_task_test.md`
 - **多源状态区分（第 10 周：未尝试 · 失败 · 成功 · 陈旧 · 数据年龄 · 板端观测）** → `docs/multi_source_week10.md`
-- **多源证据交互上下文（第 11 周：三层对照 · 已知事实与追问 · 冲突规则 · 规则版本留档）** → `docs/evidence_context_week11.md`
+- **位置源方案 v2（七源五态 · no_fix · AP BSSID → 区域名 · 时间口径 · P0/P1 落地记录）** → `docs/position_source_design.md`
+- **13 周交付对照表（课表要求 / 实现位置 / 验收证据 / 状态 + 每周证据索引）** → `docs/delivery_matrix.md`
+- **多源证据交互上下文（第 11 周：三层对照 · 已知事实与追问 · 冲突规则 · 规则版本留档；ctx-3 增量：时间口径 · R9 模型推断单列 · R10 待确认回答）** → `docs/evidence_context_week11.md`
 - **让用户纠错影响后续提醒（第 12 周：显式偏好 · 五种反馈 · 配置回退 · 前后对照）** → `docs/user_feedback_week12.md`
+- **第 13 周运行位置清单、本地/联网能力表与断网验收记录（必须本地可用的交互 · 目标端推理缺口如实标注）** → `docs/runtime_capabilities_week13.md`
 - **第 9–12 周工作台账（分支 · 提交清单 · 验证条数 · 已知限制 · 待决事项）** → `docs/weeks9_to_12_work_log.md`
 - **崩溃修复、上传修复等工作记录** → `docs/`

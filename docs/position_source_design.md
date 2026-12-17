@@ -3,6 +3,18 @@
 > 本版按「只要室内外 + 大概在哪」收敛。v1 曾评估二维码地标、BLE 信标、WiFi 指纹、
 > 云端 API、GPS 五条路线，**本版全部排除**，理由集中在第七节，被排除的内容不再实现。
 > 旧版本文档里的「位置断言融合」章节作废，以本文档为准。
+>
+> **更新（2026-12-16，第 13 周收尾）**：补传数据的时间口径已落地 ——
+> `server/main.py:301` `CLOCK_SKEW_TOL_S`（`SENSOR_CLOCK_SKEW_TOL_S`，默认 5 s）、
+> `:304` `_observation_clock`、`:319` `_observation_time`、`:324` `_obs_time_sql`：
+> 传感器时钟可信且不超前时按**原观测时间**解释（`observed_at`、`time_basis=device`），
+> 未对时/超前/非法回退到接收时刻（`time_basis=received`），对外证据带
+> `observed_at / time_basis / time_basis_cn`；迁移前的老观测时间口径不明确，
+> **老 network 观测不参与 `position` 派生**（只认新口径的观测）。
+> 计数更新：`test_sources.py` 32 → **33 项**（新增时间口径用例），`test_context.py`
+> 18 → **21 项**（ctx-3：R1–R10），`test_agent.py` 25 → **26 项**，`e2e_ui_check.py`
+> 240 → **254 项**。运行位置与断网验收见 `docs/runtime_capabilities_week13.md`，
+> 13 周交付对照见 `docs/delivery_matrix.md`。
 
 ---
 
@@ -117,6 +129,10 @@ cJSON_AddStringToObject(m, "bssid", bssid_str);   /* 小写、冒号分隔 */
 
 不新增任务、不新增扫描、不动采样与上传节拍。未连接时不写该字段。
 
+> **落地（P1，2026-12-16）**：已加在 `main/main.c:6501` 的 `obs_report_network()` 内
+> （仅 `esp_wifi_sta_get_ap_info()` 成功分支写 `bssid`）。本机只做编译验证，RSSI 抖动
+> 与真实 AP 登记需上板后再写结论（见第十节）。
+
 ### 5.2 服务端：查表得区域
 
 ```
@@ -196,6 +212,11 @@ CREATE TABLE IF NOT EXISTS ap_locations (
 - 卡片 class 直接复用 `state` 值，只需补 `.src-card.no_fix` / `.src-chip.no_fix` 两条 CSS；
 - `app.js` 计数映射表补一项 `no_fix: '无解'`；
 - 「视觉」分区已有的「室内/室外 + 置信度」保留，作为位置卡片的补充标签。
+- 观测流水（`renderObsHistory`）按 `outcome` 区分 成功 / 失败 / 无解（无解行 `ok` 也是 0，
+  只看 `ok` 会误显示成「失败」）；派生行在说明后标「（服务端派生）」。
+- 源卡片最近一条观测按 `origin` 标「板端观测」或「服务端派生」，不把服务端结论冒充板端证据。
+- 「多源状态」页新增「位置源 AP 登记」卡片（`#positionCard`）：当前 AP（BSSID / RSSI /
+  是否已登记 / 提示）、登记/更新表单（BSSID、区域名、备注）、已登记表（可注销）。
 
 ---
 
@@ -229,7 +250,7 @@ CREATE TABLE IF NOT EXISTS ap_locations (
 |---|---|---|
 | `observations` | `+ outcome TEXT`（ok/fail/no_fix） | ✅ P0 已落地 |
 | `observations` | `+ origin TEXT DEFAULT 'device'`（device / server_derived） | ✅ P0 已落地 |
-| `ap_locations` | **新建**，BSSID → 区域名 | ⏳ P1 |
+| `ap_locations` | **新建**，BSSID → 区域名 | ✅ P1 已落地 |
 
 只加两列、一张表。**不引入断言表**，是因为它解决的是「多源冲突」问题，而本版位置
 只有一个来源 —— 为了架构好看而预留一张空表，是负债不是资产。
@@ -255,6 +276,20 @@ CREATE TABLE IF NOT EXISTS ap_locations (
 `ok=0 AND COALESCE(outcome,'')<>'no_fix'` —— 漏了这一步，「一次无解」会同时被算成
 一次失败并把 `fail_t` 顶到最新，判据立刻从橙色工况跳成红色故障。
 
+### 8.2 P1 落地记录（2026-12-16）
+
+| 位置 | 改了什么 |
+|---|---|
+| `main/main.c` | `obs_report_network()`（~6501）在 `esp_wifi_sta_get_ap_info()` 成功分支加 `bssid`（小写冒号分隔）；不新增扫描/任务/节拍。已编译验证（`build_idf.bat` `BUILD_EXIT=0`），待上板 |
+| `main.py` `init_db` | 新建 `ap_locations(bssid PK, label, note, updated_at, updated_by)` |
+| `main.py` 位置助手 | `_normalize_bssid()`（大写/短横/12 位无分隔归一化；全零与非法返回 None）、`_derive_position_observation()`（命中 → ok/区域名；未命中 → no_fix/「该 AP 未登记位置」；`origin=server_derived`）、`_position_current_ap()`（读最近 network 观测的 bssid/rssi，老固件无 bssid 时如实提示）、`_recompute_position_for_bssid()`（登记/注销后对 180 s 内仍连在该 AP 的设备立刻重算）、`_position_register_auth()`（复用 `capture_service` 的 open/token 与角色判定，action=`position.register`） |
+| `main.py` `post_observation` | network 成功且带合法 bssid → 当场派生 position 观测；响应新增 `position_observation` / `position_state`。无 bssid 或 network 失败不派生 |
+| `main.py` 登记路由 | `GET /api/v1/position/ap-locations[?device_id=…]`（登记表 + `current`/`current_hint` + `position_state`）、`POST /api/v1/position/ap-locations`（upsert；400 校验：非法/全零 bssid、空 label、超长）、`DELETE /api/v1/position/ap-locations/{bssid}`（不存在 404；注销后在线设备立刻变 no_fix）。读接口不要 token，写接口 token 模式 无 token 401 / viewer 403 / operator 200 |
+| `static/` | 「多源状态」页新增 `#positionCard`（当前 AP、登记表单、已登记表 + 注销、「填入当前 AP」）；`renderObsHistory` 按 `outcome` 显示 成功/无解/失败 并标「服务端派生」；`renderSources` 最近观测标「板端观测 / 服务端派生」 |
+| `test_sources.py` | 25 项 → **32 项**：登记校验/归一化/upsert、派生 ok/no_fix、无 bssid 与 network 失败不派生、登记/注销立刻重算、`/context` L1 origin + R8、鉴权 401/403/200 |
+| `e2e_ui_check.py` | 231 → **240 项**：位置登记卡片空态、老固件 bssid 提示、登记、派生 ok 卡片变绿、当前 AP / 表格行 / 派生流水 / 无解 chip |
+| `test_agent.py` | 位置/坐标问法 4 例：未尝试 / ok（区域名 + 无经纬度）/ no_fix（不是故障）/ 过期均不生成坐标（正则断言）；共 25 项 |
+
 ---
 
 ## 九、阶段与验收
@@ -262,11 +297,12 @@ CREATE TABLE IF NOT EXISTS ap_locations (
 | 阶段 | 内容 | 依赖 | 用时 | 状态 |
 |---|---|---|---|---|
 | **P0** | `outcome` 列 + 五态 + `position` 源骨架 + 演示脚本 | 无，纯服务端 | 0.5–1 天 | ✅ **已完成** |
-| **P1** | 固件 `bssid` 字段 + `ap_locations` + 登记接口与页面 | 板子（核 RSSI） | 1 天 | ⏳ 待做 |
+| **P1** | 固件 `bssid` 字段 + `ap_locations` + 登记接口与页面 | 板子（核 RSSI） | 1 天 | ✅ 代码/服务端/页面/测试已落地（2026-12-16）；⏳ 固件待上板核 RSSI |
 | **P2** | 第 7 张卡 + 五态计数条 + note 三段式文案 | 无 | 0.5 天 | ✅ **随 P0 一并完成** |
 | P3（可选） | 步数 + 位置交叉校验 | 板子（标定 K） | 1 天 | — |
 
-P0 + P2 不需要硬件就能验收；P1 需要板子上板核一次 RSSI 抖动幅度。
+P0 + P2 不需要硬件就能验收；P1 的服务端/页面/测试不依赖硬件，只有固件 `bssid`
+字段与 RSSI 抖动幅度需要上板核一次（见第十节第 3 条）。
 
 ### 9.1 五态用例（`test_sources.py` 必须逐条断言）
 
@@ -284,10 +320,12 @@ P0 + P2 不需要硬件就能验收；P1 需要板子上板核一次 RSSI 抖动
 ### 9.2 验收命令
 
 ```bash
-python server/test_sources.py       # 25 项：五态互斥 + no_fix 保鲜期 + position 源
-python server/test_context.py       # 18 项：派生状态可反查 + R8 规则
+python server/test_sources.py       # 33 项：五态互斥 + no_fix 保鲜期 + position 派生 / AP 登记 / 鉴权 + 补传时间口径
+python server/test_context.py       # 21 项：派生状态可反查 + R8 规则（ctx-3 含 R9/R10）
+python server/test_agent.py         # 26 项：含位置/坐标问法 4 例（五态如实作答、不生成坐标）
 python server/e2e_server_check.py   # 真实 HTTP 回归
-python server/e2e_ui_check.py       # 231 项：第 7 张卡 + 橙色 + 三段式文案
+python server/e2e_ui_check.py       # 254 项：第 7 张卡 + 橙色 + 三段式文案 + 位置登记卡片
+python server/e2e_offline_check.py  # 离线 / 本地可用自检（第 13 周）
 ```
 
 ### 9.3 无板演示
@@ -309,6 +347,7 @@ python server/demo_position.py --state stale --db server/data/upload.db   # 陈�
 
 1. **单 AP 只能到楼层级**：要房间级，现场必须一房一 AP；落地前先扫一遍现场。
 2. **需要人工登记**：没有可导入的 AP 坐标库；未登记即 `no_fix`，属设计而非缺陷。
-3. **固件改动仅编译验证**：`bssid` 字段与 RSSI 抖动幅度需上板实测后再写结论。
+3. **固件改动仅编译验证**：`main/main.c:6501` 已加 `bssid`，但本机未烧录上板；
+   RSSI 抖动幅度与真实 AP 的登记/漫游切换需上板实测后再写结论。
 4. **定位不作权限依据**：BSSID 可克隆，位置只作提示，`capture_service` 的权限判定与位置解耦。
 5. **室内外来自视觉**：`scene_acc=0.8113`，会被遮挡/弱光影响；它只作标签，不参与判据。

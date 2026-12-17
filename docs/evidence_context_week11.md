@@ -12,6 +12,31 @@
 > `server/static/*`（第 10 个分区「交互上下文」）、`server/test_context.py`
 > （18 项自测，不需要 torch）、`server/e2e_ui_check.py`（第 21 组，28 条 UI 断言）。
 
+> **更新（2026-12-16，ctx-3 / 第 13 周）**：规则集已由 R1–R6（ctx-1）/ R1–R7（ctx-2）
+> 扩为 **R1–R10（`CONTEXT_RULE_VERSION="ctx-3"`，`server/main.py:610`/`:635`）**：
+>
+> - **R3 时间口径**：板端 `ts_ms` 可信（达到 `EPOCH_SANE_MS`）且不超前时按**原观测时间**解释
+>   （`observed_at` / `time_basis=device`；补传回看当时），未对时或超前时回退服务端接收时刻
+>   （`time_basis=received`，容差 `SENSOR_CLOCK_SKEW_TOL_S` 默认 5 s）；L1 原始明细新增
+>   `observed_at` / `time_basis` / `time_basis_cn` / `evidence_type`（观测 / 模型推断）。
+> - **R9 模型推断不是观测**：`vision_results` 以 `origin=model_inference`、
+>   `is_model_inference=true`、`evidence_type=model_inference` 单列（文本写明「模型推断，
+>   不是观测事实，不解释为危险」）；已知事实里以 `inference#vision_results#…` 单独列出。
+> - **R10 待确认回答短期有效**：`context_answers` 表 + TTL `SENSOR_CONTEXT_ANSWER_TTL_S`
+>   （默认 600 s）+ `POST /api/v1/context/pending/answer`（未知 404、不可回答 409
+>   `NOT_ANSWERABLE`）+ `clarified` 段 + reply「已澄清（用户回答，短期有效）：」；
+>   回答只作短期澄清事实，不改底层源状态，过 TTL 后该项重新回到待确认。
+> - 测试计数：`test_context.py` 18 → **21 项**；`e2e_ui_check.py` 172 → **254 项**
+>   （含规则条 R1–R10、模型推断徽标、原始明细类型/时间口径列、待确认回答 → 已澄清闭环）。
+> - 第 13 周补充：视觉推理运行在近端边缘主机，`/api/v1/vision/status` 固定标
+>   `runtime_location=near_edge_host_pc`、`target_device_inference=false`、
+>   `acceptance_note=近端边缘验证，目标设备验收待补`；Agent `query_context` 的
+>   `_position_answer` 按 position 五态如实作答、绝不生成坐标。详见
+>   [`runtime_capabilities_week13.md`](runtime_capabilities_week13.md)。
+>
+> 下文保留第 11 周原始记录（六条规则 / ctx-1 口径为历史原文）；现行口径以本更新块与
+> `server/main.py:610`/`:635` 为准。
+
 ---
 
 ## 一、结论先行
@@ -282,8 +307,14 @@ python server/main.py
 4. **`clock#trust` 是统计口径**，说的是「N/M 条证据带合理 epoch」，不是「板子现在
    对时了」。对时状态本身仍以较晚的 `clock` 观测为准（C3 的处置建议里写了）。
 5. **`/context` 不做全设备聚合**，`device_id` 必填，理由同 `/sources`。
-6. **待确认的 `options` 只是候选话术**，本周还没接上「点一下就改后续行为」的闭环 ——
-   那正是第 12 周「让用户纠错影响后续提醒」要做的事。
+6. **待确认的 `options` 是候选话术**；第 11/13 周（R10）已接上「可回答项点选 → 提交短期
+   澄清（`POST /api/v1/context/pending/answer`，TTL 默认 600 s）→ 进 `clarified` / `reply`」，
+   但回答只作短期澄清、不改底层源状态；「点一下就改后续提醒」的反馈闭环走第 12 周
+   `/api/v1/reminders/*`（见 `user_feedback_week12.md`）。
+
+> **更新注记（2026-12-16）**：上文第 1 条「六条判据」现为 R1–R10（ctx-3）；第 2 条「六源查询」
+> 现为七源；第 6 条已由 R10 接上短期澄清闭环。测试计数以更新块为准（`test_context.py` 21 项，
+> `e2e_ui_check.py` 254 项）。
 
 ---
 

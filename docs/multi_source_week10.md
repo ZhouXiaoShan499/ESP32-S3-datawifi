@@ -12,6 +12,22 @@
 > `server/static/*`（第 9 个分区「多源状态」）、`server/test_sources.py`（18 项自测，
 > 不需要 torch）、`server/e2e_ui_check.py`（四态卡片与观测流水的 UI 断言）。
 
+> **更新（P0/P1，2026-12-16）**：本文档描述的「六源四态」已扩展为**七源五态**
+> （新增 `position` 源与 `no_fix` 橙态），并落地了 AP BSSID → 区域名的位置派生、
+> `ap_locations` 登记表与页面登记卡片、Agent 位置应答。本文保留第 10 周原始设计作为
+> 上下文；现行口径（五态判据、无解保鲜期、位置派生与登记、测试计数）以
+> [`position_source_design.md`](position_source_design.md) 为准。
+
+> **更新（时间口径，2026-12-16）**：补传 / 延迟到达的数据**按原观测时间解释**——
+> `ts_ms` 可信（达到 `EPOCH_SANE_MS`）且不超前服务端接收时刻时，状态与上下文窗口以
+> `ts_ms` 为准（`observed_at` / `time_basis=device`）；未对时（1970 基准）或超前时回退
+> 服务端接收时刻（`time_basis=received`，容差 `SENSOR_CLOCK_SKEW_TOL_S` 默认 5 s）。
+> 实现见 `server/main.py:301`（`CLOCK_SKEW_TOL_S`）、`:304`（`_observation_clock`）、
+> `:319`（`_observation_time`）、`:324`（`_obs_time_sql`）；`GET /api/v1/context` 的 L1
+> 原始明细带 `observed_at` / `time_basis` / `time_basis_cn`。**旧 network 观测（无
+> `bssid`）不派生位置**。测试计数：`test_sources.py` 由 18 → **33 项**（含五态/无解保鲜期/
+> 位置派生/时间口径）；`e2e_ui_check.py` 由 144 → **254 项**。
+
 ---
 
 ## 一、结论先行
