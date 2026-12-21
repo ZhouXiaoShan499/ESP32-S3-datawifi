@@ -106,6 +106,9 @@ except ImportError:                      # 以 server.main 包布局导入时
 # ---------------------------------------------------------------------------
 HOST = os.environ.get("SENSOR_HOST", "0.0.0.0")
 PORT = int(os.environ.get("SENSOR_PORT", "8000"))
+# 第 15/17/18 周：版本冻结标识（/api/v1/versions 与 release_candidate 文档共用）。
+SERVER_VERSION = "v1.0.0-rc1"
+FW_EXPECTED_VERSION = "week18-rc1"
 
 # 可选上传鉴权：为空则不做校验（仅局域网联调）；非空则要求 Bearer Token
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "").strip()
@@ -162,7 +165,7 @@ TASK_DEFAULT_COUNT = 100
 TASK_DEFAULT_TIMEOUT_S = 60
 TASK_MIN_RATE_HZ, TASK_MAX_RATE_HZ = 10, 200
 TASK_MIN_TIMEOUT_S, TASK_MAX_TIMEOUT_S = 5, 600
-TASK_TERMINAL_STATES = ("completed", "failed", "timeout")
+TASK_TERMINAL_STATES = ("completed", "failed", "timeout", "cancelled")
 TASK_STATUS_CN = {
     "submitted": "已提交",
     "dispatched": "已下发",
@@ -170,6 +173,7 @@ TASK_STATUS_CN = {
     "completed": "完成",
     "failed": "失败",
     "timeout": "超时",
+    "cancelled": "已取消",
 }
 # 任务类型 kind（Web 三个按钮共用同一套任务链路与状态机）：
 #   capture = 按需采集一批数据（「采集一次最新数据」），靠带 request_id 的上传收尾；
@@ -419,12 +423,14 @@ def _parse_msg_id(raw):
     return True, value
 
 
-def _backfill_meta(ts_ms, received_at):
-    """补传元数据：原观测时间 / 时间依据 / 接收时间 / 补传延迟 / 是否补传。
+def _backfill_meta(ts_ms, received_at, late_for_task=False):
+    """补传元数据：原观测时间 / 时间依据 / 接收时间 / 补传延迟 / 是否补传 / 是否迟到。
 
     与 _observation_clock 同一口径：ts_ms 可信且不超前时按原观测时间，
     否则按接收时刻（time_basis='server'，此时 backfill_s 无意义 = None）。
     backfill_s 只在 time_basis='device' 时给出；大于 BACKFILL_FLAG_S 才标补传。
+    late_for_task：第 15 周口径 —— 数据虽已入库，但所属任务在到达前已是终态
+    （timeout/cancelled/failed），只作历史留档、不回改任务状态。
     """
     origin_at, basis = _observation_clock(ts_ms, received_at)
     recv = float(received_at) if received_at is not None else None
@@ -441,6 +447,7 @@ def _backfill_meta(ts_ms, received_at):
         "received_at_str": _fmt_time(recv),
         "backfill_s": delay,
         "backfilled": bool(delay is not None and delay > BACKFILL_FLAG_S),
+        "late_for_task": bool(late_for_task),
     }
 
 # 摄像头实时直播（板端长按 Button A 开启）：
@@ -864,7 +871,7 @@ _initialized = False
 # _table_columns() 的白名单（见该函数 docstring）。
 _SQL_TABLES = ("uploads", "samples", "tasks", "device_control", "photos", "events",
                "voice_notes", "vision_results", "vision_feedback", "observations",
-               "sync_reports", "link_injections")
+               "sync_reports", "link_injections", "task_receipts")
 
 
 # ---------------------------------------------------------------------------
@@ -1139,6 +1146,81 @@ def _migrate_sync_columns(conn):
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_reports_msg_uq"
         " ON sync_reports (device_id, msg_id) WHERE msg_id IS NOT NULL"
+    )
+
+
+def _migrate_week15_columns(conn):
+    """第 15 周：迟到任务标记 / 语音 msg_id 与原观测时间 / 同步报告固件版本 / 回执审计。
+
+    late_for_task：数据入库时所属任务已是终态（timeout/cancelled/failed）——
+    只作历史留档，不回改任务状态。默认 0，历史行保持 0。
+    voice_notes.msg_id：与 uploads/photos/observations 同一套 (device_id, msg_id)
+    幂等；ts_ms 是板端录音时刻、received_at 是服务端入库时刻，语音新鲜度按原观测
+    时间口径（_obs_time_sql）计算。历史行 received_at 回填为 created_at。
+    sync_reports.spool_available / fw_version / fw_build：板端 outbox 是否可用与
+    固件版本自报（验收版本冻结用）。
+    task_receipts：只追加的任务回执审计（applied/ack/fail/cancel 与 410 拒绝原因）。
+    """
+    for table in ("uploads", "photos", "observations"):
+        cols = _table_columns(conn, table)
+        if "late_for_task" not in cols:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN late_for_task INTEGER NOT NULL DEFAULT 0"
+            )
+    cols = _table_columns(conn, "voice_notes")
+    if "msg_id" not in cols:
+        conn.execute("ALTER TABLE voice_notes ADD COLUMN msg_id TEXT")
+    if "ts_ms" not in cols:
+        conn.execute("ALTER TABLE voice_notes ADD COLUMN ts_ms INTEGER")
+    if "received_at" not in cols:
+        conn.execute("ALTER TABLE voice_notes ADD COLUMN received_at REAL")
+    conn.execute(
+        "UPDATE voice_notes SET received_at=created_at WHERE received_at IS NULL"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_notes_msg_uq"
+        " ON voice_notes (device_id, msg_id) WHERE msg_id IS NOT NULL"
+    )
+    cols = _table_columns(conn, "sync_reports")
+    if "spool_available" not in cols:
+        conn.execute("ALTER TABLE sync_reports ADD COLUMN spool_available INTEGER")
+    if "fw_version" not in cols:
+        conn.execute("ALTER TABLE sync_reports ADD COLUMN fw_version TEXT")
+    if "fw_build" not in cols:
+        conn.execute("ALTER TABLE sync_reports ADD COLUMN fw_build TEXT")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS task_receipts ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " request_id TEXT,"
+        " device_id TEXT,"
+        " action TEXT NOT NULL,"
+        " ok INTEGER NOT NULL,"
+        " status_code INTEGER,"
+        " code TEXT,"
+        " detail TEXT,"
+        " applied_at_ms INTEGER,"
+        " received_at REAL NOT NULL,"
+        " ip TEXT,"
+        " source TEXT NOT NULL DEFAULT 'device'"
+        ")"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_receipts_request"
+        " ON task_receipts (request_id, received_at)"
+    )
+
+
+def _audit_task_receipt(conn, request_id, device_id, action, ok, status_code,
+                        code, detail=None, applied_at_ms=None, received_at=None,
+                        ip=None, source="device"):
+    """追加一条任务回执审计（调用方负责 commit）。"""
+    conn.execute(
+        "INSERT INTO task_receipts (request_id, device_id, action, ok, status_code,"
+        " code, detail, applied_at_ms, received_at, ip, source)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (request_id, device_id, action, 1 if ok else 0, status_code, code,
+         detail, applied_at_ms, time.time() if received_at is None else received_at,
+         ip, source),
     )
 
 
@@ -1542,6 +1624,7 @@ def init_db():
             _migrate_photos_index(conn)
             _migrate_observations_columns(conn)
             _migrate_sync_columns(conn)
+            _migrate_week15_columns(conn)
             # 第 7 周权限/审计：采集会话 + 只追加流水；首次启动回填历史 camera 任务。
             capture_svc.ensure_schema(conn)
             capture_svc.backfill(conn)
@@ -1946,6 +2029,9 @@ def store_upload(data, ip=None):
         # 后一个 INSERT 撞上 uploads 的 request_id 部分唯一索引 → IntegrityError
         # → 500，而契约要求幂等返回 200/201。
         conn.execute("BEGIN IMMEDIATE")
+        # 先把过期未终态任务惰性判 timeout：否则「任务其实已过有效期、但还没人
+        # 查过它」时，迟到上传会把它错误地置成 completed（第 15 周）。
+        _expire_stale_tasks(conn, data["device_id"])
         if request_id:
             row = conn.execute(
                 "SELECT id FROM uploads WHERE request_id=?", (request_id,)
@@ -1964,6 +2050,17 @@ def store_upload(data, ip=None):
                 conn.rollback()
                 return row["id"], True
 
+        # 第 15 周：任务已是终态（timeout/cancelled/failed）时仍接收数据作历史，
+        # 标 late_for_task=1，但不回改任务状态（已完成/已取消/已超时的结论不被迟到
+        # 数据翻案；由 /tasks/{id}/cancel 与超时判定负责终态语义）。
+        late = False
+        if request_id:
+            trow = conn.execute(
+                "SELECT status FROM tasks WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if trow is not None and trow["status"] in TASK_TERMINAL_STATES:
+                late = True
+
         samples = data["samples"]
         payload_json = json.dumps(
             {
@@ -1980,8 +2077,8 @@ def store_upload(data, ip=None):
         )
         cur = conn.execute(
             "INSERT INTO uploads (device_id, source, unit, ts_ms, received_at,"
-            " sample_count, ip, payload, request_id, msg_id, trigger)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " sample_count, ip, payload, request_id, msg_id, trigger, late_for_task)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data["device_id"],
                 data["source"],
@@ -1994,6 +2091,7 @@ def store_upload(data, ip=None):
                 request_id,
                 msg_id,
                 trigger,
+                1 if late else 0,
             ),
         )
         upload_id = cur.lastrowid
@@ -2006,12 +2104,13 @@ def store_upload(data, ip=None):
                 for s in samples
             ],
         )
-        if request_id:
+        if request_id and not late:
             # 任务收尾与数据入库放在同一事务：要么都成功，要么都不写，
             # 不会出现「任务已完成但没有数据」或反之。
             conn.execute(
                 "UPDATE tasks SET status='completed', completed_at=?,"
-                " upload_id=?, error=NULL WHERE request_id=?",
+                " upload_id=?, error=NULL WHERE request_id=?"
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (time.time(), upload_id, request_id),
             )
         conn.commit()
@@ -2075,8 +2174,9 @@ def _photo_view(row, capture=None):
                               if photo.get("purged_at") else None)
     photo["origin"] = photo.get("origin") or PHOTO_ORIGIN_DEVICE
     photo["origin_cn"] = PHOTO_ORIGIN_CN.get(photo["origin"], photo["origin"])
-    # 第 14 周：补传元数据（原拍摄时间 / 接收时间 / 补传延迟 / 是否补传）。
-    photo.update(_backfill_meta(photo.get("ts_ms"), photo.get("received_at")))
+    # 第 14 周：补传元数据（原拍摄时间 / 接收时间 / 补传延迟 / 是否补传 / 是否迟到）。
+    photo.update(_backfill_meta(photo.get("ts_ms"), photo.get("received_at"),
+                                late_for_task=bool(photo.get("late_for_task"))))
     digest = photo.get("sha256")
     photo["sha256"] = digest
     photo["sha256_short"] = (digest[:12] + "…") if digest else None
@@ -2518,6 +2618,8 @@ def _store_photo_row(data):
         # 同 store_upload：把「查重 → 写行 → 落盘」放进同一把写锁，避免并发的
         # 同 request_id 上传各自通过 SELECT 后撞唯一索引（→ 500 + 可能多一张图）。
         conn.execute("BEGIN IMMEDIATE")
+        # 同 store_upload：迟到照片到达前先把已过期任务判 timeout，再决定 late。
+        _expire_stale_tasks(conn, data["device_id"])
         if request_id:
             row = conn.execute(
                 "SELECT id FROM photos WHERE request_id=? AND purged_at IS NULL"
@@ -2544,20 +2646,26 @@ def _store_photo_row(data):
         # 板端不需要理解「origin / retention_days」这些展示层概念。
         # 没有任务号 = 设备直传（调试上传），来源记为 device，保留期跟随全局策略。
         origin, retention_days = PHOTO_ORIGIN_DEVICE, None
+        late = False
         if request_id:
             trow = conn.execute(
-                "SELECT origin, retention_days FROM tasks WHERE request_id=?",
+                "SELECT origin, retention_days, status FROM tasks WHERE request_id=?",
                 (request_id,),
             ).fetchone()
             if trow is not None:
                 origin = trow["origin"] or PHOTO_ORIGIN_WEB
                 retention_days = trow["retention_days"]
+                # 第 15 周：任务已是终态时照片仍入库作历史，标 late_for_task=1，
+                # 不回改任务状态；回执顶层带 late:true。
+                if trow["status"] in TASK_TERMINAL_STATES:
+                    late = True
         expires_at = (received_at + float(retention_days) * 86400.0
                       if retention_days else None)
         cur = conn.execute(
             "INSERT INTO photos (device_id, request_id, msg_id, ts_ms, received_at,"
-            " bytes, width, height, ip, path, note, origin, sha256, expires_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " bytes, width, height, ip, path, note, origin, sha256, expires_at,"
+            " late_for_task)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data["device_id"],
                 request_id,
@@ -2573,6 +2681,7 @@ def _store_photo_row(data):
                 origin,
                 digest,
                 expires_at,
+                1 if late else 0,
             ),
         )
         photo_id = cur.lastrowid
@@ -2585,20 +2694,21 @@ def _store_photo_row(data):
         os.replace(tmp_path, abs_path)
         conn.execute("UPDATE photos SET path=? WHERE id=?", (rel_path, photo_id))
 
-        if request_id:
+        if request_id and not late:
             # 任务收尾与图片入库同一事务：要么都成功，要么都不写，
             # 不会出现「任务已完成但没有照片」或反之（与 store_upload 相同）。
             conn.execute(
                 "UPDATE tasks SET status='completed', completed_at=?, error=NULL"
-                " WHERE request_id=?",
+                " WHERE request_id=?"
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (received_at, request_id),
             )
         # 第 7 周：先把 photo_id 写进 capture_sessions，再 commit；
         # 这样随后 store_photo() 里的视觉推理 mark_quality() 才能按 photo_id 找到会话。
         clock_synced = bool(data["ts_ms"] and data["ts_ms"] >= EPOCH_SANE_MS)
         capture_svc.mark_photo_uploaded(
-            conn, request_id, data["device_id"], photo_id, data["ts_ms"],
-            clock_synced, now=received_at, ip=data.get("ip"))
+            conn, None if late else request_id, data["device_id"], photo_id,
+            data["ts_ms"], clock_synced, now=received_at, ip=data.get("ip"))
         conn.commit()
         return photo_id, False
     except sqlite3.IntegrityError:
@@ -2759,14 +2869,14 @@ def _expire_stale_tasks(conn, device_id=None):
     now = time.time()
     sql = ("UPDATE tasks SET status='timeout', completed_at=?,"
            " error=COALESCE(error, 'expired before device upload')"
-           " WHERE status NOT IN ('completed','failed','timeout') AND expires_at < ?")
+           " WHERE status NOT IN ('completed','failed','timeout','cancelled') AND expires_at < ?")
     args = [now, now]
     if device_id:
         sql += " AND device_id = ?"
         args.append(device_id)
     expired = conn.execute(
         "SELECT request_id FROM tasks"
-        " WHERE status NOT IN ('completed','failed','timeout') AND expires_at < ?"
+        " WHERE status NOT IN ('completed','failed','timeout','cancelled') AND expires_at < ?"
         + (" AND device_id=?" if device_id else ""),
         ([now] + ([device_id] if device_id else [])),
     ).fetchall()
@@ -2793,6 +2903,13 @@ def _expire_stale_events(conn, device_id=None):
     return conn.execute(sql, args).rowcount
 
 
+def _event_late_flag(device_ts_ms, created_at):
+    """板端触发时刻可信且补传到达时已超过事件 TTL → 记 late_for_task。"""
+    bf = _backfill_meta(device_ts_ms, created_at)
+    return bool(bf["backfilled"] and bf["origin_at"] is not None
+                and bf["origin_at"] + EVENT_DEFAULT_TTL_S < created_at)
+
+
 def _event_view(row):
     """events 行 → 对外结构（附中文状态、剩余 TTL 与各时刻字符串）。"""
     ev = dict(row)
@@ -2803,6 +2920,11 @@ def _event_view(row):
     for key in ("created_at", "responded_at", "closed_at", "expires_at"):
         ev[f"{key}_str"] = _fmt_time(ev.get(key))
     ev["ttl_left_s"] = round(ev["expires_at"] - time.time(), 1)
+    # 第 14/15 周：事件也带统一补传元数据（原触发时刻 device_ts_ms vs 接收 created_at）。
+    # late_for_task：补传到达时原触发时刻已超过事件有效期（TTL），只作历史提醒。
+    ev.update(_backfill_meta(
+        ev.get("device_ts_ms"), ev.get("created_at"),
+        late_for_task=_event_late_flag(ev.get("device_ts_ms"), ev.get("created_at"))))
     # 第 9 周：视觉询问与板端按键事件共用这张表，页面靠这两个字段区分话术与按钮
     ev["kind_cn"] = EVENT_KIND_CN.get(ev.get("kind"), ev.get("kind"))
     ev["is_vision"] = str(ev.get("kind") or "").startswith(VISION_INQUIRY_PREFIX)
@@ -3032,6 +3154,23 @@ def validate_sync_report(payload):
     # 同一 msg_id 可能同时用来标记「outbox 非周期消息」；sync/report 的幂等
     # 只按 sync_reports 自己那张表的一对 (device_id, msg_id) 判断，不跨表。
 
+    # 第 15 周：板端待发队列是否可用（存储挂载失败时不可用）与固件版本自报。
+    spool_available = payload.get("spool_available")
+    if spool_available is not None:
+        if isinstance(spool_available, bool):
+            spool_available = 1 if spool_available else 0
+        elif not (isinstance(spool_available, int) and spool_available in (0, 1)):
+            return False, "invalid 'spool_available' (expect a boolean or 0/1)"
+    fw_fields = {}
+    for name in ("fw_version", "fw_build"):
+        raw = payload.get(name)
+        if raw is None or raw == "":
+            fw_fields[name] = None
+            continue
+        if not isinstance(raw, str):
+            return False, f"'{name}' must be a string"
+        fw_fields[name] = raw.strip()[:64] or None
+
     return True, {
         "device_id": device_id,
         "event": event,
@@ -3047,6 +3186,9 @@ def validate_sync_report(payload):
         "detail": detail,
         "ts_ms": ts_ms,
         "msg_id": msg_id,
+        "spool_available": spool_available,
+        "fw_version": fw_fields["fw_version"],
+        "fw_build": fw_fields["fw_build"],
     }
 
 
@@ -3164,15 +3306,9 @@ def _check_task_match(request_id, data):
                          "error": f"unknown request_id: {request_id}"},
             )
         task = dict(row)
-        if (task.get("status") == "failed" and
-                task.get("error") == "cancelled by user"):
-            conn.rollback()
-            return JSONResponse(
-                status_code=409,
-                content={"code": "TASK_CANCELLED", "ok": False,
-                         "error": "task was cancelled by user",
-                         "request_id": request_id},
-            )
+        # 第 15 周：终态任务（timeout/cancelled/failed）的迟到上传不再 409 拒绝，
+        # 照常校验归属后由 store_upload 作为历史数据入库并标 late_for_task=1，
+        # 但不回改任务状态。
         # 控制任务（pause/resume）不产生观测数据，因此永远不应该收到带它 request_id
         # 的上传。板端若真这么干了，属于板端 bug，直接拒绝且不动任务状态。
         if task.get("kind") in TASK_CONTROL_KINDS:
@@ -3217,7 +3353,7 @@ def _check_task_match(request_id, data):
             now = time.time()
             conn.execute(
                 "UPDATE tasks SET status='failed', completed_at=?, error=?"
-                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
+                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (now, message, request_id),
             )
             capture_svc.mark_failed(conn, request_id, message, now)
@@ -3255,16 +3391,8 @@ def _check_photo_task_match(request_id, data):
             )
         task = dict(row)
         kind = task.get("kind") or TASK_KIND_CAPTURE
-        if (task.get("status") == "failed" and
-                task.get("error") == "cancelled by user"):
-            capture_svc.mark_failed(conn, request_id, "cancelled by user")
-            conn.commit()
-            return JSONResponse(
-                status_code=409,
-                content={"code": "TASK_CANCELLED", "ok": False,
-                         "error": "task was cancelled by user",
-                         "request_id": request_id},
-            )
+        # 第 15 周：已取消/已超时任务的迟到照片照常校验归属后作为历史入库
+        # （late_for_task=1），不再 409 拒绝，也不改任务状态。
         if kind != TASK_KIND_CAMERA:
             conn.rollback()
             return JSONResponse(
@@ -3285,7 +3413,7 @@ def _check_photo_task_match(request_id, data):
             now = time.time()
             conn.execute(
                 "UPDATE tasks SET status='failed', completed_at=?, error=?"
-                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
+                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (now, message, request_id),
             )
             capture_svc.mark_failed(conn, request_id, message, now)
@@ -3355,6 +3483,14 @@ async def upload(request: Request):
             content={"code": "DB_ERROR", "ok": False,
                      "error": f"store failed: {e}"},
         )
+    conn = _connect()
+    try:
+        lrow = conn.execute(
+            "SELECT late_for_task FROM uploads WHERE id=?", (upload_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    late = bool(lrow["late_for_task"]) if lrow is not None else False
     # 同一 request_id / msg_id 重复上传 → 200 + idempotent=True（没有重复写样本）
     return JSONResponse(
         status_code=200 if idempotent else 201,
@@ -3371,6 +3507,7 @@ async def upload(request: Request):
             "trigger": result["trigger"],
             "idempotent": idempotent,
             "clock_synced": clock_synced,
+            "late": late,
         },
     )
 
@@ -3446,11 +3583,14 @@ async def upload_photo(request: Request):
         conn.close()
 
     clock_synced = bool(result["ts_ms"] and result["ts_ms"] >= EPOCH_SANE_MS)
+    late = bool(row["late_for_task"]) if row is not None and "late_for_task" in row.keys() else False
     # 第 7 周：照片收口同时更新采集会话（权限/时间/板端拍摄时刻），并幂等处理重放。
+    # 第 15 周：迟到照片已在 store_photo 里按历史留档处理，这里不能再拿它的
+    # request_id 去补一条「completed」采集会话，否则取消/超时任务在审计里会假完成。
     conn = _connect()
     try:
         capture_svc.mark_photo_uploaded(
-            conn, request_id, result["device_id"], photo_id,
+            conn, None if late else request_id, result["device_id"], photo_id,
             result["ts_ms"], clock_synced, ip=result.get("ip"))
         conn.commit()
     finally:
@@ -3476,6 +3616,7 @@ async def upload_photo(request: Request):
             # 此时用 len(result["jpeg"]) 会让顶层 bytes / photo.bytes 互相矛盾。
             "bytes": row["bytes"] if row else len(result["jpeg"]),
             "idempotent": idempotent,
+            "late": late,
             "photo": _photo_view(row),
         },
     )
@@ -4564,7 +4705,7 @@ def create_camera_task(device_id, principal, *, timeout_s=None, source=None,
 
         existing = conn.execute(
             "SELECT * FROM tasks WHERE device_id=? AND source=? AND kind=?"
-            " AND status NOT IN ('completed','failed','timeout')"
+            " AND status NOT IN ('completed','failed','timeout','cancelled')"
             " ORDER BY created_at ASC LIMIT 1",
             (result["device_id"], result["source"], result["kind"]),
         ).fetchone()
@@ -5289,7 +5430,7 @@ async def create_task(request: Request):
         _expire_stale_tasks(conn, result["device_id"])
         existing = conn.execute(
             "SELECT * FROM tasks WHERE device_id=? AND source=? AND kind=?"
-            " AND status NOT IN ('completed','failed','timeout')"
+            " AND status NOT IN ('completed','failed','timeout','cancelled')"
             " ORDER BY created_at ASC LIMIT 1",
             (result["device_id"], result["source"], kind),
         ).fetchone()
@@ -5312,7 +5453,7 @@ async def create_task(request: Request):
                 "UPDATE tasks SET status='failed', completed_at=?,"
                 " error='superseded by newer control task'"
                 " WHERE device_id=? AND source=? AND kind=?"
-                " AND status NOT IN ('completed','failed','timeout')",
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (now, result["device_id"], result["source"], other),
             )
             superseded = cur.rowcount
@@ -5504,6 +5645,65 @@ def get_task(request_id: str):
                                  "capture": capture})
 
 
+@app.post("/api/v1/tasks/{request_id}/cancel")
+def cancel_task(request_id: str, request: Request):
+    """用户取消任务（第 15 周）：非终态 → cancelled 终态，幂等。
+
+    * 已 cancelled：200 + idempotent=true（不改时间戳）；
+    * 其他终态（completed/failed/timeout）：409 CONFLICT，不可回退；
+    * /api/v1/tasks/next 查询本身排除终态，取消后板端不会再领到该任务；
+    * 取消后若板端迟到上传/回执到达：数据作为历史入库并标 late_for_task=1，
+      任务状态保持 cancelled（见 store_upload / applied_task）。
+    """
+    conn = _connect()
+    try:
+        _expire_stale_tasks(conn)
+        now = time.time()
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE request_id=?", (request_id,)
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return JSONResponse(
+                status_code=404,
+                content={"code": "NOT_FOUND", "ok": False,
+                         "error": f"unknown request_id: {request_id}"},
+            )
+        status = row["status"]
+        if status == "cancelled":
+            conn.commit()
+            return JSONResponse(status_code=200, content={
+                "code": "OK", "ok": True, "cancelled": True,
+                "idempotent": True, "task": _task_view(row)})
+        if status in TASK_TERMINAL_STATES:
+            conn.commit()
+            return JSONResponse(status_code=409, content={
+                "code": "CONFLICT", "ok": False,
+                "error": f"task is already {status} and cannot be cancelled",
+                "task": _task_view(row)})
+        cur = conn.execute(
+            "UPDATE tasks SET status='cancelled', completed_at=?,"
+            " error='cancelled by user' WHERE request_id=?"
+            " AND status NOT IN ('completed','failed','timeout','cancelled')",
+            (now, request_id),
+        )
+        if cur.rowcount == 1:
+            capture_svc.mark_failed(conn, request_id, "cancelled by user", now)
+            _audit_task_receipt(
+                conn, request_id, row["device_id"], "cancel", True, 200, "OK",
+                detail="cancelled by user", received_at=now,
+                ip=request.client.host if request.client else None, source="web")
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE request_id=?", (request_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "cancelled": row["status"] == "cancelled",
+        "idempotent": cur.rowcount != 1, "task": _task_view(row)})
+
+
 @app.get("/api/v1/captures")
 def list_captures(request: Request):
     """采集权限/审计列表（第 7 周）：一次采集一行，含权限、时间和状态。"""
@@ -5584,10 +5784,18 @@ def ack_task(request_id: str, request: Request):
         )
         if cur.rowcount == 1:
             capture_svc.mark_acked(conn, request_id, now)
-        conn.commit()
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
         ).fetchone()
+        if row is not None:
+            # 旧回执保护（第 15 周）：已终态/已 ack 的任务不被迟到 ack 改写，只记审计。
+            _audit_task_receipt(
+                conn, request_id, row["device_id"], "ack",
+                cur.rowcount == 1, 200 if cur.rowcount == 1 else 409,
+                "OK" if cur.rowcount == 1 else "CONFLICT",
+                detail=f"task status {row['status']}", received_at=now,
+                ip=request.client.host if request.client else None)
+        conn.commit()
     finally:
         conn.close()
 
@@ -5637,15 +5845,24 @@ async def fail_task(request_id: str, request: Request):
         now = time.time()
         cur = conn.execute(
             "UPDATE tasks SET status='failed', completed_at=?, error=?"
-            " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
+            " WHERE request_id=? AND status NOT IN ('completed','failed','timeout','cancelled')",
             (now, reason, request_id),
         )
         if cur.rowcount == 1:
             capture_svc.mark_failed(conn, request_id, reason, now)
-        conn.commit()
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
         ).fetchone()
+        if row is not None:
+            # 终态不被迟到 fail 覆盖（第 15 周）：WHERE 已排除终态，这里记审计。
+            _audit_task_receipt(
+                conn, request_id, row["device_id"], "fail",
+                cur.rowcount == 1, 200 if cur.rowcount == 1 else 409,
+                "OK" if cur.rowcount == 1 else "CONFLICT",
+                detail=reason if cur.rowcount == 1 else f"task status {row['status']}",
+                received_at=now,
+                ip=request.client.host if request.client else None)
+        conn.commit()
     finally:
         conn.close()
 
@@ -5692,16 +5909,27 @@ async def applied_task(request_id: str, request: Request):
     if too_large is not None:
         return too_large
     reported_until_ms = None
+    applied_at_ms = None
     try:
         body = json.loads(body_raw.decode("utf-8"))
         if isinstance(body, dict):
             raw = body.get("paused_until_ms")
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
                 reported_until_ms = float(raw)
+            raw_at = body.get("applied_at_ms")
+            if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool):
+                applied_at_ms = int(raw_at)
     except Exception:
         reported_until_ms = None
+        applied_at_ms = None
 
     now = time.time()
+    # 板端自报「生效时刻」只有可信时钟才采信：像真实 epoch 且不超前于服务端接收时刻。
+    trusted_applied_ms = None
+    if (applied_at_ms is not None and applied_at_ms >= EPOCH_SANE_MS
+            and (applied_at_ms / 1000.0) <= now + CLOCK_SKEW_TOL_S):
+        trusted_applied_ms = int(applied_at_ms)
+    ip = request.client.host if request.client else None
     conn = _connect()
     try:
         _expire_stale_tasks(conn)
@@ -5728,11 +5956,82 @@ async def applied_task(request_id: str, request: Request):
                          "task": _task_view(row)},
             )
 
-        cur = conn.execute(
-            "UPDATE tasks SET status='completed', completed_at=?"
-            " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
-            (now, request_id),
-        )
+        # 第 15 周：已取消任务收到 applied → 410 TASK_CANCELLED，只记审计，
+        # 绝不改任务状态、绝不写 device_control（取消后的迟到回执不能把暂停/恢复
+        # 翻过来）。
+        if task["status"] == "cancelled":
+            _audit_task_receipt(
+                conn, request_id, task["device_id"], "applied", False, 410,
+                "TASK_CANCELLED", detail="applied after cancel; audit only",
+                applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
+            conn.commit()
+            return JSONResponse(
+                status_code=410,
+                content={
+                    "code": "TASK_CANCELLED", "ok": False,
+                    "error": "task was cancelled; applied receipt recorded for audit only",
+                    "audit": True, "late_receipt": False,
+                    "applied_at_ms": trusted_applied_ms,
+                    "task": _task_view(row),
+                },
+            )
+
+        # 已过期（惰性超时已置 timeout 或已过 expires_at）：只有板端可信时钟自报的
+        # applied_at_ms ≤ expires_at 才作为「迟到但确实在有效期内生效」接受并记
+        # late_receipt；否则 410 TASK_EXPIRED，仅审计，不碰 device_control。
+        expires_ms = float(task["expires_at"]) * 1000.0
+        expired_now = task["status"] == "timeout" or now > float(task["expires_at"])
+        late_receipt = False
+        if expired_now:
+            if trusted_applied_ms is not None and trusted_applied_ms <= expires_ms:
+                late_receipt = True
+            else:
+                _audit_task_receipt(
+                    conn, request_id, task["device_id"], "applied", False, 410,
+                    "TASK_EXPIRED",
+                    detail=("applied after expiry; audit only"
+                            if trusted_applied_ms is None
+                            else "applied_at_ms beyond expires_at; audit only"),
+                    applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
+                conn.commit()
+                return JSONResponse(
+                    status_code=410,
+                    content={
+                        "code": "TASK_EXPIRED", "ok": False,
+                        "error": ("task expired before applied receipt"
+                                  " (or applied_at_ms exceeds expires_at)"),
+                        "audit": True, "late_receipt": False,
+                        "applied_at_ms": trusted_applied_ms,
+                        "task": _task_view(row),
+                    },
+                )
+
+        if task["status"] == "failed":
+            _audit_task_receipt(
+                conn, request_id, task["device_id"], "applied", False, 409,
+                "CONFLICT", detail="task already failed",
+                applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
+            conn.commit()
+            return JSONResponse(
+                status_code=409,
+                content={"code": "CONFLICT", "ok": False,
+                         "error": "task is already failed",
+                         "task": _task_view(row)},
+            )
+
+        if task["status"] == "timeout" and late_receipt:
+            cur = conn.execute(
+                "UPDATE tasks SET status='completed', completed_at=?, error=NULL"
+                " WHERE request_id=? AND status='timeout'",
+                (now, request_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE tasks SET status='completed', completed_at=?"
+                " WHERE request_id=?"
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
+                (now, request_id),
+            )
         updated = cur.rowcount == 1
 
         prev = conn.execute(
@@ -5746,10 +6045,8 @@ async def applied_task(request_id: str, request: Request):
                   and prev is not None
                   and prev["request_id"] == request_id)
 
-        # 迟到的 applied 仍然要写控制状态：例如任务在板端已生效后，回执因网络
-        # 重试而在 expires_at 之后才到（任务已被判 timeout）。此时板端确实暂停了，
-        # 若不记录，页面就会显示「上报中」而实际静默 120 s —— 与真相源矛盾。
-        # 但比它更新的控制任务已存在时不再覆盖（避免旧回执翻掉新决定）。
+        # 比它更新的控制任务已存在时不再覆盖（避免旧回执翻掉新决定）。
+        # 取消/超时被拒的回执在上面已经返回，走不到这里。
         newer = conn.execute(
             "SELECT request_id FROM tasks WHERE device_id=? AND source=? AND kind IN"
             " ('pause','resume') AND created_at > ? LIMIT 1",
@@ -5788,6 +6085,13 @@ async def applied_task(request_id: str, request: Request):
         # 里到点的行置回未暂停）也是一次 UPDATE，若在它之前提交，这次归零会随
         # conn.close() 一起被回滚，等于白做。
         control = _control_view(conn, task["device_id"], task["source"])
+        _audit_task_receipt(
+            conn, request_id, task["device_id"], "applied", True, 200, "OK",
+            detail=("late receipt accepted (applied_at_ms <= expires_at)"
+                    if late_receipt else
+                    ("replay" if replay else
+                     ("stale: newer control task exists" if stale else "applied"))),
+            applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
         ).fetchone()
@@ -5799,6 +6103,8 @@ async def applied_task(request_id: str, request: Request):
         status_code=200,
         content={"code": "OK", "ok": True, "applied": True, "updated": updated,
                  "stale": stale, "replay": replay, "kind": kind,
+                 "late_receipt": late_receipt,
+                 "applied_at_ms": trusted_applied_ms,
                  "control": control, "task": _task_view(row)},
     )
 
@@ -6281,7 +6587,8 @@ def _observation_view(row):
             metrics = None
     usable = bool(ts is not None and ts >= EPOCH_SANE_MS)
     observed_at, time_basis = _observation_clock(ts, d["received_at"])
-    bf = _backfill_meta(ts, d["received_at"])
+    bf = _backfill_meta(ts, d["received_at"],
+                        late_for_task=bool(d.get("late_for_task")))
     return {
         "id": d["id"],
         "device_id": d["device_id"],
@@ -6311,6 +6618,7 @@ def _observation_view(row):
         "origin_at_str": bf["origin_at_str"],
         "backfill_s": bf["backfill_s"],
         "backfilled": bf["backfilled"],
+        "late_for_task": bf["late_for_task"],
         "msg_id": d.get("msg_id"),
         "received_at": d["received_at"],
         "received_at_str": _fmt_time(d["received_at"]),
@@ -6452,6 +6760,9 @@ def _device_sources(conn, device_id, now=None):
     now = time.time() if now is None else now
     paused = device_id in _paused_devices(conn)
     obs_t = _obs_time_sql()
+    # 语音新鲜度同样按观测时间：板端录音时刻 ts_ms 可信时按它，否则回退接收时刻
+    # （历史直插行没有 received_at 时再退回 created_at，不把老数据误判成「未尝试」）。
+    voice_obs_t = _obs_time_sql("ts_ms", "COALESCE(received_at, created_at)")
 
     up = conn.execute(
         f"SELECT COUNT(*) AS n, MAX({obs_t}) AS t"
@@ -6462,9 +6773,9 @@ def _device_sources(conn, device_id, now=None):
         " FROM photos WHERE device_id=?", (device_id,)).fetchone()
     vo = conn.execute(
         "SELECT SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_n,"
-        " MAX(CASE WHEN status='ok' THEN created_at END) AS ok_t,"
+        f" MAX(CASE WHEN status='ok' THEN {voice_obs_t} END) AS ok_t,"
         " SUM(CASE WHEN status<>'ok' THEN 1 ELSE 0 END) AS fail_n,"
-        " MAX(CASE WHEN status<>'ok' THEN created_at END) AS fail_t"
+        f" MAX(CASE WHEN status<>'ok' THEN {voice_obs_t} END) AS fail_t"
         " FROM voice_notes WHERE device_id=?", (device_id,)).fetchone()
     imu_n, imu_at, imu_reason = _task_fail_summary(conn, device_id, "capture")
     cam_n, cam_at, cam_reason = _task_fail_summary(conn, device_id, "camera")
@@ -6474,7 +6785,7 @@ def _device_sources(conn, device_id, now=None):
         r = conn.execute(
             "SELECT status, error FROM voice_notes"
             " WHERE device_id=? AND status<>'ok'"
-            " ORDER BY created_at DESC LIMIT 1", (device_id,)).fetchone()
+            f" ORDER BY {voice_obs_t} DESC, id DESC LIMIT 1", (device_id,)).fetchone()
         if r is not None:
             # status 是失败的**类别**（no_speech / asr_unavailable），error 是细节。
             # 两个都留：只给 error 会丢掉「到底是没说话还是识别器不可用」这个归因。
@@ -7207,6 +7518,11 @@ def _sync_report_view(row):
                        if d.get("oldest_ts_ms") else None)
     d["newest_str"] = (_fmt_epoch_ms(d["newest_ts_ms"])
                        if d.get("newest_ts_ms") else None)
+    sp = d.get("spool_available")
+    d["spool_available"] = None if sp is None else bool(sp)
+    d["spool_available_cn"] = (None if d.get("spool_available") is None else
+                               ("可用" if d.get("spool_available") else
+                                "不可用（未挂载存储，断网时无法暂存）"))
     return d
 
 
@@ -7295,25 +7611,27 @@ def _sync_messages(conn, device_id, limit):
     """
     picked = []
     rows = conn.execute(
-        "SELECT id, request_id, msg_id, source, ts_ms, received_at, sample_count"
-        " FROM uploads WHERE device_id=?"
+        "SELECT id, request_id, msg_id, source, ts_ms, received_at, sample_count,"
+        " late_for_task FROM uploads WHERE device_id=?"
         " ORDER BY received_at DESC, id DESC LIMIT ?",
         (device_id, limit)).fetchall()
     for r in rows:
         picked.append(_sync_msg_item(
             "upload", r["id"], r["msg_id"], r["request_id"],
             f"{r['source']} × {r['sample_count']} 点",
-            _backfill_meta(r["ts_ms"], r["received_at"])))
+            _backfill_meta(r["ts_ms"], r["received_at"],
+                           late_for_task=bool(r["late_for_task"]))))
     rows = conn.execute(
-        "SELECT id, request_id, msg_id, origin, ts_ms, received_at, bytes, purged_at"
-        " FROM photos WHERE device_id=?"
+        "SELECT id, request_id, msg_id, origin, ts_ms, received_at, bytes, purged_at,"
+        " late_for_task FROM photos WHERE device_id=?"
         " ORDER BY received_at DESC, id DESC LIMIT ?",
         (device_id, limit)).fetchall()
     for r in rows:
         detail = f"{r['bytes']} B" + ("（已过期，字节已清理）" if r["purged_at"] else "")
         picked.append(_sync_msg_item(
             "photo", r["id"], r["msg_id"], r["request_id"], detail,
-            _backfill_meta(r["ts_ms"], r["received_at"])))
+            _backfill_meta(r["ts_ms"], r["received_at"],
+                           late_for_task=bool(r["late_for_task"]))))
     rows = conn.execute(
         "SELECT id, msg_id, source, outcome, ok, ts_ms, received_at"
         " FROM observations WHERE device_id=?"
@@ -7333,16 +7651,21 @@ def _sync_messages(conn, device_id, limit):
         picked.append(_sync_msg_item(
             "event", r["request_id"], None, r["request_id"],
             f"{r['kind']} · {r['status']}",
-            _backfill_meta(r["device_ts_ms"], r["created_at"])))
+            _backfill_meta(r["device_ts_ms"], r["created_at"],
+                           late_for_task=_event_late_flag(r["device_ts_ms"],
+                                                          r["created_at"]))))
     rows = conn.execute(
-        "SELECT id, request_id, duration_ms, status, created_at FROM voice_notes"
-        " WHERE device_id=? ORDER BY created_at DESC LIMIT ?",
+        "SELECT id, request_id, msg_id, duration_ms, status, ts_ms, received_at"
+        " FROM voice_notes WHERE device_id=?"
+        " ORDER BY COALESCE(received_at, created_at) DESC, id DESC LIMIT ?",
         (device_id, limit)).fetchall()
     for r in rows:
         picked.append(_sync_msg_item(
-            "voice", r["id"], None, r["request_id"],
+            "voice", r["id"], r["msg_id"], r["request_id"],
             f"{r['duration_ms']} ms · {r['status']}",
-            _backfill_meta(None, r["created_at"])))
+            _backfill_meta(r["ts_ms"],
+                           r["received_at"] if r["received_at"] is not None
+                           else r["created_at"])))
     picked.sort(key=lambda m: (m["received_at"] or 0, str(m["ref"])), reverse=True)
     return picked[:limit]
 
@@ -7352,7 +7675,8 @@ def _sync_link_view(conn, device_id, now, active_inj):
     window = SYNC_ONLINE_WINDOW_S
     last_seen, last_table = None, None
     for table, col in (("uploads", "received_at"), ("photos", "received_at"),
-                       ("observations", "received_at"), ("voice_notes", "created_at"),
+                       ("observations", "received_at"),
+                       ("voice_notes", "COALESCE(received_at, created_at)"),
                        ("sync_reports", "received_at")):
         row = conn.execute(
             f"SELECT MAX({col}) AS t FROM {table} WHERE device_id=?",
@@ -7415,10 +7739,14 @@ def _sync_outbox_view(report):
             "queue_limit": None, "bytes_used": None,
             "oldest_ts_ms": None, "newest_ts_ms": None,
             "oldest_str": None, "newest_str": None,
+            "spool_available": None, "fw_version": None, "fw_build": None,
             "reported_at": None, "reported_at_str": None,
             "note": "板端尚未上报同步状态（固件未升级或尚未联网）；未知不等于 0",
         }
     r = _sync_report_view(report)
+    note = "板端自报的队列水位；dropped/rejected 是板端计数，服务端无法独立复核"
+    if r.get("spool_available") is False:
+        note += "；板端自报待发队列不可用（未挂载存储），断网期间消息无法暂存"
     return {
         "reported": True,
         "report_id": r["id"], "event": r["event"], "event_cn": r["event_cn"],
@@ -7427,9 +7755,12 @@ def _sync_outbox_view(report):
         "queue_limit": r["queue_limit"], "bytes_used": r["bytes_used"],
         "oldest_ts_ms": r["oldest_ts_ms"], "newest_ts_ms": r["newest_ts_ms"],
         "oldest_str": r["oldest_str"], "newest_str": r["newest_str"],
+        "spool_available": r.get("spool_available"),
+        "spool_available_cn": r.get("spool_available_cn"),
+        "fw_version": r.get("fw_version"), "fw_build": r.get("fw_build"),
         "detail": r.get("detail"),
         "reported_at": r["received_at"], "reported_at_str": r["received_at_str"],
-        "note": "板端自报的队列水位；dropped/rejected 是板端计数，服务端无法独立复核",
+        "note": note,
     }
 
 
@@ -7464,13 +7795,15 @@ async def post_sync_report(request: Request):
         cur = conn.execute(
             "INSERT INTO sync_reports (device_id, event, link_state, pending, flushed,"
             " dropped, rejected, queue_limit, bytes_used, oldest_ts_ms, newest_ts_ms,"
-            " detail, ts_ms, msg_id, source, received_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " detail, ts_ms, msg_id, source, received_at, spool_available,"
+            " fw_version, fw_build)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (result["device_id"], result["event"], result["link_state"],
              result["pending"], result["flushed"], result["dropped"],
              result["rejected"], result["queue_limit"], result["bytes_used"],
              result["oldest_ts_ms"], result["newest_ts_ms"], result["detail"],
-             result["ts_ms"], msg_id, "device", now))
+             result["ts_ms"], msg_id, "device", now, result["spool_available"],
+             result["fw_version"], result["fw_build"]))
         if SYNC_REPORT_RETENTION_S > 0:
             conn.execute(
                 "DELETE FROM sync_reports WHERE device_id=? AND received_at<?",
@@ -7719,8 +8052,9 @@ _TRACE_COLUMNS = (
     ("photos", (("msg_id", "text"), ("request_id", "text"), ("id", "int"))),
     ("observations", (("msg_id", "text"), ("id", "int"))),
     ("events", (("request_id", "text"),)),
-    ("voice_notes", (("request_id", "text"), ("id", "int"))),
+    ("voice_notes", (("msg_id", "text"), ("request_id", "text"), ("id", "int"))),
     ("tasks", (("request_id", "text"), ("upload_id", "int"))),
+    ("task_receipts", (("request_id", "text"), ("id", "int"))),
     ("sync_reports", (("msg_id", "text"), ("id", "int"))),
     ("vision_results", (("photo_id", "int"),)),
 )
@@ -7729,8 +8063,9 @@ _TRACE_TIME_FIELDS = {
     "photos": ("received_at", "ts_ms"),
     "observations": ("received_at", "ts_ms"),
     "events": ("created_at", "device_ts_ms"),
-    "voice_notes": ("created_at", None),
+    "voice_notes": ("received_at", "ts_ms"),
     "tasks": ("created_at", None),
+    "task_receipts": ("received_at", None),
     "sync_reports": ("received_at", "ts_ms"),
     "vision_results": ("created_at", None),
 }
@@ -7785,10 +8120,75 @@ def trace_lookup(request: Request):
         "matches": matches})
 
 
-def _versions_payload():
+_FILE_HASH_CACHE = {}
+
+
+def _file_sha256(path):
+    """文件 SHA-256（带 mtime/size 缓存）；不存在返回 None，不抛异常。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_mtime_ns, st.st_size)
+    cached = _FILE_HASH_CACHE.get(path)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    digest = h.hexdigest()
+    _FILE_HASH_CACHE[path] = (key, digest)
+    return digest
+
+
+def _asset_info(path, label=None):
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = None
+    return {
+        "path": label or os.path.relpath(path, _BASE_DIR).replace("\\", "/"),
+        "exists": size is not None,
+        "bytes": size,
+        "sha256": _file_sha256(path),
+    }
+
+
+def _versions_payload(firmware=None):
     """各周能力版本汇总：验收时一眼看到「这份服务端带了哪些口径」。"""
+    vision_dir = os.path.join(_BASE_DIR, "models", "vision")
+    model_files = [
+        _asset_info(os.path.join(vision_dir, "vision-mnv3-v1.2.0.ts.pt"),
+                    "models/vision/vision-mnv3-v1.2.0.ts.pt"),
+        _asset_info(os.path.join(vision_dir, "labels.json"),
+                    "models/vision/labels.json"),
+    ]
+    page_assets = [
+        _asset_info(os.path.join(_BASE_DIR, "static", "index.html"),
+                    "static/index.html"),
+        _asset_info(os.path.join(_BASE_DIR, "static", "app.js"),
+                    "static/app.js"),
+    ]
     return {
         "generated_at": time.time(),
+        "generated_at_str": _fmt_time(time.time()),
+        "server_version": SERVER_VERSION,
+        "firmware_expected_version": FW_EXPECTED_VERSION,
+        "firmware": firmware,
+        "rule_versions": {
+            "context": CONTEXT_RULE_VERSION,
+            "sync_policy": SYNC_POLICY_VERSION,
+            "reminders_actions": list(REMINDER_ACTIONS),
+        },
+        "model": {
+            "name": "vision-mnv3-v1.2.0",
+            "files": model_files,
+        },
+        "page_assets": page_assets,
         "features": [
             {"id": "multi_source", "name": "多源五态与原观测时间", "since": "week10",
              "detail": {"sources": list(SOURCE_ORDER), "states": list(SOURCE_STATES),
@@ -7806,17 +8206,44 @@ def _versions_payload():
             {"id": "offline_sync", "name": "离线与补传", "since": "week14",
              "detail": {"policy_version": SYNC_POLICY_VERSION,
                         "backfill_flag_s": BACKFILL_FLAG_S,
-                        "msg_id_tables": ["uploads", "photos", "observations"],
+                        "msg_id_tables": ["uploads", "photos", "observations",
+                                          "voice_notes", "sync_reports"],
                         "injection_modes": list(SYNC_INJECTION_MODES)}},
+            {"id": "task_faults", "name": "重复、迟到、过期任务处理", "since": "week15",
+             "detail": {"task_terminal_states": list(TASK_TERMINAL_STATES),
+                        "cancel_endpoint": "POST /api/v1/tasks/{request_id}/cancel",
+                        "late_upload": "stored as history with late_for_task=1",
+                        "late_applied": "accepted only if trusted applied_at_ms <= expires_at",
+                        "receipt_audit_table": "task_receipts"}},
         ],
     }
 
 
 @app.get("/api/v1/versions")
 def get_versions():
-    """各周能力版本汇总（验收留档用）。"""
+    """各周能力版本汇总（验收留档用）：含固件最近自报版本与模型/页面资源校验和。"""
+    firmware = None
+    try:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT device_id, fw_version, fw_build, received_at"
+                " FROM sync_reports WHERE fw_version IS NOT NULL"
+                " ORDER BY id DESC LIMIT 1").fetchone()
+            if row is not None:
+                firmware = {
+                    "device_id": row["device_id"],
+                    "fw_version": row["fw_version"],
+                    "fw_build": row["fw_build"],
+                    "reported_at": row["received_at"],
+                    "reported_at_str": _fmt_time(row["received_at"]),
+                }
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        firmware = None
     return JSONResponse(status_code=200, content={
-        "code": "OK", "ok": True, **_versions_payload()})
+        "code": "OK", "ok": True, **_versions_payload(firmware)})
 
 
 # ---------------------------------------------------------------------------
@@ -7838,7 +8265,7 @@ def _vision_inference_text(row):
 
 def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
                   device_ts_ms=None, outcome=None, origin=None,
-                  evidence_type="observation"):
+                  evidence_type="observation", late_for_task=False):
     """一条原始观测。板端时刻只在可信时才当 epoch 展示（R3）。
 
     outcome 与 ok 并存：ok 只有真假，分不出「失败」和「无解」。L1 是证据层，
@@ -7850,6 +8277,7 @@ def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
     """
     usable = device_ts_ms is not None and device_ts_ms >= EPOCH_SANE_MS
     observed_at, time_basis = _observation_clock(device_ts_ms, received_at)
+    bf = _backfill_meta(device_ts_ms, received_at, late_for_task=late_for_task)
     age = (round(now - observed_at, 3)
            if observed_at is not None else None)
     is_infer = evidence_type == "model_inference"
@@ -7877,6 +8305,12 @@ def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
                           else "按服务端接收时刻"),
         "received_at": received_at,
         "received_at_str": _fmt_time(received_at),
+        # 第 14/15 周：统一补传元数据（原观测时间 / 补传延迟 / 是否补传 / 是否迟到）。
+        "origin_at": bf["origin_at"],
+        "origin_at_str": bf["origin_at_str"],
+        "backfill_s": bf["backfill_s"],
+        "backfilled": bf["backfilled"],
+        "late_for_task": bf["late_for_task"],
         "age_s": age,
         "age_text": _fmt_age(age),
         "window_s": window_s,
@@ -7898,7 +8332,7 @@ def _ctx_raw_evidence(conn, device_id, now):
 
     # 补传数据按原观测时间解释（R3）：按有效观测时刻取最新，补传旧批次不冒充最新。
     r = conn.execute(
-        "SELECT id, ts_ms, received_at, sample_count, trigger FROM uploads"
+        "SELECT id, ts_ms, received_at, sample_count, trigger, late_for_task FROM uploads"
         f" WHERE device_id=? ORDER BY {_obs_time_sql()} DESC, id DESC LIMIT 1",
         (device_id,)).fetchone()
     if r is not None:
@@ -7906,10 +8340,11 @@ def _ctx_raw_evidence(conn, device_id, now):
         out.append(_ctx_raw_item(
             "imu", "uploads", r["id"], True,
             f"第 {r['id']} 批 {r['sample_count']} 点（{how}）",
-            r["received_at"], now, win("imu"), r["ts_ms"]))
+            r["received_at"], now, win("imu"), r["ts_ms"],
+            late_for_task=bool(r["late_for_task"])))
 
     p = conn.execute(
-        "SELECT id, ts_ms, received_at, width, height FROM photos"
+        "SELECT id, ts_ms, received_at, width, height, late_for_task FROM photos"
         " WHERE device_id=? AND purged_at IS NULL"
         f" ORDER BY {_obs_time_sql()} DESC, id DESC LIMIT 1",
         (device_id,)).fetchone()
@@ -7917,7 +8352,8 @@ def _ctx_raw_evidence(conn, device_id, now):
         out.append(_ctx_raw_item(
             "camera", "photos", p["id"], True,
             f"照片 #{p['id']}（{p['width']}×{p['height']}）",
-            p["received_at"], now, win("camera"), p["ts_ms"]))
+            p["received_at"], now, win("camera"), p["ts_ms"],
+            late_for_task=bool(p["late_for_task"])))
 
     # 模型推断单列（R9）：与观测分开标 evidence_type=model_inference，
     # 只作参考，不改源状态；遮挡/不可用不解释为危险。
@@ -7948,14 +8384,18 @@ def _ctx_raw_evidence(conn, device_id, now):
 
     for ok_flag, cond in ((True, "status='ok'"), (False, "status<>'ok'")):
         v = conn.execute(
-            "SELECT id, status, text, error, created_at FROM voice_notes"
-            f" WHERE device_id=? AND {cond} ORDER BY created_at DESC LIMIT 1",
+            "SELECT id, status, text, error, created_at, ts_ms, received_at"
+            f" FROM voice_notes WHERE device_id=? AND {cond}"
+            f" ORDER BY {_obs_time_sql('ts_ms', 'COALESCE(received_at, created_at)')}"
+            " DESC, id DESC LIMIT 1",
             (device_id,)).fetchone()
         if v is not None:
             text = (f"识别到「{v['text']}」" if ok_flag else
                     f"识别失败 {v['status']}：{v['error'] or '未给出原因'}")
-            out.append(_ctx_raw_item("voice", "voice_notes", v["id"], ok_flag,
-                                     text, v["created_at"], now, win("voice")))
+            out.append(_ctx_raw_item(
+                "voice", "voice_notes", v["id"], ok_flag, text,
+                v["received_at"] if v["received_at"] is not None else v["created_at"],
+                now, win("voice"), v["ts_ms"]))
 
     # 直播读路径同样不淘汰（与 /live、/sources 一致）：停推后仍承认最后一帧。
     with _live_lock:
@@ -8038,7 +8478,7 @@ def _ctx_decisions(conn, device_id, now):
         })
     tasks = conn.execute(
         "SELECT * FROM tasks WHERE device_id=?"
-        " AND status NOT IN ('completed','failed','timeout')"
+        " AND status NOT IN ('completed','failed','timeout','cancelled')"
         " ORDER BY created_at DESC LIMIT ?",
         (device_id, CONTEXT_MAX_PENDING)).fetchall()
     for t in tasks:
@@ -9536,7 +9976,7 @@ def devices():
             " (SELECT COUNT(*) FROM photos p WHERE p.device_id = d.device_id"
             "  AND p.purged_at IS NULL) AS photos,"
             " (SELECT COUNT(*) FROM tasks t WHERE t.device_id = d.device_id"
-            "  AND t.status NOT IN ('completed','failed','timeout')) AS pending_tasks"
+            "  AND t.status NOT IN ('completed','failed','timeout','cancelled')) AS pending_tasks"
             " FROM (SELECT device_id FROM uploads UNION SELECT device_id FROM photos) d"
             " ORDER BY d.device_id"
         ).fetchall()
@@ -9610,6 +10050,9 @@ def latest(request: Request):
             (up["id"],),
         ).fetchall()
         up["received_at_str"] = _fmt_time(up.get("received_at"))
+        up["ts_ms_str"] = _fmt_epoch_ms(up.get("ts_ms"))
+        up.update(_backfill_meta(up.get("ts_ms"), up.get("received_at"),
+                                 late_for_task=bool(up.get("late_for_task"))))
         return JSONResponse(
             status_code=200,
             content={
@@ -9637,8 +10080,9 @@ def _upload_view(row):
     up.pop("payload", None)
     up["received_at_str"] = _fmt_time(up.get("received_at"))
     up["ts_ms_str"] = _fmt_epoch_ms(up.get("ts_ms"))
-    # 第 14 周：补传元数据（原观测时间 / 接收时间 / 补传延迟 / 是否补传）。
-    up.update(_backfill_meta(up.get("ts_ms"), up.get("received_at")))
+    # 第 14 周：补传元数据（原观测时间 / 接收时间 / 补传延迟 / 是否补传 / 是否迟到）。
+    up.update(_backfill_meta(up.get("ts_ms"), up.get("received_at"),
+                             late_for_task=bool(up.get("late_for_task"))))
     return up
 
 
@@ -9869,22 +10313,39 @@ def window(request: Request):
 # ---------------------------------------------------------------------------
 def _voice_note_view(row):
     """voice_notes 行 → 对外结构（页面轮询与板端回执共用）。"""
-    audio_path = row["audio_path"]
+    d = dict(row)
+    audio_path = d.get("audio_path")
+    recv = d.get("received_at") if d.get("received_at") is not None \
+        else d.get("created_at")
+    bf = _backfill_meta(d.get("ts_ms"), recv)
     return {
-        "note_id": row["id"],
-        "request_id": row["request_id"],
-        "device_id": row["device_id"],
-        "source": row["source"],
-        "sample_rate": row["sample_rate"],
-        "duration_ms": row["duration_ms"],
-        "bytes": row["bytes"],
-        "text": row["text"] or "",
-        "status": row["status"],
-        "engine": row["engine"],
-        "error": row["error"] or "",
-        "created_at": row["created_at"],
-        "created": _fmt_time(row["created_at"]),
-        "audio_url": (f"{VOICE_API_PATH}/{row['id']}/audio" if audio_path else None),
+        "note_id": d["id"],
+        "request_id": d["request_id"],
+        "device_id": d["device_id"],
+        "source": d["source"],
+        "sample_rate": d["sample_rate"],
+        "duration_ms": d["duration_ms"],
+        "bytes": d["bytes"],
+        "text": d["text"] or "",
+        "status": d["status"],
+        "engine": d["engine"],
+        "error": d["error"] or "",
+        "created_at": d["created_at"],
+        "created": _fmt_time(d["created_at"]),
+        "msg_id": d.get("msg_id"),
+        "ts_ms": d.get("ts_ms"),
+        "ts_ms_str": _fmt_epoch_ms(d["ts_ms"]) if d.get("ts_ms") else None,
+        # 第 14/15 周：补传元数据（板端录音时刻 ts_ms vs 接收 received_at）。
+        "origin_at": bf["origin_at"],
+        "origin_at_str": bf["origin_at_str"],
+        "time_basis": bf["time_basis"],
+        "time_basis_cn": bf["time_basis_cn"],
+        "received_at": bf["received_at"],
+        "received_at_str": bf["received_at_str"],
+        "backfill_s": bf["backfill_s"],
+        "backfilled": bf["backfilled"],
+        "late_for_task": False,
+        "audio_url": (f"{VOICE_API_PATH}/{d['id']}/audio" if audio_path else None),
     }
 
 
@@ -9938,6 +10399,16 @@ async def upload_voice(request: Request):
             "invalid 'request_id' (expect 6-64 chars of [A-Za-z0-9_-])")
     if not request_id:
         request_id = "voice-" + uuid.uuid4().hex[:20]
+    mid_ok, msg_id = _parse_msg_id(params.get("msg_id"))
+    if not mid_ok:
+        return _voice_bad_request(msg_id)
+    ts_ms = None
+    raw_ts = params.get("ts_ms")
+    if raw_ts not in (None, ""):
+        try:
+            ts_ms = int(raw_ts)
+        except (TypeError, ValueError):
+            return _voice_bad_request("'ts_ms' must be an integer epoch millisecond")
 
     try:
         sample_rate = int(params.get("sample_rate") or VOICE_DEFAULT_RATE)
@@ -9948,18 +10419,25 @@ async def upload_voice(request: Request):
     if source not in (VOICE_SOURCE_DEVICE, VOICE_SOURCE_UPLOAD):
         source = VOICE_SOURCE_DEVICE
 
-    # 幂等：板端断网重试会带同一个 request_id，不重复识别、不重复落盘
+    # 幂等：板端断网重试会带同一个 request_id（第 14 周起也支持 msg_id），
+    # 不重复识别、不重复落盘。
     conn = _connect()
     try:
         existing = conn.execute(
             "SELECT * FROM voice_notes WHERE request_id=?", (request_id,)
         ).fetchone()
+        if existing is None and msg_id:
+            existing = conn.execute(
+                "SELECT * FROM voice_notes WHERE device_id=? AND msg_id=?",
+                (device_id, msg_id)).fetchone()
     finally:
         conn.close()
     if existing is not None:
         return JSONResponse(status_code=200, content={
             "ok": True, "code": "DUPLICATE", "duplicate": True,
-            "request_id": request_id,
+            "idempotent": True, "late": False,
+            "request_id": existing["request_id"],
+            "msg_id": existing["msg_id"] if "msg_id" in existing.keys() else None,
             "text": existing["text"] or "",
             "status": existing["status"],
             "note": _voice_note_view(existing),
@@ -9990,33 +10468,57 @@ async def upload_voice(request: Request):
                 "INSERT OR IGNORE INTO voice_notes"
                 " (request_id, device_id, source, sample_rate, duration_ms,"
                 "  bytes, text, status, engine, error, audio_path, ip,"
-                "  created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "  created_at, msg_id, ts_ms, received_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (request_id, device_id, source, result["sample_rate"],
                  result["duration_ms"], len(result["wav"]), result["text"],
                  result["status"], result["engine"], result["error"] or "",
                  filename, request.client.host if request.client else None,
-                 now),
+                 now, msg_id, ts_ms, now),
             )
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM voice_notes WHERE request_id=?", (request_id,)
             ).fetchone()
+            if row is None and msg_id:
+                # 并发同 msg_id：INSERT OR IGNORE 没写进去，回已存在的那一行。
+                row = conn.execute(
+                    "SELECT * FROM voice_notes WHERE device_id=? AND msg_id=?",
+                    (device_id, msg_id)).fetchone()
+            if row is None:
+                return JSONResponse(status_code=500, content={
+                    "code": "DB_ERROR", "ok": False,
+                    "error": "store voice note failed: row missing after insert"})
         finally:
             conn.close()
     except sqlite3.Error as exc:
         return JSONResponse(status_code=500, content={
             "code": "DB_ERROR", "ok": False,
             "error": f"store voice note failed: {exc}"})
+    if row["request_id"] != request_id:
+        # 命中同一 msg_id 的并发/重试写入：按幂等返回已有记录。
+        return JSONResponse(status_code=200, content={
+            "ok": True, "code": "DUPLICATE", "duplicate": True,
+            "idempotent": True, "late": False,
+            "request_id": row["request_id"],
+            "msg_id": msg_id,
+            "text": row["text"] or "",
+            "status": row["status"],
+            "note": _voice_note_view(row),
+        })
 
     ok = result["status"] == "ok"
     return JSONResponse(status_code=200, content={
         "ok": ok,
         "code": "OK" if ok else str(result["status"]).upper(),
         "duplicate": False,
+        "idempotent": False,
+        "late": False,
         "request_id": request_id,
         "device_id": device_id,
         "source": source,
+        "msg_id": msg_id,
+        "ts_ms": ts_ms,
         "text": result["text"],
         "status": result["status"],
         "duration_ms": result["duration_ms"],

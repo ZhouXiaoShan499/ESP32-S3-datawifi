@@ -392,10 +392,25 @@ def main_run():
             {"i": i, "t_ms": i * 10, "ax": 0, "ay": 0, "az": 9.81}
             for i in range(100)],
     })
-    assert late_upload.status_code == 409, late_upload.text
-    assert late_upload.json()["code"] == "TASK_CANCELLED", late_upload.text
+    # 第 15 周口径：终态（已取消/失败/超时）任务的迟到上传仍作历史入库并标
+    # late_for_task=1，不再 409 拒绝，也不回改任务状态。
+    assert late_upload.status_code in (200, 201), late_upload.text
+    assert late_upload.json().get("late") is True, late_upload.text
+    conn = main._connect()
+    try:
+        late_task = conn.execute(
+            "SELECT status, error FROM tasks WHERE request_id=?",
+            (cancelled_task["request_id"],)).fetchone()
+        late_row = conn.execute(
+            "SELECT late_for_task FROM uploads WHERE request_id=?",
+            (cancelled_task["request_id"],)).fetchone()
+    finally:
+        conn.close()
+    assert late_task["status"] == "failed" and late_task["error"] == "cancelled by user", \
+        dict(late_task)
+    assert late_row is not None and late_row["late_for_task"] == 1, late_row
     agent_api._requests.pop(inflight_rid, None)
-    ok("request_id 取消：Event 唤醒在飞 Agent，任务落库取消，迟到上传被 409 隔离")
+    ok("request_id 取消：Event 唤醒在飞 Agent，任务落库取消，迟到上传作历史入库且标 late_for_task=1")
 
     # 8) 防幻觉（核心，两条不变量）：
     #    a) 没有真机领任务并回传时，start_capture 只能 no_evidence；

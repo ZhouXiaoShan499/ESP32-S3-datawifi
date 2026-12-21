@@ -109,6 +109,11 @@
 #define OUTBOX_FLUSH_IDLE_MS     1000     /* 无批次时 uploader_task 的唤醒周期 */
 #define OUTBOX_FLUSH_BURST       8        /* 每次唤醒最多连续补发几条 */
 
+/* 第 15/18 周：版本冻结标识。每次 sync report 都带 fw_version / fw_build，
+ * 服务端 /api/v1/versions 取最近一条上报与页面脚本/模型哈希一起登记。 */
+#define FW_VERSION               "week18-rc1"
+#define FW_BUILD                 __DATE__ " " __TIME__
+
 typedef enum {
     UPLOAD_RESULT_OK = 0,     /* 2xx：实时送达 */
     UPLOAD_RESULT_QUEUED,     /* 离线/5xx/429：已写入 outbox，等恢复后补传 */
@@ -4546,7 +4551,7 @@ static bool manual_capture_consumes_sample(uint64_t ts_ms, float ax, float ay,
          * and refuse to start when the task already expired server-side. */
         if (s_time_synced && s_manual.server_expires_ms > 0
             && manual_now_epoch_ms() > s_manual.server_expires_ms) {
-            manual_fail_locked("task expired before capture");
+            manual_fail_locked("expired_locally");
             xSemaphoreGive(s_task_mutex);
             return false;
         }
@@ -4886,7 +4891,7 @@ static void task_handle_camera(const char *request_id, int64_t server_expires_ms
 {
     if (s_time_synced && server_expires_ms > 0
         && manual_now_epoch_ms() > server_expires_ms) {
-        task_post_fail(request_id, "task expired before capture");
+        task_post_fail(request_id, "expired_locally");
         return;
     }
 
@@ -5346,6 +5351,19 @@ static void task_handle_next_response(const char *resp)
     char request_id[TASK_REQUEST_ID_LEN];
     snprintf(request_id, sizeof(request_id), "%s", rid->valuestring);
 
+    /* 第 15 周：领取任务时先校验 expires_at（仅在时钟已同步时）。
+     * 领到就已过期的任务不执行（不切暂停、不拍照、不采数据，控制回执也不进
+     * outbox），直接回报 expired_locally；服务端据此只记审计，不碰 device_control。 */
+    int64_t claim_expires_ms = cJSON_IsNumber(exp)
+                                   ? expires_to_epoch_ms(exp->valuedouble) : 0;
+    if (s_time_synced && claim_expires_ms > 0
+        && manual_now_epoch_ms() > claim_expires_ms) {
+        cJSON_Delete(root);
+        ESP_LOGW(TAG, "[task] %s expired before claim - not executing", request_id);
+        task_post_fail(request_id, "expired_locally");
+        return;
+    }
+
     /* Control tasks (pause/resume) are handled first and never reach the sample
      * bookkeeping below: they carry no samples, so sample_count / rate must not
      * be validated against them. */
@@ -5374,10 +5392,8 @@ static void task_handle_next_response(const char *resp)
      * 所以必须在下面的 sample_count / sample_rate_hz 校验之前分流。 */
     if (cJSON_IsString(kind) && kind->valuestring
         && strcmp(kind->valuestring, "camera") == 0) {
-        int64_t cam_expires_ms = cJSON_IsNumber(exp)
-                                     ? expires_to_epoch_ms(exp->valuedouble) : 0;
         cJSON_Delete(root);
-        task_handle_camera(request_id, cam_expires_ms);
+        task_handle_camera(request_id, claim_expires_ms);
         return;
     }
 
@@ -5396,8 +5412,7 @@ static void task_handle_next_response(const char *resp)
     }
     uint32_t target = (uint32_t)cnt->valuedouble;
     uint32_t rate_hz = (uint32_t)rate->valuedouble;
-    int64_t expires_ms = cJSON_IsNumber(exp)
-                             ? expires_to_epoch_ms(exp->valuedouble) : 0;
+    int64_t expires_ms = claim_expires_ms;
     cJSON_Delete(root);
 
     if (target == 0 || target > TASK_MAX_SAMPLES || rate_hz == 0
@@ -6321,6 +6336,9 @@ static void sync_report_send(const char *event)
     cJSON_AddStringToObject(root, "device_id", CONFIG_SENSOR_DEVICE_ID);
     cJSON_AddStringToObject(root, "event", event);
     cJSON_AddStringToObject(root, "link_state", "online");
+    cJSON_AddStringToObject(root, "fw_version", FW_VERSION);
+    cJSON_AddStringToObject(root, "fw_build", FW_BUILD);
+    cJSON_AddBoolToObject(root, "spool_available", st.available);
     cJSON_AddNumberToObject(root, "pending", st.pending);
     cJSON_AddNumberToObject(root, "flushed", st.flushed);
     cJSON_AddNumberToObject(root, "dropped", st.dropped);

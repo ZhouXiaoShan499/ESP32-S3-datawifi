@@ -255,14 +255,30 @@ def main_run():
     assert ev_r is not None and ev_r["photo_id"] == pid_evt, ev_r
     fb("confirm", ev_r["request_id"])
     backdate_event(ev_r["request_id"], 500)     # 已终态且远超冷却 120 s
+    before_events = sql("SELECT COUNT(*) AS n, MAX(rowid) AS max_rowid FROM events"
+                        " WHERE device_id=?", (DEV,))[0]
+    before_fb = sql("SELECT COUNT(*) AS n FROM vision_feedback vf"
+                    " JOIN photos p ON p.id=vf.photo_id WHERE p.device_id=?",
+                    (DEV,))[0]
     assert ask(photo_id=pid_evt) is None, "同一照片同一事件重放不该再提醒"
+    after_events = sql("SELECT COUNT(*) AS n, MAX(rowid) AS max_rowid FROM events"
+                       " WHERE device_id=?", (DEV,))[0]
     cnt = sql("SELECT COUNT(*) AS n FROM events WHERE device_id=? AND photo_id=?",
               (DEV, pid_evt))[0]["n"]
     assert cnt == 1, cnt
+    assert after_events == before_events, \
+        "同一照片重放不得新增事件/提醒：%s -> %s" % (before_events, after_events)
+    assert sql("SELECT COUNT(*) AS n FROM vision_feedback vf"
+               " JOIN photos p ON p.id=vf.photo_id WHERE p.device_id=?",
+               (DEV,))[0] == before_fb, "重放不得新增反馈记录"
+    assert not sql("SELECT 1 FROM events WHERE device_id=? AND photo_id=?"
+                   " AND status IN ('pending','ack')", (DEV, pid_evt)), \
+        "重放不得留下新的未收口提醒"
     ev_new = ask()
     assert ev_new is not None and ev_new["photo_id"] != pid_evt, \
         "换一张新照片是新事件，冷却已过应正常提醒"
-    print("[PASS] 同一事件幂等：同照片同类型重放不再提醒（即使已终态且过冷却），新照片仍可新建")
+    print("[PASS] 同一事件幂等：同照片同类型重放不再提醒（即使已终态且过冷却），"
+          "事件总数/最大 id/反馈数均不变，新照片仍可新建")
     checks += 1
 
     # 6) ignore：冷却翻倍（有上限），提醒收口 cancelled
