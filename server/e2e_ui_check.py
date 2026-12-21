@@ -1671,6 +1671,35 @@ def main_run():
           set(row) == {"device_id", "uploads", "photos", "last_seen",
                        "pending_tasks", "periodic_paused"}, str(row)[:200])
 
+    # 20) 画廊分页：照片多于 12 张时首屏只渲染最近 12 张，更早的照片通过「加载更多」按钮翻出
+    gal_ids = []
+    for i in range(13):
+        st, body = post_jpeg(
+            "/api/v1/photos?device_id=%s&w=640&h=480&ts_ms=%d"
+            % (DEV, int(time.time() * 1000)), jpeg_bytes(64 + i, 0x21 + i))
+        assert st == 201, body
+        gal_ids.append(body["photo_id"])
+    st, full = get_json("/api/v1/photos?device_id=%s&limit=200" % DEV)
+    rows_total = full["total"] + full["purged_total"]
+    newest12 = sorted(gal_ids, reverse=True)[:12]
+    dom_more = dump_dom(browser, BASE + "/ui/")
+    grid_more = any_text(dom_more, "photoGrid")
+    shown_ids = [int(x) for x in re.findall(r'data-photo-id="(\d+)"', grid_more)]
+    check("gallery page 1 shows the newest 12 photos only",
+          len(shown_ids) == 12 and shown_ids == newest12, str(shown_ids)[:200])
+    check("13th photo waits in later page",
+          ('data-photo-id="%d"' % gal_ids[0]) not in grid_more,
+          "oldest of the 13 new photos should not be on page 1")
+    more_btn = re.search(r'<button[^>]*id="photoMore"[^>]*>(.*?)</button>', dom_more, re.S)
+    more_head = re.split(r'>', more_btn.group(0))[0] if more_btn else ""
+    check("load-more button is shown with counts",
+          more_btn is not None and "hidden" not in more_head
+          and ("加载更多（已显示 12 / %d 条）" % rows_total) in more_btn.group(1),
+          (more_btn.group(0)[:200] if more_btn else "photoMore button missing"))
+    check("photo info reports the full total beyond page 1",
+          ("共 %d 张有效" % full["total"]) in field(dom_more, "photoInfo"),
+          field(dom_more, "photoInfo"))
+
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 
 

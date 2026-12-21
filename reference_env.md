@@ -13,7 +13,7 @@
 | 待验项 | 外部条件 | 参考环境可否替代 | 说明 |
 |---|---|---|---|
 | 服务端接口 / 补传元数据 / 幂等 / 故障注入 / 任务治理 | 无 | ✅ 可 | 本机 `python server/main.py` + 临时库 + `server/e2e_acceptance.py` / `server/demo_sync.py` 经 HTTP 模拟板端 |
-| 无头浏览器页面渲染与交互 | 无 | ✅ 可 | `python server/e2e_ui_check.py`（289 项，无头浏览器） |
+| 无头浏览器页面渲染与交互 | 无 | ✅ 可 | `python server/e2e_ui_check.py`（293 项，无头浏览器） |
 | 外网不可达时本地推理 / 离线语音 / Agent 回退 | 无 | ✅ 可 | `python server/e2e_offline_check.py`（5 项，代理与端点指向不可达端口） |
 | 固件编译（不改 sdkconfig） | 无 | ✅ 可 | `build_idf.bat`（ESP-IDF v5.4.4），产出 `build/data_capture_sim.bin`；**不需要板子** |
 | 物理拔网线 | 现场网线 / 路由器 | ❌ 不可替代 | `offline` 注入是真闸门（服务端真实拒绝请求 + `X-Injected-Fault: offline`），但**不等同拔网线**：板端 WiFi 重连、重连后首轮补传时序仍属现场项 |
@@ -102,7 +102,7 @@ python server/test_faults.py
 
 | 日期 | 待补项 | 外部条件 | 参考环境复现方式 / 证据 | 结论 | 登记人 |
 |---|---|---|---|---|---|
-| 2026-12-21 | 第 14 周：断网告知 + 恢复补传（服务端 / HTTP 口径） | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md` D1–D10 PASS；`server/demo_sync.py`；`python server/test_sync.py`（11 组）；`python server/e2e_ui_check.py`（289 项 PASS） | 服务端 / 页面 / 模拟板端 HTTP 已复现；板端 LCD、SPIFFS/SD outbox 真机待补 | ZhouXiaoShan499 |
+| 2026-12-21 | 第 14 周：断网告知 + 恢复补传（服务端 / HTTP 口径） | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md` D1–D10 PASS；`server/demo_sync.py`；`python server/test_sync.py`（11 组）；`python server/e2e_ui_check.py`（293 项 PASS） | 服务端 / 页面 / 模拟板端 HTTP 已复现；板端 LCD、SPIFFS/SD outbox 真机待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 15 周：重复 / 迟到 / 过期 / 乱序 / 故障归属 | 真板时序难稳定复现 | `python server/test_faults.py`（F01–F14 全通过，确定性固定时钟）；`docs/joint_test_week15.md`；`python server/test_reminders.py`（19 项） | 确定性故障矩阵已复现并修复真实问题（F08 迟到复活任务等）；固件 `expires_at` 上板行为、真实 `applied_at_ms` 回执待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 13 周：外网不可达时本地推理 / 语音 / Agent 回退 | 外网隔离 | `python server/e2e_offline_check.py`（5 项 PASS）；`docs/runtime_capabilities_week13.md` | 已复现（近端边缘主机，**不是端侧推理**）；目标端推理接入记录仍待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 18 周：正常任务 + 异常恢复 + 版本/运行位置/数据来源 | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md`（27 PASS / 0 FAIL / 1 INFO：板端固件自报待上板） | 参考环境验收通过；真机现场验收（`--label site_run`）待补 | ZhouXiaoShan499 |
@@ -123,7 +123,7 @@ python server/test_faults.py
 | 固件任务 `expires_at` 本地校验与控制任务不入 outbox | 个人能力 | 已实现并编译 | 已烧录（2026-12-21），上板行为待现场核对 |
 | 服务端 `msg_id` 幂等、补传元数据、同步报告 / 状态 / 策略 / 注入 / 追溯 / 版本接口 | 个人能力 | 已实现并自测 | `test_sync.py`、`demo_sync.py`、`e2e_acceptance.py` |
 | 第 15 周任务终态治理（迟到历史留档、cancel、applied 门控、乱序保护、回执审计） | 个人能力 | 已实现并自测 | `test_faults.py` 14 例 |
-| Web 第 12 分区「离线与补传」与整体页面 | 个人能力 | 已实现并做无头浏览器自测（289 项） | — |
+| Web 第 12 分区「离线与补传」与整体页面 | 个人能力 | 已实现并做无头浏览器自测（293 项） | — |
 | 个人迁移模块 `personal_migration/`（五态 + 原观测时间 + msg_id 幂等） | 个人能力 | 已实现，纯标准库，61 项断言 | 不依赖 FastAPI / SQLite |
 | 第 16 周可用性协议、CSV 模板、指标脚本 | 个人能力 | 已实现并验证计算口径 | 真实参与者数据受外部条件限制（n=0） |
 | 现场真机烧录 / 按键 / LCD / 板端 outbox 观测 | 外部条件 | 待现场 | 能力已在代码与编译层面就绪，缺板子/现场时间 |

@@ -912,7 +912,7 @@ def render_markdown(report):
                  "「近端边缘验证，目标设备验收待补」，不以近端推理冒充端侧推理验收。")
     lines.append("- **4G 双链路**：未实现，不宣称通过（`switching_notice` 仅为展示提示）。")
     lines.append("- **页面渲染**：本脚本只核对 `/ui/` 可达与页面数据源接口；"
-                 "DOM 级渲染见 `python server/e2e_ui_check.py`（无头浏览器 289 项）。")
+                 "DOM 级渲染见 `python server/e2e_ui_check.py`（无头浏览器 293 项）。")
     lines.append("")
     lines.append("## 6. 复现命令")
     lines.append("")

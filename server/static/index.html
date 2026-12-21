@@ -215,6 +215,8 @@
   .photo-card .photo-actions { display: flex; gap: 6px; padding: 6px 10px 8px; }
   .photo-card .photo-actions button { padding: 3px 10px; font-size: var(--fs-xs); }
   .photo-empty { grid-column: 1 / -1; color: var(--muted); font-size: var(--fs-xs); padding: 6px 0; }
+  .photo-more-row { display: flex; justify-content: center; margin-top: 12px; }
+  .photo-more-row button { padding: 6px 16px; font-size: var(--fs-sm); }
   /* 摄像头实时画面（直播）：大图 + 状态元信息；未推流时显示占位提示 */
   .live-box { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
   .live-frame {
@@ -945,7 +947,12 @@
   <div id="photoGrid" class="photo-grid">
     <div class="photo-empty">—（该设备还没有照片，点上方「立即下发抓拍指令」触发板端拍摄）</div>
   </div>
+  <div class="photo-more-row">
+    <button id="photoMore" type="button" hidden>加载更多</button>
+  </div>
   <p class="hint">
+    默认显示最近 12 张，点「加载更多」继续向前翻看更早照片（单次最多 200 条，可用
+    <code>GET /api/v1/photos?device_id=…&amp;limit=…&amp;offset=…</code> 分页）。
     每张卡片带<b>来源</b>（<code>web_manual</code> / <code>agent</code> / <code>device</code>）、
     尺寸、大小、拍摄时间与入库 sha256。点「校验」会重读磁盘 JPEG 重新算哈希，再与入库值比对
     （<code>GET /api/v1/photos/{id}/verify</code>）——一致才说明这张图没被换过。<br>
@@ -1597,7 +1604,7 @@
   GET /api/v1/tasks/next?device_id=… · GET /api/v1/tasks/{request_id} ·
   POST /api/v1/tasks/{request_id}/applied · GET /api/v1/control?device_id=…<br>
   拍照接口：POST /api/v1/photos?device_id=…（body = JPEG 字节） ·
-  GET /api/v1/photos?device_id=…&amp;limit=12 · GET /api/v1/photos/{id} ·
+  GET /api/v1/photos?device_id=…&amp;limit=12&amp;offset=0 · GET /api/v1/photos/{id} ·
   DELETE /api/v1/photos/{id}<br>
   直播接口（板端长按 Button A）：POST /api/v1/live?device_id=…（body = JPEG 字节） ·
   GET /api/v1/live?device_id=… · GET /api/v1/live/frame?device_id=…（最新一帧 JPEG）

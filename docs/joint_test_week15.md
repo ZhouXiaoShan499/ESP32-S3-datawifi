@@ -36,7 +36,7 @@
 | 视觉模型（源权重） | `server/models/vision/vision-mnv3-v1.2.0.pt`　3,856,725 B　SHA-256 `d087bf6106afbe0fd5c628eb4963a4247ee96e48ec4c79e34241d15925a09320` |
 | 标签表 | `server/models/vision/labels.json`　498 B　SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` |
 | 规则版本 | 上下文 `ctx-3`（R1–R10，`CONTEXT_RULE_VERSION`，`server/main.py:730`）；同步策略 `sync-v1`（`SYNC_POLICY_VERSION`，`:359`） |
-| 页面资源 | `server/static/index.html`　91,348 B　SHA-256 `e690c3c6d5fc0b5013dc8b9db3f17f4238b914fb666e91a00305bc460b3582b0`；`server/static/app.js`　278,063 B　SHA-256 `0982a43fc58fe2c6e5d79e9917f4871ae9605dc9024971274196d24b0f6a1806` |
+| 页面资源 | `server/static/index.html`　91,839 B　SHA-256 `b0608e349ea6bdcd595bbbcfcdbccd1aa1e637b36f194dd3dd14ad67d5e141ba`；`server/static/app.js`　279,795 B　SHA-256 `9cfd392ff0d4a3477164bc938e6748203a49c73dc036d1b9644a58cc1d56b337`（2026-12-21 照片画廊分页「加载更多」更新后的值，以 `GET /api/v1/versions` 为准） |
 | 时间/补传阈值 | `EPOCH_SANE_MS=1_600_000_000_000`；`SENSOR_CLOCK_SKEW_TOL_S` 默认 5 s；`SENSOR_BACKFILL_FLAG_S` 默认 15 s；`SENSOR_EVENT_TTL_S` 默认 300 s；`TASK_DEFAULT_TIMEOUT_S=60` |
 | 固件编译环境 | ESP-IDF v5.4.4（`build_idf.bat`，日志末行 `BUILD_EXIT=0`） |
 

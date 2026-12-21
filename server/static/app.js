@@ -8,7 +8,7 @@
  *   GET /api/v1/window?device_id=..&seconds=30               -> 波形与三维轨迹
  *   GET /api/v1/tasks?device_id=..&limit=20                  -> 任务历史
  *   GET /api/v1/control?device_id=..                         -> 周期上报暂停状态
- *   GET /api/v1/photos?device_id=..&limit=12                 -> 照片画廊（实时拍照）
+ *   GET /api/v1/photos?device_id=..&limit=12&offset=..    -> 照片画廊（分页加载）
  *   GET /api/v1/photos/{id}                                  -> 照片 JPEG 原图
  *   GET /api/v1/live?device_id=..                            -> 直播状态（板端长按 Button A 推流）
  *   GET /api/v1/live/frame?device_id=..&seq=..               -> 直播最新一帧 JPEG（内存态）
@@ -30,8 +30,11 @@ const NUM = 5;                 // 展示头部/尾部样本条数
 const CHART_WINDOW_S = 30;     // 波形窗口秒数（与 /api/v1/window?seconds= 一致）
 const CHART_AXES = ['ax', 'ay', 'az'];
 const CHART_COLORS = { ax: '#cf222e', ay: '#1a7f37', az: '#2563eb' };
-/* 照片画廊：一次拉最近 N 张（对应 GET /api/v1/photos?limit=），点删除走 DELETE */
+/* 照片画廊：每页拉最近 PHOTO_LIMIT 张（GET /api/v1/photos?limit=），
+   点「加载更多」按页放大 limit 向前翻看更早照片，上限与接口 limit 上限一致 */
 const PHOTO_LIMIT = 12;
+const PHOTO_MAX_SHOWN = 200;
+const VISION_BADGE_MAX = 200;   // 与 GET /api/v1/vision/results 的 limit 上限一致
 /* 远程抓拍默认值（第 13 周）：服务端允许 timeout_s 5-600，但板端 3 s 才轮询一次，
    5 s 会还没领到就 timeout，所以页面下限收到 30 s。保留期留空 = 跟随全局策略。 */
 const CAPTURE_DEFAULT_TTL_S = 120;
@@ -193,6 +196,7 @@ const $ = {
   photoInfo: el('photoInfo'),
   photoStatus: el('photoStatus'),
   photoGrid: el('photoGrid'),
+  photoMore: el('photoMore'),
   captureAuthBadge: el('captureAuthBadge'),
   captureAuthInfo: el('captureAuthInfo'),
   captureToken: el('captureToken'),
@@ -2115,19 +2119,29 @@ async function stopPhotoTimer() {
   }
 }
 
-/** 画廊：拉该设备最近 PHOTO_LIMIT 张照片并渲染（失败只在卡片内提示，不影响主面板） */
+/* 画廊当前加载条数与所属设备：点「加载更多」按页增加，切设备时归位到第一页 */
+let galleryShown = PHOTO_LIMIT;
+let galleryDevice = '';
+
+/** 画廊：拉该设备最近 galleryShown 张照片并渲染（失败只在卡片内提示，不影响主面板） */
 async function refreshGallery() {
   const grid = $.photoGrid;
   if (!grid) return;
   if (!state.current) {
     grid.innerHTML = '<div class="photo-empty">—（请先选择设备）</div>';
     if ($.photoInfo) $.photoInfo.textContent = '· 未选择设备';
+    if ($.photoMore) $.photoMore.hidden = true;
     return;
   }
+  if (galleryDevice !== state.current) {
+    galleryDevice = state.current;
+    galleryShown = PHOTO_LIMIT;
+  }
+  const want = Math.min(galleryShown, PHOTO_MAX_SHOWN);
   let data;
   try {
     data = await apiGet('/api/v1/photos?device_id=' + encodeURIComponent(state.current) +
-                        '&limit=' + PHOTO_LIMIT);
+                        '&limit=' + want);
   } catch (e) {
     grid.innerHTML = '<div class="photo-empty">—（照片列表查询失败：' + e.message + '）</div>';
     return;
@@ -2139,9 +2153,28 @@ async function refreshGallery() {
   let vmap = {};
   try {
     const v = await apiGet('/api/v1/vision/results?device_id=' +
-                           encodeURIComponent(state.current) + '&limit=' + PHOTO_LIMIT);
+                           encodeURIComponent(state.current) + '&limit=' +
+                           Math.min(want, VISION_BADGE_MAX));
     for (const r of ((v && v.results) || [])) vmap[r.photo_id] = r;
   } catch (e) { /* 静默降级 */ }
+  // rowsTotal = 有效照片 + 已清理墓碑行（列表按 id 倒序返回两者，翻页要算上墓碑）
+  const rowsTotal = (data.total ?? 0) + (data.purged_total ?? 0);
+  const hasMore = (typeof data.has_more === 'boolean')
+    ? data.has_more : (list.length < rowsTotal);
+  if ($.photoMore) {
+    if (!list.length || !hasMore) {
+      $.photoMore.hidden = true;
+      $.photoMore.disabled = false;
+    } else if (galleryShown >= PHOTO_MAX_SHOWN) {
+      $.photoMore.hidden = false;
+      $.photoMore.disabled = true;
+      $.photoMore.textContent = '已显示最近 ' + list.length + ' 条（单次上限 ' + PHOTO_MAX_SHOWN + ' 条）';
+    } else {
+      $.photoMore.hidden = false;
+      $.photoMore.disabled = false;
+      $.photoMore.textContent = '加载更多（已显示 ' + list.length + ' / ' + rowsTotal + ' 条）';
+    }
+  }
   if ($.photoInfo) {
     // total 只数**有效**照片，list 里还包含已清理的墓碑行 —— 两者可能不等。
     // 直接写「共 total 张（显示 list 张）」会出现「共 1 张（显示 2 张）」的自相矛盾，
@@ -4336,6 +4369,13 @@ $.captureBtn.addEventListener('click', () => captureOnce());
 $.pauseBtn.addEventListener('click', () => pausePeriodic());
 $.resumeBtn.addEventListener('click', () => resumePeriodic());
 $.photoBtn.addEventListener('click', () => capturePhoto());
+if ($.photoMore) {
+  $.photoMore.addEventListener('click', () => {
+    if (galleryShown >= PHOTO_MAX_SHOWN) return;
+    galleryShown = Math.min(galleryShown + PHOTO_LIMIT, PHOTO_MAX_SHOWN);
+    refreshGallery();
+  });
+}
 $.previewBtn.addEventListener('click', () => togglePreview());
 if ($.timerStartBtn) $.timerStartBtn.addEventListener('click', () => startPhotoTimer());
 if ($.timerStopBtn) $.timerStopBtn.addEventListener('click', () => stopPhotoTimer());

@@ -3627,7 +3627,9 @@ def list_photos(request: Request):
     """照片列表（新的在前）。
 
     ?device_id=（可选，按设备过滤）· ?limit=（可选，默认 20，范围 1-200）
-    返回 photos 元数据数组（含 url，Web 画廊直接用它做 <img src>）。
+    · ?offset=（可选，默认 0，>=0，用于向前翻页）
+    返回 photos 元数据数组（含 url，Web 画廊直接用它做 <img src>）；
+    has_more 表示 offset 之后是否还有更早的行（含已清理墓碑）。
     """
     qp = request.query_params
     device_id = (qp.get("device_id") or "").strip()
@@ -3644,6 +3646,20 @@ def list_photos(request: Request):
             status_code=400,
             content={"code": "INVALID", "ok": False,
                      "error": f"invalid 'limit' (expect 1-{PHOTO_MAX_LIMIT})"},
+        )
+    raw_offset = qp.get("offset")
+    try:
+        offset = int(raw_offset) if raw_offset not in (None, "") else 0
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False, "error": "invalid 'offset'"},
+        )
+    if offset < 0:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'offset' (expect >= 0)"},
         )
 
     conn = _connect()
@@ -3665,8 +3681,8 @@ def list_photos(request: Request):
             + (" AND device_id=?" if device_id else ""), dev_args
         ).fetchone()[0]
         rows = conn.execute(
-            "SELECT * FROM photos" + dev_where + " ORDER BY id DESC LIMIT ?",
-            dev_args + [limit],
+            "SELECT * FROM photos" + dev_where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            dev_args + [limit, offset],
         ).fetchall()
         caps = capture_svc.sessions_by_photo_ids(
             conn, [r["id"] for r in rows])
@@ -3676,6 +3692,8 @@ def list_photos(request: Request):
         status_code=200,
         content={"code": "OK", "ok": True, "count": len(rows), "total": total,
                  "purged_total": purged_total,
+                 "offset": offset,
+                 "has_more": offset + len(rows) < total + purged_total,
                  "device_id": device_id or None,
                  "retention": photo_retention_policy(),
                  "photos": [_photo_view(r, caps.get(int(r["id"]))) for r in rows]},

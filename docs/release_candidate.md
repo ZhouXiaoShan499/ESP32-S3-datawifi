@@ -21,7 +21,7 @@
 | 视觉模型（TorchScript，推理用） | `server/models/vision/vision-mnv3-v1.2.0.ts.pt`　3,731,843 B　SHA-256 `6f82b92b824afac7614aa7fddc6ed84702b8e2158116b5bedd4fe3fcb022c705` | `GET /api/v1/versions` · `model.files[]`；`e2e_acceptance.py` A4.1 与本地文件比对一致 |
 | 视觉模型（源权重） | `server/models/vision/vision-mnv3-v1.2.0.pt`　3,856,725 B　SHA-256 `d087bf6106afbe0fd5c628eb4963a4247ee96e48ec4c79e34241d15925a09320` | `sha256sum` |
 | 标签表 | `server/models/vision/labels.json`　498 B　SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` | `GET /api/v1/versions`；`e2e_acceptance.py` A4.2 一致 |
-| 页面资源 | `server/static/index.html`　91,348 B　SHA-256 `e690c3c6d5fc0b5013dc8b9db3f17f4238b914fb666e91a00305bc460b3582b0`；`server/static/app.js`　278,063 B　SHA-256 `0982a43fc58fe2c6e5d79e9917f4871ae9605dc9024971274196d24b0f6a1806` | `GET /api/v1/versions`；`e2e_acceptance.py` A4.3/A4.4 一致 |
+| 页面资源 | `server/static/index.html`　91,839 B　SHA-256 `b0608e349ea6bdcd595bbbcfcdbccd1aa1e637b36f194dd3dd14ad67d5e141ba`；`server/static/app.js`　279,795 B　SHA-256 `9cfd392ff0d4a3477164bc938e6748203a49c73dc036d1b9644a58cc1d56b337`（2026-12-21 更新：照片画廊分页「加载更多」+ 接口 `offset`/`has_more`；旧冻结值 `index.html` 91,348 B `e690c3c6…`、`app.js` 278,063 B `0982a43f…`） | `GET /api/v1/versions`；`e2e_acceptance.py` A4.3/A4.4 一致 |
 | 时间 / 补传阈值 | `EPOCH_SANE_MS=1_600_000_000_000`；`SENSOR_CLOCK_SKEW_TOL_S` 默认 5 s；`SENSOR_BACKFILL_FLAG_S` 默认 15 s；`SENSOR_EVENT_TTL_S` 默认 300 s；`SENSOR_SYNC_ONLINE_WINDOW_S` 默认 180 s；`TASK_DEFAULT_TIMEOUT_S=60` | `GET /api/v1/sync/policy`；`server/main.py` 常量 |
 | 固件编译环境 | ESP-IDF v5.4.4（`build_idf.bat`） | 构建日志末行 `BUILD_EXIT=0` |
 
@@ -48,7 +48,7 @@
 | `python server/test_reminders.py` | RC=0 · 全部通过 19 项断言（含 #5b 同照片同类型重放不重复提醒） |
 | `python server/test_sync.py` | RC=0 · 全部通过 11 项断言（离线补传 / 幂等 / 注入 / 追溯 / 策略） |
 | `python server/test_faults.py` | RC=0 · 故障用例 14/14 通过（F01–F14，固定时钟 `T0=1766300000`，无随机值） |
-| `python server/e2e_ui_check.py` | 无头浏览器 `ALL 289 UI E2E CHECKS PASSED`（含第 12 分区「离线与补传」：故障注入 / 链路卡 / 消息流水 / 追溯 / 策略表） |
+| `python server/e2e_ui_check.py` | 无头浏览器 `ALL 293 UI E2E CHECKS PASSED`（含第 12 分区「离线与补传」：故障注入 / 链路卡 / 消息流水 / 追溯 / 策略表；照片画廊分页：首屏 12 张 + 「加载更多」按钮与总数） |
 | `python server/e2e_offline_check.py` | 5 项通过（外网不可达时本地视觉推理 / Vosk 离线 / Agent 回退 / 运行位置标注 / 静态页无外链） |
 | `python server/e2e_acceptance.py --base http://127.0.0.1:8766 --label local_ref` | **PASS**：27 通过 / 0 失败 / 1 说明（A5 板端固件自报待上板）；记录 [`docs/acceptance_week18/run_local_ref_20261221-111357.md`](acceptance_week18/run_local_ref_20261221-111357.md)（本机临时 uvicorn + 临时库；口径 `script_simulated_device_http` / `server_injected` / `script_simulated_outbox`，**非真机**） |
 | `python server/demo_sync.py` | 8/8 步通过（近端临时 uvicorn；`source=injected`，无板演示；见 `docs/joint_test_week15.md` 第四节说明） |

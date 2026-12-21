@@ -12,7 +12,7 @@
 | 维度 | 状态 | 说明 |
 |---|---|---|
 | 第 14–18 周代码与服务端 / 页面功能 | ✅ 完成 | 固件 outbox、服务端 `msg_id` 幂等与补传元数据、同步报告 / 状态 / 策略 / 注入 / 追溯 / 版本、第 15 周任务终态治理与 `test_faults.py` 14 例、第 16 周可用性协议与指标脚本、第 17 周个人迁移模块与回放、第 18 周验收脚本 |
-| 本机自测 / 无头浏览器 / 离线隔离 | ✅ 通过 | 服务端 14 个测试脚本全绿；`e2e_ui_check.py` 289 项；`e2e_offline_check.py` 5 项；`personal_migration/test_module.py` 61 项；`check_secrets.py` 通过；固件 `build_idf.bat` `BUILD_EXIT=0` |
+| 本机自测 / 无头浏览器 / 离线隔离 | ✅ 通过 | 服务端 14 个测试脚本全绿；`e2e_ui_check.py` 293 项；`e2e_offline_check.py` 5 项；`personal_migration/test_module.py` 61 项；`check_secrets.py` 通过；固件 `build_idf.bat` `BUILD_EXIT=0` |
 | 第 18 周验收（参考环境） | ✅ 通过 | `docs/acceptance_week18/run_local_ref_20261221-111357.md`：27 通过 / 0 失败 / 1 说明（板端固件自报 A5 待上板） |
 | 第 18 周验收（真机现场） | ⚠ **待补** | 本记录由脚本经 HTTP 模拟板端生成（`script_simulated_device_http`），**未操作真实 ESP32-S3-EYE**；现场步骤见 §2 |
 | 第 16 周真实用户测试 | ⚠ **n=0 待测** | 协议 / CSV 模板 / 指标脚本已就绪；无真实同伴数据，不补造 |
@@ -115,7 +115,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 | 阈值 | `SENSOR_BACKFILL_FLAG_S=15 s`；`SENSOR_CLOCK_SKEW_TOL_S=5 s`；`SENSOR_EVENT_TTL_S=300 s`；`SENSOR_SYNC_ONLINE_WINDOW_S=180 s`；`EPOCH_SANE_MS=1_600_000_000_000` |
 | 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `5eec8660f57617d8487dec6e4e6a28382e1c5dbe3ba3e131e7c4f1c22a3f2ab8`（2026-12-21 12:57 增量重编并烧录 COM5，`FLASH_EXIT=0`、`Hash of data verified`，ESP-IDF v5.4.4；重编后与首次冻结 `f2c27d3c…` 仅差内嵌构建时间，版本以 `fw_version=week18-rc1` + `fw_build` 为准） |
 | 视觉模型 | `vision-mnv3-v1.2.0.ts.pt`　3,731,843 B　SHA-256 `6f82b92b824afac7614aa7fddc6ed84702b8e2158116b5bedd4fe3fcb022c705`；`labels.json` SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` |
-| 页面资源 | `static/index.html` SHA-256 `e690c3c6d5fc0b5013dc8b9db3f17f4238b914fb666e91a00305bc460b3582b0`；`static/app.js` SHA-256 `0982a43fc58fe2c6e5d79e9917f4871ae9605dc9024971274196d24b0f6a1806` |
+| 页面资源 | `static/index.html` 91,839 B SHA-256 `b0608e349ea6bdcd595bbbcfcdbccd1aa1e637b36f194dd3dd14ad67d5e141ba`；`static/app.js` 279,795 B SHA-256 `9cfd392ff0d4a3477164bc938e6748203a49c73dc036d1b9644a58cc1d56b337`（2026-12-21 更新：照片画廊分页「加载更多」，旧冻结值见 `run_local_ref_20261221-111357.md` 快照） |
 
 `GET /api/v1/versions` 实时返回以上版本、规则版本、模型 / 页面 SHA-256 与能力清单；`e2e_acceptance.py` A1–A5 核对过一致（A5 待真机自报）。完整测试命令与结果见 [`docs/release_candidate.md`](../release_candidate.md)。
 
