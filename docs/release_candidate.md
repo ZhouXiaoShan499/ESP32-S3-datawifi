@@ -17,7 +17,7 @@
 | 固件期望版本 | `FW_EXPECTED_VERSION = "week18-rc1"` | `GET /api/v1/versions` · `firmware_expected_version` |
 | 固件版本 / 编译标记 | `main/main.c` `FW_VERSION "week18-rc1"`、`FW_BUILD __DATE__ " " __TIME__`（同步报告携带 `fw_version / fw_build / spool_available`） | 板端 `POST /api/v1/sync/report`；`GET /api/v1/versions` · `firmware` |
 | 规则版本 | 上下文 `ctx-3`（R1–R10）；同步策略 `sync-v1`；提醒动作 5 个 | `GET /api/v1/versions` · `rule_versions` |
-| 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `f2c27d3c38ef49dafffa6cd967294f140b324b7d8d74941a60ddbe710c508439` | `sha256sum`；ESP-IDF v5.4.4 `build_idf.bat` `BUILD_EXIT=0`（本轮未重新编译，哈希与 week15 冻结一致） |
+| 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `5eec8660f57617d8487dec6e4e6a28382e1c5dbe3ba3e131e7c4f1c22a3f2ab8`（2026-12-21 12:57 增量重编并烧录 COM5；`FW_BUILD` 为 `Dec 21 2026 11:04:10`）<br>首次冻结哈希：`f2c27d3c38ef49dafffa6cd967294f140b324b7d8d74941a60ddbe710c508439` | `sha256sum`；ESP-IDF v5.4.4 `build_idf.bat` `BUILD_EXIT=0`；`flash_idf.bat COM5` `FLASH_EXIT=0`、`Hash of data verified`。说明：`FW_BUILD`（`__DATE__ __TIME__`）与 ESP-IDF app descriptor 内嵌构建日期/时间，重编后哈希会变而字节数不变；板端/服务端核对以 `fw_version=week18-rc1` + `fw_build` 为准 |
 | 视觉模型（TorchScript，推理用） | `server/models/vision/vision-mnv3-v1.2.0.ts.pt`　3,731,843 B　SHA-256 `6f82b92b824afac7614aa7fddc6ed84702b8e2158116b5bedd4fe3fcb022c705` | `GET /api/v1/versions` · `model.files[]`；`e2e_acceptance.py` A4.1 与本地文件比对一致 |
 | 视觉模型（源权重） | `server/models/vision/vision-mnv3-v1.2.0.pt`　3,856,725 B　SHA-256 `d087bf6106afbe0fd5c628eb4963a4247ee96e48ec4c79e34241d15925a09320` | `sha256sum` |
 | 标签表 | `server/models/vision/labels.json`　498 B　SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` | `GET /api/v1/versions`；`e2e_acceptance.py` A4.2 一致 |
@@ -55,7 +55,7 @@
 | `python personal_migration/test_module.py` | 全部通过 61 项断言（纯标准库；不依赖 FastAPI / SQLite） |
 | `python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --json` | 0 样本按契约拒绝计算（退出码 3；`--allow-empty` 可生成诚实的 n=0 报告 `docs/usability_week16_report.md`） |
 | `python check_secrets.py` | 干净（源码默认值仍是占位符，未发现内网地址） |
-| `build_idf.bat`（ESP-IDF v5.4.4） | 先前增量编译 `BUILD_EXIT=0`；bin 哈希与冻结一致（本轮未重新编译） |
+| `build_idf.bat`（ESP-IDF v5.4.4） | 2026-12-21 12:57 增量重编 `BUILD_EXIT=0`（0x188780 B，74% free）；随后 `flash_idf.bat COM5` 烧录 `FLASH_EXIT=0`、`Hash of data verified`；bin SHA-256 `5eec8660…`（与首次冻结 `f2c27d3c…` 仅差内嵌构建时间） |
 
 说明：`server/e2e_server_check.py`、`server/e2e_live_check.py`、`server/e2e_full_task.py`、`server/e2e_device_check.py`
 属于第 1–9 周证据，本轮 RC 回归未重跑；真机相关脚本需要开发板，结果见 `docs/delivery_matrix.md`。
@@ -66,7 +66,7 @@
 ## 3. 发布边界与已知限制（如实）
 
 - **参考环境 ≠ 真机**：第 18 周验收运行记录由脚本经 HTTP 模拟板端生成；真机现场验收（`--label site_run`）待补，板端固件自报（A5）待上板转 PASS。
-- **固件未烧录**：`week18-rc1` 已编译（bin 哈希见上），上板后的 LCD（`NET:-- / OUT:N / LOOP:QUEUED`）、板端 outbox（SPIFFS/SD）、`expired_locally`、真实 `applied_at_ms` 回执与物理拔网线补验见 `docs/joint_test_week15.md` §6 与 `reference_env.md` §3。
+- **固件已烧录，上板现场观测待补**：2026-12-21 `flash_idf.bat COM5` 烧录 `week18-rc1` 成功（`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `5eec8660…`）；上电联网后的 LCD（`NET:-- / OUT:N / LOOP:QUEUED`）、板端 outbox（SPIFFS/SD）、`expired_locally`、真实 `applied_at_ms` 回执、物理拔网线补验与 `site_run`（A5 转 PASS）仍待现场记录，见 `docs/joint_test_week15.md` §6 与 `reference_env.md` §3。
 - **端侧推理未接入**：视觉 / 语音推理运行在近端边缘主机（电脑），`target_device_inference=false`，保留「近端边缘验证，目标设备验收待补」。
 - **未实现能力**：真实 GNSS、4G 双链路切换（`switching_notice` 仅展示提示）、VPS 公网部署（局域网口径，迁移手册已给）。
 - **第 16 周用户测试 n=0**：协议、CSV 模板与指标脚本就绪；无真实参与者数据，不补造。

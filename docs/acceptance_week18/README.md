@@ -113,7 +113,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 | 固件期望 / 固件 | `FW_EXPECTED_VERSION = "week18-rc1"`；`main/main.c` `FW_VERSION "week18-rc1"` + `FW_BUILD`（编译时间） |
 | 规则版本 | 上下文 `ctx-3`（R1–R10）；同步策略 `sync-v1`；提醒动作 5 个 |
 | 阈值 | `SENSOR_BACKFILL_FLAG_S=15 s`；`SENSOR_CLOCK_SKEW_TOL_S=5 s`；`SENSOR_EVENT_TTL_S=300 s`；`SENSOR_SYNC_ONLINE_WINDOW_S=180 s`；`EPOCH_SANE_MS=1_600_000_000_000` |
-| 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `f2c27d3c38ef49dafffa6cd967294f140b324b7d8d74941a60ddbe710c508439`（`BUILD_EXIT=0`，ESP-IDF v5.4.4） |
+| 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `5eec8660f57617d8487dec6e4e6a28382e1c5dbe3ba3e131e7c4f1c22a3f2ab8`（2026-12-21 12:57 增量重编并烧录 COM5，`FLASH_EXIT=0`、`Hash of data verified`，ESP-IDF v5.4.4；重编后与首次冻结 `f2c27d3c…` 仅差内嵌构建时间，版本以 `fw_version=week18-rc1` + `fw_build` 为准） |
 | 视觉模型 | `vision-mnv3-v1.2.0.ts.pt`　3,731,843 B　SHA-256 `6f82b92b824afac7614aa7fddc6ed84702b8e2158116b5bedd4fe3fcb022c705`；`labels.json` SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` |
 | 页面资源 | `static/index.html` SHA-256 `e690c3c6d5fc0b5013dc8b9db3f17f4238b914fb666e91a00305bc460b3582b0`；`static/app.js` SHA-256 `0982a43fc58fe2c6e5d79e9917f4871ae9605dc9024971274196d24b0f6a1806` |
 
@@ -140,7 +140,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 | 真实 GNSS 定位 | **未完成** | 设备未配 GNSS 模块；`position` 源目前由已登记 AP 的 `network` 观测派生（`ok/no_fix/failed/stale/never` 五态） | 接入 GNSS 模组后新增真实观测源并登记 AP 派生与 GNSS 优先级 |
 | 4G 双链路切换 | **未实现** | `switching_notice` 只是「仅展示」注入，不拦请求、不冒充切换 | 需要 4G 模组与双链路管理；未实现前不宣称通过 |
 | 物理拔网线现场验证 | **待现场** | 已用服务端真闸门 `offline` 注入验证同口径（拒绝 + 补传 + 原观测时间）；注入不等同拔网线 | 现场按 §2.3 真机步骤补一次物理拔网线与记录 |
-| 真机烧录 / 上板记录 | **待现场** | 固件 `week18-rc1` 已编译（`BUILD_EXIT=0`），未上板；`e2e_acceptance.py` A5（板端自报固件版本）当前为 INFO | 烧录后运行 `--label site_run`，A5 转 PASS，更新 `reference_env.md` §3 登记 |
+| 真机烧录 / 上板记录 | **已烧录，上板现场验收待补** | 2026-12-21 `flash_idf.bat COM5` 烧录 `week18-rc1` 成功（`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `5eec8660…`）；上电联网后的现场观测未做，`e2e_acceptance.py` A5（板端自报固件版本）当前为 INFO | 板端上电联网后运行 `--label site_run`，A5 转 PASS，更新 `reference_env.md` §3 登记 |
 | 第 16 周真实同伴测试 | **待测（n=0）** | 无真实参与者样本，按口径不补造；指标脚本 0 样本拒绝计算 | 按 [`usability_week16_protocol.md`](../usability_week16_protocol.md) 执行后填 CSV 并重跑 `usability_metrics.py --report` |
 | 第 8 周真机正常样本 / 第 9 周真语音协同 / 第 6 周实测首反馈耗时 / 第 12 周长窗口对照 / 第 3 周双人走查时间线 | **待补** | 依 [`delivery_matrix.md`](../delivery_matrix.md) 第三节 | 现场有板时逐项补记录并更新矩阵 |
 | VPS 公网部署 | **未租用** | 当前为局域网远程口径；迁移步骤按 [`vps_full_service_deploy.md`](../vps_full_service_deploy.md) | 需要公网时迁移 |

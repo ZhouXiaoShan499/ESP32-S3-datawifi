@@ -31,7 +31,7 @@
 | 代码提交 | `3933c89311c0509757955d95b7f8dc5e2ab0b395`（分支 `feature/offline-sync-week14`） |
 | 服务端版本 | `SERVER_VERSION = "v1.0.0-rc1"`（`server/main.py:110`） |
 | 固件期望版本 | `FW_EXPECTED_VERSION = "week18-rc1"`（`:111`）；固件 `main/main.c:114` `FW_VERSION "week18-rc1"`、`:115` `FW_BUILD __DATE__ " " __TIME__` |
-| 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `f2c27d3c38ef49dafffa6cd967294f140b324b7d8d74941a60ddbe710c508439`（`BUILD_EXIT=0`） |
+| 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `f2c27d3c38ef49dafffa6cd967294f140b324b7d8d74941a60ddbe710c508439`（`BUILD_EXIT=0`；2026-12-21 增量重编并烧录 COM5 后为 `5eec8660…`，仅内嵌构建时间不同，见 `release_candidate.md`） |
 | 视觉模型（TorchScript） | `server/models/vision/vision-mnv3-v1.2.0.ts.pt`　3,731,843 B　SHA-256 `6f82b92b824afac7614aa7fddc6ed84702b8e2158116b5bedd4fe3fcb022c705` |
 | 视觉模型（源权重） | `server/models/vision/vision-mnv3-v1.2.0.pt`　3,856,725 B　SHA-256 `d087bf6106afbe0fd5c628eb4963a4247ee96e48ec4c79e34241d15925a09320` |
 | 标签表 | `server/models/vision/labels.json`　498 B　SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` |
@@ -163,7 +163,7 @@ submitted ──claim──▶ dispatched ──ack──▶ acked ──upload/
 
 | # | 剩余问题 | 现状 | 补验安排 | 负责方 |
 |---|---|---|---|---|
-| 1 | 固件 `expired_locally` 与「控制任务不入 outbox」未真机验证 | 代码完成、`BUILD_EXIT=0`；bin SHA-256 `f2c27d3c…` | 烧录 COM5 后：下发 pause 且让板端离线超过 `expires_at` → 串口 `[task] … expired before claim - not executing` + 服务端审计 `fail(expired_locally)`；断网时下发 pause → outbox 文件数不增、日志无 `[outbox] enqueue kind=ctrl` | 固件/联合调试 |
+| 1 | 固件 `expired_locally` 与「控制任务不入 outbox」未真机验证 | 代码完成、`BUILD_EXIT=0`；bin SHA-256 `5eec8660…`（2026-12-21 重编烧录 COM5，`FLASH_EXIT=0`，版本 `week18-rc1`） | 烧录 COM5 后：下发 pause 且让板端离线超过 `expires_at` → 串口 `[task] … expired before claim - not executing` + 服务端审计 `fail(expired_locally)`；断网时下发 pause → outbox 文件数不增、日志无 `[outbox] enqueue kind=ctrl` | 固件/联合调试 |
 | 2 | 真机 outbox 补传全流程（`demo_sync.py` 仅近端模拟） | 近端临时 uvicorn 8/8 步通过（`source=injected`） | 按 `docs/offline_sync_week14.md` 第 5 节真机验收：注入 offline → LCD `OUT:N`/`LOOP:QUEUED` → 清除 → 日志 `[outbox] flush … -> OK`、页面补传延迟正确 | 联合调试 |
 | 3 | 板端 `applied` 是否携带可信 `applied_at_ms` | 服务端口径已定；固件本轮未新增该字段（缺省按拒收处理） | 上板确认固件 `task_post_applied` 是否带 `applied_at_ms`；若不带，过期后回执按 410 审计处理并记录现场 | 固件 |
 | 4 | 语音上传 `msg_id/ts_ms` 真机携带 | 服务端已支持并测试（F11） | 烧录后断网说一句 → 恢复补传 → `/api/v1/voice/latest` 查 `msg_id` 与补传延迟 | 固件/联合调试 |
