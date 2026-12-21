@@ -86,7 +86,7 @@
 ## 6. 已知边界（不属于第 14 周）
 
 - **不宣称实现 4G 切换**：`switching_notice` 只是展示提示；真实链路由故障注入模拟。
-- **迟到上传与超时任务**：板端补传的按需任务若在补传前服务端已判 `timeout`，当前服务端 `store_upload / store_photo_row` 可能把任务「复活」——留待第 15 周（取消接口 / `cancelled` 状态 / applied 有效期 / `test_faults.py`）处理。
+- **迟到上传与超时任务（已在第 15 周关闭）**：第 14 周时 `store_upload / store_photo_row` 可能把已判 `timeout` 的任务「复活」；第 15 周已改为：入库前先惰性过期，任务已终态（`timeout/cancelled/failed`）时数据只作历史留档（`late_for_task=1`、回执 `late:true`）且不回改任务状态，并新增取消接口 `POST /api/v1/tasks/{request_id}/cancel` 与 `applied` 有效期口径。见 `docs/joint_test_week15.md`。
 - 断网期间板端无法向服务端报 `offline`；离线状态由服务端「窗口内无证据 → unknown / 注入 → injected」体现，恢复时板端立刻发 `reconnect`。
 - outbox 不做 application 层压缩；照片单帧 ≤ 256 KB，超出不入队（日志提示）。
 

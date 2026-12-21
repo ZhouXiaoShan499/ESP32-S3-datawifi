@@ -1,0 +1,13 @@
+seq,device_id,msg_id,source,outcome,ts_ms,received_at,late_for_task,note
+1,demo-dev-01,obs-net-0001,network,ok,1766299900000,1766299900.0,false,实时成功观测
+2,demo-dev-01,obs-clk-0001,clock,ok,1766299600000,1766299600.0,false,很久以前的成功（用于陈旧）
+3,demo-dev-01,obs-imu-0001,imu,ok,1766299905000,1766299905.0,false,IMU 观测成功
+4,demo-dev-01,obs-imu-0002,imu,ok,1766299915000,1766299915.0,false,IMU 较新成功
+5,demo-dev-01,obs-net-0001,network,ok,1766299920000,1766299920.0,false,同一 msg_id 重放（应幂等）
+6,demo-dev-01,obs-net-0002,network,fail,1766299870000,1766299940.0,false,旧的失败观测补传到得（回看原观测时间）
+7,demo-dev-01,obs-pos-0001,position,no_fix,1766299960000,1766299960.0,false,AP 未登记位置无解
+8,demo-dev-01,obs-cam-0001,camera,fail,1766299980000,1766299980.0,false,摄像头失败
+9,demo-dev-01,obs-voc-0001,voice,ok,12345,1766299985.0,false,未对时板端（ts_ms 不可信回退接收时刻）
+10,demo-dev-01,obs-imu-0003,imu,ok,1766299995000,1766299996.0,false,实时成功（延迟 1 s）
+11,demo-dev-01,x,imu,ok,1766299999000,1766299999.0,false,非法 msg_id（应拒绝）
+12,demo-dev-02,obs-net-0001,network,ok,1766299970000,1766299970.0,false,另一台设备同名 msg_id（跨设备隔离）

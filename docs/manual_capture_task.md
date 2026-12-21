@@ -484,7 +484,7 @@ I (140010) app: [ctrl] pause window elapsed - periodic uploads resumed
 | 到期 | **惰性归零**：`_lazy_reset_control()` 在每次读控制状态时把 `paused_until <= now` 的行置回未暂停（与 `_expire_stale_tasks()` 同一哲学，无后台线程）；归零后保留 `request_id` 便于追溯 |
 | 板端上报终点 | `applied` 的可选 body `{"paused_until_ms": …}`：在 `[now-5s, now+duration_s+60s]` 内才采纳，使页面倒计时与板端自动恢复时刻一致；超出则回退 `now + duration_s` |
 | 幂等重放 | 板端 POST 成功但响应丢失时会重试：任务已 `completed` 且控制行就是这条任务写的 → `updated=false, replay=true`，**不改写 `paused_until`**（否则重试会把暂停窗口越推越晚） |
-| 迟到回执 | 任务已被判 `timeout`、但板端其实已生效时，`applied` **仍然**写 `device_control`（否则页面显示"上报中"而板端静默 120 s，与真相源矛盾）；但若已有更新的控制任务存在（`stale=true`）则不覆盖 |
+| 迟到回执（第 15 周更新） | 任务已判 `timeout` 时，仅当 `applied` 带**可信板端 `applied_at_ms` 且 ≤ `expires_at * 1000`** 才接受：200 `late_receipt=true`，timeout → `completed` 并写 `device_control`；无 `applied_at_ms` 或超过 `expires_at` → `410 TASK_EXPIRED`，已取消 → `410 TASK_CANCELLED`，**只写 `task_receipts` 审计、不动 `device_control`**；已有更新控制任务（`stale=true`）时旧回执不覆盖。详见 `docs/joint_test_week15.md` |
 | 历史兼容 | 老库用 `_migrate_tasks_columns()` 补 `kind`（默认 `'capture'`）/ `duration_s`；`_task_view()` 对 `kind` 缺失也按 `capture` 处理 |
 
 `GET /api/v1/control` 的返回：`periodic_paused` / `paused_until`(+`_str`) / `remaining_s` /
