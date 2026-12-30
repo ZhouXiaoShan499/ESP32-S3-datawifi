@@ -17,7 +17,7 @@ set "PY=D:\anaconda\python.exe"
 if not exist "%PY%" set "PY=python"
 
 echo [worker] python  = %PY%
-echo [worker] endpoint = VPS_BASE or the default in server\remote_worker.py
+echo [worker] endpoint = VPS_BASE or CONFIG_SENSOR_SERVER_URL in sdkconfig
 "%PY%" server\remote_worker.py %*
 echo [worker] exit=%errorlevel%
 

@@ -14,6 +14,8 @@ onnxruntime）约 100 MiB、语音（vosk + 中文模型）约 76 MiB，再叠�
 
 凭据优先取环境变量 VPS_USER / VPS_PASS，否则读仓库根目录 sdkconfig 里的
 CONFIG_SENSOR_BASIC_USER / _PASS（与板端同一组账号）。
+VPS 地址同理不写死在代码里：优先取环境变量 VPS_BASE，否则从 sdkconfig 的
+CONFIG_SENSOR_SERVER_URL 去掉 /api/v1/upload 后缀派生（与板端同一地址）。
 """
 import argparse
 import base64
@@ -29,21 +31,49 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-BASE = os.environ.get("VPS_BASE", "http://123.58.43.162/groups/zhouxiaoshan")
 SDKCONFIG = os.path.join(os.path.dirname(HERE), "sdkconfig")
+_UPLOAD_SUFFIX = "/api/v1/upload"
 
 # 一张照片/一条录音最多试几次。VPS 侧的待处理条件是「没有结果或有 error」，
 # 而回写失败的记录不会被改写 —— 不设上限就会每 20 s 重试同一张，永远不停。
 MAX_ATTEMPTS = 3
 
 
+def _sdkconfig_value(key):
+    """读 sdkconfig 里某个字符串配置；文件缺失或没配返回 None。"""
+    try:
+        txt = open(SDKCONFIG, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    m = re.search(r'^%s="([^"]*)"' % re.escape(key), txt, re.M)
+    return m.group(1) if m else None
+
+
+def _base():
+    """VPS base：VPS_BASE 环境变量优先，否则由 sdkconfig 的上传地址派生。"""
+    base = (os.environ.get("VPS_BASE") or "").strip()
+    if not base:
+        url = (_sdkconfig_value("CONFIG_SENSOR_SERVER_URL") or "").strip()
+        if url.endswith(_UPLOAD_SUFFIX):
+            base = url[:-len(_UPLOAD_SUFFIX)]
+    if not base:
+        raise SystemExit(
+            "缺少 VPS 地址：设置环境变量 VPS_BASE，或在 sdkconfig 配置 "
+            "CONFIG_SENSOR_SERVER_URL（形如 http://<地址>/api/v1/upload）")
+    return base.rstrip("/")
+
+
 def _creds():
     u, p = os.environ.get("VPS_USER"), os.environ.get("VPS_PASS")
     if u and p:
         return u, p
-    txt = open(SDKCONFIG, "r", encoding="utf-8", errors="replace").read()
-    return (re.search(r'^CONFIG_SENSOR_BASIC_USER="([^"]*)"', txt, re.M).group(1),
-            re.search(r'^CONFIG_SENSOR_BASIC_PASS="([^"]*)"', txt, re.M).group(1))
+    u = _sdkconfig_value("CONFIG_SENSOR_BASIC_USER")
+    p = _sdkconfig_value("CONFIG_SENSOR_BASIC_PASS")
+    if u is None or p is None:
+        raise SystemExit(
+            "缺少凭据：设置 VPS_USER/VPS_PASS，或检查 sdkconfig (%s) 里的 "
+            "CONFIG_SENSOR_BASIC_USER / _PASS" % SDKCONFIG)
+    return u, p
 
 
 def _auth():
@@ -52,7 +82,7 @@ def _auth():
 
 
 def api(method, path, body=None, raw=False, timeout=60):
-    url = BASE + path
+    url = _base() + path
     data = None
     headers = {"Authorization": _auth()}
     if body is not None:
