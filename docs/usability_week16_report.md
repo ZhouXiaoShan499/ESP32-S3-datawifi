@@ -1,6 +1,6 @@
 # 第 16 周：任务与运行数据检验体验报告
 
-> 生成时间：%s　生成脚本：`server/usability_metrics.py`
+> 生成时间：2026-12-30 13:16　生成脚本：`server/usability_metrics.py`
 > 输入：`docs/usability/round2/sessions.csv`（0 行有效记录，0 位匿名参与者）
 > 方案与口径：`docs/usability_week16_protocol.md`
 

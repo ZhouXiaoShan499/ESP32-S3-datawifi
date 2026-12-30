@@ -2,9 +2,9 @@
 
 > 对象：`data_capture_sim`（ESP32-S3-EYE 固件 + FastAPI 服务端 + 原生 Web）
 > 依据：课程 12 周表 + 第 13 周课表（连接目标端推理与联网服务）+ 第 14–18 周课表（离线补传、联合测试与故障归属、可用性、个人迁移、验收）
-> 口径日期：2026-12-21　分支：`feature/offline-sync-week14`（基于 `feat/position-five-state`）
-> 部署口径：**本机即服务端（局域网远程）**，无租用 VPS；如后续租用 VPS，按
-> [`vps_full_service_deploy.md`](vps_full_service_deploy.md) 迁移即可，不重构。
+> 口径日期：2026-12-30（原冻结 2026-12-21）　分支：`main`（`43fc082`，由 `feature/offline-sync-week14` 及 PR #7/#8/#9/#10 squash 合并）
+> 部署口径：**局域网本机服务端可独立复现；同时已部署远程 VPS（`vps_upload/` 已忽略不入库，视觉/语音推理经本机 `remote_worker.py` 代跑）**。迁移与部署步骤见
+> [`vps_full_service_deploy.md`](vps_full_service_deploy.md)。
 > 合并验收报告：[`docs/acceptance_week18/README.md`](acceptance_week18/README.md)　版本冻结：[`docs/release_candidate.md`](release_candidate.md)　参考环境：[`reference_env.md`](../reference_env.md)
 > 本文档是答辩时的目录页：一行一周，四列可点击证据；行号以当前分支为准，代码变了以符号名为准。
 
@@ -14,7 +14,7 @@
 
 | 周 | 课表要求 | 实现位置（文件:行号） | 验收证据（命令或文件） | 状态 |
 |---|---|---|---|---|
-| 1 | 采集—存储—Web；部署到远程空间 | 上传与入库：`server/main.py:2983`（`POST /api/v1/upload`）、表 `uploads`/`samples`（`server/main.py:976`/`999`）；查询：`server/main.py:8189`（`GET /api/v1/uploads`）；Web 挂载：`server/main.py:643`（`/ui`）；页面：`server/static/index.html`、`server/static/app.js`；启动脚本：`start_server.bat`；部署文档：`docs/vps_full_service_deploy.md`、`README.md`「快速开始」 | `python server/test_receive.py`；`python server/e2e_server_check.py`；`README.md` 快速开始（局域网访问 `http://<本机IP>:8000/ui/`） | ✅ 局域网远程可复现；真 VPS 未租用（迁移清单已给） |
+| 1 | 采集—存储—Web；部署到远程空间 | 上传与入库：`server/main.py:2983`（`POST /api/v1/upload`）、表 `uploads`/`samples`（`server/main.py:976`/`999`）；查询：`server/main.py:8189`（`GET /api/v1/uploads`）；Web 挂载：`server/main.py:643`（`/ui`）；页面：`server/static/index.html`、`server/static/app.js`；启动脚本：`start_server.bat`；部署文档：`docs/vps_full_service_deploy.md`、`README.md`「快速开始」 | `python server/test_receive.py`；`python server/e2e_server_check.py`；`README.md` 快速开始（局域网访问 `http://<本机IP>:8000/ui/`） | ✅ 局域网与远程 VPS 均已部署可复现（`vps_upload/` 不入库，凭据隔离） |
 | 2 | Web 远程采集；请求—回执—完成/失败/超时 | 任务状态机：`server/main.py:4880`（`POST /tasks`）、`:5033`（`GET /tasks/next`）、`:5237` ack、`:5279` fail、`:5337` applied；惰性超时：`server/main.py:2516`（`_expire_stale_tasks`，上限 `TASK_DEFAULT_TIMEOUT_S` `:162`）；板端轮询：`main/main.c:5309`（`task_poll_task`） | `python server/test_receive.py`；`docs/manual_capture_task_acceptance.md`（含关机/重复点击/超时记录）；`docs/manual_capture_task.md` | ✅ |
 | 3 | 按键触发—本地反馈—远端显示—回应/取消 | 固件：`main/main.c:5527`（`loop_trigger_button_cb`）、`:5553`/`:5591`（回应/取消）、`:5735`（`loop_task`）、`:5388`–`:5454`（灯效）；服务端：`server/main.py:5511`（`POST /events/trigger`）、`:5594`（`POST /events/respond`）、`:5778`（`GET /events`）；页面：`server/static/index.html` `#panel-event` | `python server/test_events.py`（33 项）；`python server/e2e_ui_check.py`（事件闭环段）；`docs/loop_trigger_callback.md` | ✅ 代码与自测；文档里双人走查时间线待补 |
 | 4 | 自然语言分别映射「查记录」与「请求采集」 | 解析：`server/agent/nlu.py:47`（`NLUParser.parse`，返回 `parser_mode`/`parser_model`/`fallback_reason`）、`:159`/`:173`–`186`（位置/坐标问法 → `query_context`）；路由与工具注册：`server/agent/router.py:23`–`:30`（12 个受限工具）；工具：`server/agent/tools/query_history.py:8`/`:89`、`capture.py:11`、`photo.py:11`、`task.py:11`/`:225`/`:248`、`events.py:12`/`:71`、`context.py:19`/`:47`；提示词：`server/agent/prompt.py:23`/`:155`（`.replace("{allowed_devices}", …)` 修复真实 LLM 模板花括号 KeyError）；接口：`server/agent/api.py:199`（`POST /agent/chat`）、`:350`/`:463`（响应带实际解析模式三字段） | `python server/test_agent.py`（26 项，含位置/坐标 4 例防编造坐标、`parser_mode` / `fallback_reason` / LLM 模拟成功 / LLM 调用失败回退 / `/clarify`）；`docs/ai_agent_work_log.md`；`docs/ai_agent_event_loop_fix_work_log.md` | ✅ |
@@ -32,7 +32,7 @@
 | 15 | 重复、迟到、过期任务联调；故障归属到 firmware / server / web；确定性修复与自测；版本冻结 | 服务端：`server/main.py`（`TASK_TERMINAL_STATES`、`POST /api/v1/tasks/{rid}/cancel`、`store_upload`/`_store_photo_row` 惰性过期后判终态迟到留档 `late_for_task=1`、`applied` 可信 `applied_at_ms ≤ expires_at` 才 `late_receipt` 否则 410 审计 `task_receipts`、`newer` 检查、事件终态不可变）；固件：`main/main.c`（领取时 `expires_at` 校验 → `fail(error=expired_locally)`、控制任务不入 outbox、同步报告带 `fw_version/fw_build/spool_available`）；文档：`docs/joint_test_week15.md`、`docs/manual_capture_task.md` §8.2 口径更新 | `python server/test_faults.py`（F01–F14 全通过，固定时钟无随机）；`python server/test_reminders.py`（19 项，#5b 同照片重放不重复提醒）；`python server/test_sync.py`；`docs/joint_test_week15.md`（真实暴露并修复 2 个服务端缺陷 + 3 处测试口径修正） | ✅ 服务端代码 / 确定性自测；⚠ 固件 `expired_locally`、控制任务不入 outbox、真实 `applied_at_ms` 上板待补 |
 | 16 | 任务与运行数据检验体验：协议、匿名口径、两轮对比、指标（n 与 Wilson 区间）、不补造样本 | 文档与数据：`docs/usability_week16_protocol.md`（5 场景 / 同伴测试口径 / 同意书 / 匿名编号）、`docs/usability/round2/sessions.csv`（仅表头，0 样本）、`docs/usability/round2/observation_template.md`；脚本：`server/usability_metrics.py`（校验、Wilson 区间、0 样本拒绝计算、`--report` 生成报告）；报告：`docs/usability_week16_report.md` | `python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --json`（0 样本退出码 3）；`--allow-empty --report docs/usability_week16_report.md`；第 9 周基线明确标非用户样本 | ⚠ 协议 / 模板 / 工具就绪；**真实同伴参与者 n=0（待测，不补造）** |
 | 17 | 个人项目迁移：抽离与框架无关的判据；替换输入场景（CSV 回放）；输入/状态/输出/失败处理说明与修改前后对照 | `personal_migration/sensor_evidence.py`（五态判据、原观测时间口径、`msg_id` 幂等 / 补传 / 迟到标记）、`personal_migration/replay_csv.py`、`personal_migration/sample_stream.csv`（12 行）、`personal_migration/test_module.py`；说明：`docs/personal_explanation_week17.md`（含 F08 真实修复 diff 与前后对照） | `python personal_migration/test_module.py`（61 项断言，纯标准库，不依赖 FastAPI / SQLite）；`python personal_migration/replay_csv.py --csv personal_migration/sample_stream.csv` | ✅ 可独立运行与回归 |
-| 18 | 现场验收：一条正常任务 + 一条异常恢复；核对版本、运行位置与数据来源；合并第 1–17 周证据；参考环境补验登记 | 脚本：`server/e2e_acceptance.py`（28 项核对，写运行记录）；合并报告：`docs/acceptance_week18/README.md`；运行记录：`docs/acceptance_week18/run_local_ref_20261221-111357.md`；版本冻结：`docs/release_candidate.md`；参考环境：`reference_env.md`（能替代/不能替代 + 补验登记表） | `python server/e2e_acceptance.py --base http://127.0.0.1:8766 --device esp32s3-eye-accept --label local_ref`（27 PASS / 0 FAIL / 1 INFO：板端固件自报待上板）；`docs/acceptance_week18/README.md` | ✅ 参考环境验收（`script_simulated_device_http` / `server_injected` / `script_simulated_outbox`）；⚠ **真机现场验收（`--label site_run`）待补** |
+| 18 | 现场验收：一条正常任务 + 一条异常恢复；核对版本、运行位置与数据来源；合并第 1–17 周证据；参考环境补验登记 | 脚本：`server/e2e_acceptance.py`（28 项核对，写运行记录）；合并报告：`docs/acceptance_week18/README.md`；运行记录：`docs/acceptance_week18/run_local_ref_20261221-111357.md`；版本冻结：`docs/release_candidate.md`；参考环境：`reference_env.md`（能替代/不能替代 + 补验登记表） | `python server/e2e_acceptance.py --base http://127.0.0.1:8766 --device esp32s3-eye-accept --label local_ref`（27 PASS / 0 FAIL / 1 INFO：板端固件自报待上板）；`docs/acceptance_week18/README.md` | ✅ 参考环境 + **VPS 现场验收**（`docs/acceptance_week18/run_site_run_20261230-142832.md`：28 PASS / 0 FAIL / 0 INFO，A5 真板自报 `week18-rc1`；C/D 仍为脚本模拟板端 HTTP + 服务端注入）；⚠ 物理拔网线 / 板端 LCD·outbox 观测待补 |
 
 **统计（第 1–18 周）：** 第 1–13 周：9 周达标（第 1、2、3、4、5、6、7、11、12 周）；4 周代码 / 本地验证完成但真机或端侧证据待补（第 8、9、10、13 周）。
 第 14–18 周：第 14、15、17、18 周代码 / 自测 / 参考环境完成（第 14、15、18 周的真机上板项待现场）；第 16 周协议 / 模板 / 工具就绪但**真实参与者 n=0**。
@@ -82,7 +82,7 @@
 | 第 10 周位置 `bssid` | 烧录带 `bssid` 的固件 → 在当前 AP 下 POST 观测 → 页面「填入当前 AP」登记 → 注销 | `/sources` 位置源在 `no_fix`（橙）↔ `ok`（绿）间切换；记录 RSSI 抖动幅度；`/context` 原始明细 `time_basis` 显示「按原观测时间」 | 第 10 周 |
 | 第 13 周目标端推理接入记录 | 端侧部署推理（如 ESP-DL 量化模型）或明确记为未达成 + 原因；至少记录一条真实端侧推理（设备/固件/模型校验和/输入/输出/耗时/复现步骤） | 有真实记录后才可把 `target_device_inference` 改为 `true` 并撤下「近端边缘验证，目标设备验收待补」说明；**不得用近端主机推理或模拟输出充数** | 第 13 周 |
 | 第 6 周首反馈耗时 | 真实说一句并记录「本地反馈」与「Agent 完成」两列 | 一条实测耗时记录 | 第 6 周 |
-| 第 14/15/18 周真机离线补传与 outbox | 烧录 `week18-rc1` → 注入 `offline` 或**物理拔网线** → 板端 LCD `NET:--`/`OUT:N`、闭环 `LOOP:QUEUED`、串口 `[outbox] enqueue` → 恢复 → `[outbox] flush … -> OK`、`[sync] report event=flush` → 页面「离线与补传」流水标「补传」且原观测时间/补传时间正确 | 真机现场跑 `python server/e2e_acceptance.py --base http://<服务端IP>:8000 --device <真机 device_id> --label site_run`，A5 板端自报 `fw_version=week18-rc1` 为 PASS，运行记录存 `docs/acceptance_week18/run_site_run_*.md` | 第 14/15/18 周 |
+| 第 14/15/18 周真机离线补传与 outbox | 烧录 `week18-rc1` → 注入 `offline` 或**物理拔网线** → 板端 LCD `NET:--`/`OUT:N`、闭环 `LOOP:QUEUED`、串口 `[outbox] enqueue` → 恢复 → `[outbox] flush … -> OK`、`[sync] report event=flush` → 页面「离线与补传」流水标「补传」且原观测时间/补传时间正确 | **已部分完成**（2026-12-30）：VPS 现场已跑 `site_run`（`run_site_run_20261230-142832.md`，28 PASS），A5 真板自报 `week18-rc1` PASS；**余下**：物理拔网线 / 板端 LCD `NET:-- / OUT:N`、串口 `[outbox] enqueue/flush`、断电恢复现场观测 | 第 14/15/18 周 |
 | 第 15 周固件过期与控制任务 | 离线时下发 pause 并超过 `expires_at` → 串口 `expired_locally` 且服务端审计 `fail(expired_locally)`；断网时下发 pause → outbox 文件数不增 | `docs/joint_test_week15.md` §6 #1 判据 | 第 15 周 |
 | 物理拔网线 | 现场真拔网线 / 路由器断网再恢复 | 板端 `NET:--` → 重连首轮 `[outbox] flush … -> OK` 日志 + 页面补传记录 | 第 14/15 周 |
 | 第 16 周真实同伴测试 | 按 `docs/usability_week16_protocol.md` 招募 ≥18 岁自愿同伴完成 5 场景 | `docs/usability/round2/sessions.csv` 填入真实匿名行，`usability_metrics.py --report` 输出 n>0 指标 | 第 16 周 |
@@ -117,7 +117,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 --device <真�
 
 ---
 
-## 五、第 14–18 周新增证据（2026-12-21，`feature/offline-sync-week14`）
+## 五、第 14–18 周新增证据（2026-12-21，已 squash 合并至 `main`）
 
 代码提交：`3933c89311c0509757955d95b7f8dc5e2ab0b395`；版本冻结与完整自测清单见
 [`release_candidate.md`](release_candidate.md)，合并验收报告见
@@ -135,3 +135,16 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 --device <真�
 | 第 18 周：验收脚本（版本 A1–A5 / 运行位置 B1–B3 / 正常任务 C1–C7 / 异常恢复 D1–D10，写运行记录）、参考环境补验登记、发布候选冻结 | `server/e2e_acceptance.py`、`docs/acceptance_week18/README.md`、`docs/acceptance_week18/run_local_ref_20261221-111357.md`、`docs/release_candidate.md`、`reference_env.md` | `python server/e2e_acceptance.py --base http://127.0.0.1:8766 --label local_ref`（27 PASS / 0 FAIL / 1 INFO）；真机 `--label site_run` 待现场 |
 | 旧文档口径对齐：迟到回执决策更新；第 14 周遗留「迟到复活超时任务」关闭 | `docs/manual_capture_task.md` §8.2、`docs/offline_sync_week14.md` §6、`docs/joint_test_week15.md` §5.3 | `test_faults.py` F08 / F04–F07 |
 | 凭据与提交边界 | `check_secrets.py`；`vps_upload/` 未提交 | `python check_secrets.py` 干净 |
+
+---
+
+## 六、2026-12-30 现场验收与 VPS 部署对齐
+
+| 项 | 内容 | 证据 |
+|---|---|---|
+| 固件重编并烧录 COM3 | 本机 ESP-IDF 仅存 v5.4.3（5.4.4 已不存在）；移走旧 `build/` 后全量重编 `BUILD_EXIT=0`（1,600,320 B，SHA-256 `fa5512f6…`，含 `week18-rc1` 串），`flash_idf.bat COM3` → `FLASH_EXIT=0`、`Hash of data verified`；上电后 `[upload] OK … http=201` 持续、`[sync] report … http=201`、`[outbox] … flushed=2` | `build_log.txt`、`flash_log.txt`、串口抓取（2026-12-30 13:50） |
+| VPS 部署当前服务端 | 远端原为 12-21 旧版（`/sync/report` 404、`/versions` 不存在）；同步 `main.py`（510,096 B）、`capture_service.py`、`voice_asr.py`、`agent/`、`vision/`、`labels.json`、`static/app.js` 并重启；28 个 `/api/v1` GET 全 200 | `docs/vps_full_service_deploy.md` §10 |
+| 资源哈希与仓库对齐（第 18 周 A4 口径不打折） | ① `vision-mnv3-v1.2.0.ts.pt`（3.7 MB）随包部署到 VPS `models/vision/`；② VPS `static/index.html` 恢复为与本地**逐字节一致**，子路径适配改由 `vps_upload/app/server.py` 启动器**响应期注入**（fetch 前缀包装 + 页脚相对链接），`/api/v1/versions` 报出的 SHA-256 与仓库一致 | `GET /api/v1/versions` 四项 `match_local=True`；`/ui/` 响应与本地页面仅差注入段（30 行 diff） |
+| 验收脚本支持 Basic | `server/e2e_acceptance.py` 新增 `--basic USER:PASS`（nginx 全路径 Basic）；命令行记录与运行记录里**剔除口令** | `server/e2e_acceptance.py`；`" + RUN + "` |
+| 现场验收运行记录 | `--base http://123.58.43.162/groups/zhouxiaoshan --device esp32s3-eye-accept --label site_run` → **28 PASS / 0 FAIL / 0 INFO**；A5 由真板 `esp32s3-eye-0001` 自报 `week18-rc1`（`fw_build=Dec 30 2026 13:47:08`） | [`docs/acceptance_week18/" + RUN + "`](acceptance_week18/" + RUN + ") |
+| 仍未做（如实） | 物理拔网线 / 板端 LCD·outbox 落盘 / 断电恢复 / 第 15 周 `expired_locally`·真实 `applied_at_ms` 上板观测；第 16 周真实同伴测试 n=0 | 见 §三；`reference_env.md` §3 |
