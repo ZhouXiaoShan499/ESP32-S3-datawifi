@@ -242,6 +242,8 @@ run_worker.bat --status     :: 只查 VPS 视角的推理能力
 
 凭据优先取环境变量 `VPS_USER` / `VPS_PASS`，否则读 `sdkconfig` 的
 `CONFIG_SENSOR_BASIC_USER` / `_PASS`（与板端同一组账号）。
+地址取环境变量 `VPS_BASE`，否则由 `sdkconfig` 的 `CONFIG_SENSOR_SERVER_URL`
+去掉 `/api/v1/upload` 后缀派生——**代码里不写死主机与组账号**，换环境只改本地配置。
 
 ### 5.4 板端
 
