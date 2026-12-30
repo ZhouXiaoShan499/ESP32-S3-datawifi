@@ -14,11 +14,11 @@
 | 第 14–18 周代码与服务端 / 页面功能 | ✅ 完成 | 固件 outbox、服务端 `msg_id` 幂等与补传元数据、同步报告 / 状态 / 策略 / 注入 / 追溯 / 版本、第 15 周任务终态治理与 `test_faults.py` 14 例、第 16 周可用性协议与指标脚本、第 17 周个人迁移模块与回放、第 18 周验收脚本 |
 | 本机自测 / 无头浏览器 / 离线隔离 | ✅ 通过 | 服务端 14 个测试脚本全绿；`e2e_ui_check.py` 293 项；`e2e_offline_check.py` 5 项；`personal_migration/test_module.py` 61 项；`check_secrets.py` 通过；固件 `build_idf.bat` `BUILD_EXIT=0` |
 | 第 18 周验收（参考环境） | ✅ 通过 | `docs/acceptance_week18/run_local_ref_20261221-111357.md`：27 通过 / 0 失败 / 1 说明（板端固件自报 A5 待上板） |
-| 第 18 周验收（真机现场） | ⚠ **待补** | 本记录由脚本经 HTTP 模拟板端生成（`script_simulated_device_http`），**未操作真实 ESP32-S3-EYE**；现场步骤见 §2 |
+| 第 18 周验收（真机现场） | ✅ VPS 现场已跑（余下物理项待补） | `docs/acceptance_week18/run_site_run_20261230-142832.md`：**28 通过 / 0 失败 / 0 说明**（对学校 VPS 执行 `--label site_run`）；A5 由在线真板 `esp32s3-eye-0001` 自报 `week18-rc1` 转 PASS。**注意**：C/D 段仍是脚本经 HTTP 模拟板端（`script_simulated_device_http` / `server_injected` / `script_simulated_outbox`），物理拔网线、板端 LCD 与 outbox 落盘观测仍待补（见 §2.3） |
 | 第 16 周真实用户测试 | ⚠ **n=0 待测** | 协议 / CSV 模板 / 指标脚本已就绪；无真实同伴数据，不补造 |
 | 未完成能力 | ⚠ 如实列出 | 端侧推理、真实 GNSS、4G 双链路、物理拔网线现场验证（见 §6）；不宣称通过 |
 
-> 一句话：**服务端、页面、固件代码与参考环境验收已闭环；真机现场验收与外部条件项如实标「待补」，未完成能力如实列出，不用模拟输出或近端推理充数。**
+> 一句话：**服务端、页面、固件代码、参考环境与 VPS 现场验收（`site_run`，真板上线自报固件）已闭环；物理拔网线 / 板端 LCD·outbox 观测、第 16 周真实同伴测试与未完成能力仍如实标「待补 / 未完成」，不用模拟输出或近端推理充数。**
 
 ---
 
@@ -36,9 +36,15 @@ python server/e2e_acceptance.py --base http://127.0.0.1:8766 \
 # 现场真机（服务端已启动、板子在线联网）
 python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
     --device <真机 device_id> --label site_run
+
+# VPS 现场（学校平台：nginx Basic 认证 + /groups/<账号> 前缀；--basic 值不写入运行记录）
+python server/e2e_acceptance.py --base http://<VPS>/groups/<账号> \
+    --device esp32s3-eye-accept --label site_run --basic <user>:<pass>
 ```
 
-核对内容（28 行核对：27 PASS + 1 INFO）：
+> `--device` 用独立标识（如 `esp32s3-eye-accept`），避免与在线真板抢 `/tasks/next` 的任务；A5 的固件自报取自全库最新 `sync_reports`，真板在线即 PASS。
+
+核对内容（28 行核对：参考环境 27 PASS + 1 INFO；真板在线自报固件时 28 PASS）：
 
 | 段 | 编号 | 内容 |
 |---|---|---|
@@ -52,14 +58,17 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 | 运行记录 | 标签 | 环境 | 结果 | 数据来源口径 |
 |---|---|---|---|---|
 | [`run_local_ref_20261221-111357.md`](run_local_ref_20261221-111357.md) | `local_ref` | 本机临时 uvicorn（`127.0.0.1:8766`，独立临时库） | **PASS**：27 通过 / 0 失败 / 1 说明（A5 板端固件自报待上板） | 正常任务 `script_simulated_device_http`；断网 `server_injected`；本地已存/补传 `script_simulated_outbox`；页面 `api_verified_not_browser`；运行位置 `near_edge_host_pc` |
-| `run_site_run_<时间>.md`（待现场生成） | `site_run` | 现场真机 + 服务端 | 待补 | 现场真机口径，需另外记录板端固件自报（A5 PASS）与串口日志 |
+| [`run_site_run_20261230-142832.md`](run_site_run_20261230-142832.md) | `site_run` | 学校 VPS（`http://123.58.43.162/groups/zhouxiaoshan`）+ 在线真板 `esp32s3-eye-0001`（`week18-rc1`） | **PASS**：28 通过 / 0 失败 / 0 说明（A5 真板自报 `fw_build=Dec 30 2026 13:47:08`） | 正常任务 `script_simulated_device_http`；断网 `server_injected`；本地已存/补传 `script_simulated_outbox`；页面 `api_verified_not_browser`；运行位置 `near_edge_host_pc`。A4 四项资源 SHA-256 与本地一致（VPS 磁盘文件与仓库逐字节一致） |
 
 运行记录里的关键产物（参考环境）：
 
 - 正常任务：`request_id=2c2a6a2ee2e440e7af1715058b9c470c` → `upload_id=1`（20 点，`backfilled=false`）
 - 异常恢复：`msg_id=acc-1797822837638-bk`，原观测 `2026-12-21 11:13:17` → 收到 `11:13:57`，`backfill_s=40.1`，`time_basis=device`，`upload_id=2`；重发 `200 idempotent=true`；`trace` 1 行
 
-### 2.3 现场真机验收步骤（待现场执行，`--label site_run`）
+### 2.3 现场真机验收步骤（2026-12-30 已对 VPS 执行 `--label site_run`；余下物理项待补）
+
+> **已执行**：真板 `esp32s3-eye-0001` 编译并烧录 `week18-rc1`（COM3，`FLASH_EXIT=0`）后在线连接 VPS；`python server/e2e_acceptance.py --base http://<VPS>/groups/<账号> --device esp32s3-eye-accept --label site_run --basic …` → [`run_site_run_20261230-142832.md`](run_site_run_20261230-142832.md)（28 PASS / 0 FAIL / 0 INFO，A5 真板自报 PASS）。
+> **尚未做**：下面第 2 步的**物理拔网线**、板端 LCD `NET:-- / OUT:N / LOOP:QUEUED`、串口 `[outbox] enqueue/flush` 逐条留档、第 15 周 `expired_locally` / 真实 `applied_at_ms` 上板核对——已列入 `reference_env.md` §3 与 `docs/delivery_matrix.md` §三。
 
 准备：`python server/main.py`（或 `start_server.bat`）启动服务端；板子烧录 `week18-rc1` 固件（`flash_idf.bat`，COM 口按实际）；页面打开 `/ui/`。
 
@@ -73,7 +82,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 3. **脚本留档**：`python server/e2e_acceptance.py --base http://<服务端IP>:8000 --device <真机 device_id> --label site_run` → 生成 `docs/acceptance_week18/run_site_run_*.md`；A5 应为 PASS。现场发现的新问题记入 §7 真实问题清单并在 `reference_env.md` §3 更新对应待补行。
 4. 详细真机步骤与期望见 [`docs/offline_sync_week14.md`](../offline_sync_week14.md) 第 5 节与 [`docs/joint_test_week15.md`](../joint_test_week15.md) 第六节。
 
-> 标记说明：当前 `docs/acceptance_week18/` 仅有 `local_ref` 参考环境运行记录，**不是**真机现场记录；真机记录生成前不宣称真机验收通过。
+> 标记说明：`docs/acceptance_week18/` 现有 `local_ref`（参考环境）与 `site_run`（VPS 现场，真板在线）两份运行记录；两者的 C/D 段都由脚本经 HTTP 模拟板端、断网为服务端注入，**不等于**物理拔网线或板端 outbox 实测。
 
 ---
 
@@ -100,7 +109,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 | 15 | 重复、迟到、过期任务治理；确定性故障自测；版本冻结 | [`joint_test_week15.md`](../joint_test_week15.md) | `python server/test_faults.py`（F01–F14 全通过）；`test_reminders.py`（19 项）；`test_faults.py` 真实暴露并修复 2 个服务端缺陷 + 3 处测试期望修正 | ✅ 服务端代码 / 确定性自测；⚠ 固件 `expired_locally`、控制任务不入 outbox、真实 `applied_at_ms` 上板待补 |
 | 16 | 可用性协议、观察模板与指标统计 | [`usability_week16_protocol.md`](../usability_week16_protocol.md)、[`usability/round2/`](../usability/round2/)、[`usability_week16_report.md`](../usability_week16_report.md) | `python server/usability_metrics.py`（校验 + Wilson 区间 + 0 样本拒绝计算）；`sessions.csv` 仅表头 | ⚠ 协议 / 模板 / 工具就绪；**真实同伴参与者 n=0（不补造）** |
 | 17 | 个人项目迁移（五态 + 原观测时间 + `msg_id` 幂等/补传） | [`personal_explanation_week17.md`](../personal_explanation_week17.md)、`personal_migration/` | `python personal_migration/test_module.py`（61 项，纯标准库，不依赖 FastAPI / SQLite）；`replay_csv.py --csv sample_stream.csv` | ✅ 可独立拷走运行；含 F08 真实小修改 diff 与前后对照 |
-| 18 | 现场验收：一条正常任务 + 一条异常恢复；版本 / 运行位置 / 数据来源；合并报告与参考环境 | 本文件；[`release_candidate.md`](../release_candidate.md)；[`reference_env.md`](../../reference_env.md) | `python server/e2e_acceptance.py`；[`run_local_ref_20261221-111357.md`](run_local_ref_20261221-111357.md)（27 PASS / 0 FAIL / 1 INFO） | ✅ 参考环境验收；⚠ **真机现场验收（`site_run`）待补** |
+| 18 | 现场验收：一条正常任务 + 一条异常恢复；版本 / 运行位置 / 数据来源；合并报告与参考环境 | 本文件；[`release_candidate.md`](../release_candidate.md)；[`reference_env.md`](../../reference_env.md) | `python server/e2e_acceptance.py`；[`run_local_ref_20261221-111357.md`](run_local_ref_20261221-111357.md)（27 PASS / 0 FAIL / 1 INFO）；[`run_site_run_20261230-142832.md`](run_site_run_20261230-142832.md)（28 PASS / 0 FAIL / 0 INFO，VPS 现场 + 真板自报固件） | ✅ 参考环境 + VPS 现场验收；⚠ 物理拔网线 / 板端 LCD·outbox 观测待补 |
 
 ---
 
@@ -113,9 +122,9 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 | 固件期望 / 固件 | `FW_EXPECTED_VERSION = "week18-rc1"`；`main/main.c` `FW_VERSION "week18-rc1"` + `FW_BUILD`（编译时间） |
 | 规则版本 | 上下文 `ctx-3`（R1–R10）；同步策略 `sync-v1`；提醒动作 5 个 |
 | 阈值 | `SENSOR_BACKFILL_FLAG_S=15 s`；`SENSOR_CLOCK_SKEW_TOL_S=5 s`；`SENSOR_EVENT_TTL_S=300 s`；`SENSOR_SYNC_ONLINE_WINDOW_S=180 s`；`EPOCH_SANE_MS=1_600_000_000_000` |
-| 固件 bin | `build/data_capture_sim.bin`　1,607,552 B　SHA-256 `5eec8660f57617d8487dec6e4e6a28382e1c5dbe3ba3e131e7c4f1c22a3f2ab8`（2026-12-21 12:57 增量重编并烧录 COM5，`FLASH_EXIT=0`、`Hash of data verified`，ESP-IDF v5.4.4；重编后与首次冻结 `f2c27d3c…` 仅差内嵌构建时间，版本以 `fw_version=week18-rc1` + `fw_build` 为准） |
+| 固件 bin | `build/data_capture_sim.bin`　1,600,320 B　SHA-256 `fa5512f67104b59c706bfbc14a14199269a85d97ba03f6a52ea9fd2d9cff7891`（2026-12-30 13:47 重编并烧录 **COM3**，`FLASH_EXIT=0`、`Hash of data verified`，ESP-IDF v5.4.3；`fw_build=Dec 30 2026 13:47:08`）<br>前次冻结：1,607,552 B `5eec8660…`（2026-12-21，COM5，v5.4.4）；首次冻结 `f2c27d3c…`。版本以 `fw_version=week18-rc1` + `fw_build` 为准 |
 | 视觉模型 | `vision-mnv3-v1.2.0.ts.pt`　3,731,843 B　SHA-256 `6f82b92b824afac7614aa7fddc6ed84702b8e2158116b5bedd4fe3fcb022c705`；`labels.json` SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` |
-| 页面资源 | `static/index.html` 91,839 B SHA-256 `b0608e349ea6bdcd595bbbcfcdbccd1aa1e637b36f194dd3dd14ad67d5e141ba`；`static/app.js` 279,795 B SHA-256 `9cfd392ff0d4a3477164bc938e6748203a49c73dc036d1b9644a58cc1d56b337`（2026-12-21 更新：照片画廊分页「加载更多」，旧冻结值见 `run_local_ref_20261221-111357.md` 快照） |
+| 页面资源 | `static/index.html` 91,839 B SHA-256 `b0608e349ea6bdcd595bbbcfcdbccd1aa1e637b36f194dd3dd14ad67d5e141ba`；`static/app.js` 286,751 B SHA-256 `7e52aad10afa3b68…`（以 `GET /api/v1/versions` 实时值为准，见 `run_site_run_20261230-142832.md` 快照） |
 
 `GET /api/v1/versions` 实时返回以上版本、规则版本、模型 / 页面 SHA-256 与能力清单；`e2e_acceptance.py` A1–A5 核对过一致（A5 待真机自报）。完整测试命令与结果见 [`docs/release_candidate.md`](../release_candidate.md)。
 

@@ -40,6 +40,7 @@
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -52,6 +53,9 @@ import urllib.request
 from datetime import datetime
 
 DEFAULT_BASE = "http://127.0.0.1:8000"
+# HTTP Basic 认证（学校 VPS 的 nginx 挂在全部路径上，含 /api/ 与页面）。
+# 由 --basic user:pass 设置；仅在未带 Bearer token 时加入 Authorization 头。
+_BASIC_AUTH = None
 DEFAULT_DEVICE = "esp32s3-eye-accept"
 DEFAULT_LABEL = "local_ref"
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -124,8 +128,11 @@ def sha256_file(path):
 
 def request(url, method="GET", body=None, headers=None, timeout=15):
     """返回 (status, 响应头 dict, body bytes)。HTTP 错误不抛，交给调用方判。"""
-    req = urllib.request.Request(url, data=body, method=method,
-                                 headers=headers or {})
+    hdrs = dict(headers or {})
+    if _BASIC_AUTH and "Authorization" not in hdrs:
+        hdrs["Authorization"] = "Basic " + base64.b64encode(
+            _BASIC_AUTH.encode("utf-8")).decode("ascii")
+    req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, dict(resp.headers.items()), resp.read()
@@ -931,6 +938,9 @@ def main(argv=None):
     ap.add_argument("--device", default=DEFAULT_DEVICE)
     ap.add_argument("--token", default=None,
                     help="SENSOR_TOKEN（服务端开启鉴权时用于板端接口；注入需操作权限）")
+    ap.add_argument("--basic", default=None, metavar="USER:PASS",
+                    help="HTTP Basic 认证（学校 VPS 的 nginx 挂在全部路径上，"
+                         "base 形如 https://host/groups/<账号>）")
     ap.add_argument("--label", default=DEFAULT_LABEL,
                     help="验收标签，用于运行记录文件名（如 site_run）")
     ap.add_argument("--age", type=int, default=40,
@@ -943,9 +953,11 @@ def main(argv=None):
 
     label = re.sub(r"[^A-Za-z0-9_-]", "_", args.label or DEFAULT_LABEL)
     age_s = max(20, int(args.age))   # <15 不会标补传；<20 时间抖动可能跨阈值
+    global _BASIC_AUTH
+    _BASIC_AUTH = (args.basic or "").strip() or None
     command = "python server/e2e_acceptance.py " + " ".join(
         a for a in (argv if argv is not None else sys.argv[1:])
-        if a not in (args.token or "",))
+        if a not in (args.token or "", args.basic or ""))
 
     log("=" * 72)
     log("第 18 周验收：正常任务 + 异常恢复（脚本模拟板端 HTTP，非真机实测）")

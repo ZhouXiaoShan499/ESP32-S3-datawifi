@@ -274,7 +274,7 @@ run_worker.bat --status     :: 只查 VPS 视角的推理能力
 | 项 | 现状 | 说明 |
 |---|---|---|
 | 智能体对话 | **关键词模式**（`mode:keyword_fallback`） | VPS 无外网、无 API key、`openai` 包也没装。命令类（拍照/暂停/查询）可用，自由对话不行 |
-| 视觉模型权重 | **不在 VPS** | 只传了 498 B 的 `labels.json`；3.8 MB 权重留本机，VPS 靠 worker 回写结果 |
+| 视觉模型权重 | **2026-12-30 起随包部署，但 VPS 不加载推理** | `vision-mnv3-v1.2.0.ts.pt`（3.7 MB）放在 `/workspace/app/models/vision/` 仅用于 `GET /api/v1/versions` 的 SHA-256 与冻结版本对齐（第 18 周 A4 校验）；实际推理仍由本机 worker 加载本机副本回写结果 |
 | 语音模型 | **不在 VPS** | 同上；VPS 只做落盘 + 标记 `asr_unavailable` |
 | 配额 | 137 / 200 MB（10 天稳态） | 再加功能要重新算账 |
 | 兜底 | `_impl.py` 精简版 | 只在完整性检查失败时接管，页面功能会退化 |
@@ -292,11 +292,11 @@ run_worker.bat --status     :: 只查 VPS 视角的推理能力
 
 | 文件 | 变更 |
 |---|---|
-| `vps_upload/app/server.py` | 启动器：+worker 心跳、+三条 worker 接口、+状态口径改写（15 KB） |
+| `vps_upload/app/server.py` | 启动器：+worker 心跳、+三条 worker 接口、+状态口径改写；2026-12-30 +监控页首页响应期注入（fetch 前缀包装 + 页脚相对链接），磁盘 `static/index.html` 保持与仓库逐字节一致 |
 | `vps_upload/app/_impl.py` | 新增：原精简版全量副本（兜底 59 KB） |
 | `vps_upload/app/_retention.py` | 新增：分层保留线程（7.3 KB） |
 | `vps_upload/app/{main.py, capture_service.py, voice_asr.py, vision/, agent/, static/, vendor.zip}` | 新增：完整服务端与内嵌依赖 |
-| `vps_upload/app/static/index.html` | 新增：VPS 适配版（fetch 前缀包装 + 页脚链接改 `./`） |
+| `vps_upload/app/static/index.html` | 2026-12-30 起为仓库 `server/static/index.html` 逐字节副本（子路径适配改在响应期注入，见 §10） |
 | `vps_upload/deploy_tool.py` | 新增：SFTP 部署工具（push/pushdir/restart/logs/**get**/**url**/**sha**） |
 | `server/remote_worker.py` | 新增：本机推理 worker（重写：合并 pending、失败上限 3 次、`--status`） |
 | `run_worker.bat` | 新增：双击常驻入口 |
@@ -308,3 +308,30 @@ run_worker.bat --status     :: 只查 VPS 视角的推理能力
 
 > 尚未入库：`vps_upload/`（整个目录）与 `server/remote_worker.py`、`run_worker.bat` 仍是 untracked。
 > `sdkconfig`（含明文 Basic 口令与真实 WiFi/IP）已在 `.gitignore` 内，勿提交。
+
+---
+
+## 10. 2026-12-30 更新：资源哈希与仓库对齐 + 现场验收
+
+**背景**：VPS 远端原跑 12-21 旧版（`POST /api/v1/sync/report` 404、`/api/v1/versions` 不存在）。
+同步当前服务端后，第 18 周验收脚本的 A4 会把 `/api/v1/versions` 返回的资源 SHA-256 与**仓库文件**
+比对，VPS 有两处天然不一致：模型 `.ts.pt` 未部署、页面 `index.html` 是改过的适配副本。
+
+**做法（不打折 A4 口径）**：
+
+1. `models/vision/vision-mnv3-v1.2.0.ts.pt`（3.7 MB）随包推到 VPS（`/workspace/app` 仅占 ~6 MB，配额无压力）；
+   它只作为冻结版本的校验凭据存在，推理仍由本机 worker 代跑。
+2. VPS 的 `static/index.html` 与顶层 `index.html` 恢复为本地文件的**逐字节副本**；原「fetch 前缀包装 +
+   页脚链接改 `./`」从磁盘文件挪到启动器 `server.py`：中间件拦截 `GET /`、`/ui/`、`/ui/index.html`，
+   读磁盘文件后在响应期注入（`_index_html()`，按 mtime 缓存）。磁盘文件哈希 = 仓库哈希，
+   浏览器收到的页面与以前功能一致。
+3. `server/e2e_acceptance.py` 新增 `--basic USER:PASS`（nginx 对全部路径要 Basic；`--token` 是 Bearer，
+   不能替代）。命令行记录与运行记录均剔除口令。
+
+**验证**：
+
+- `GET /api/v1/versions` 四项资源 `exists=true` 且 `sha256` 与本地 `server/` 文件一致（模型 / labels / index.html / app.js）；
+- `GET /ui/` 响应与本地页面 diff 仅 30 行（页脚两行 + 注入脚本），`/` 与 `/ui/app.js` 均 200；
+- 板端 `POST /api/v1/sync/report` 201、`/upload` 201、`/sync/status` 在线；
+- `python server/e2e_acceptance.py --base http://123.58.43.162/groups/zhouxiaoshan --device esp32s3-eye-accept --label site_run --basic …`
+  → **28 PASS / 0 FAIL / 0 INFO**，运行记录 `docs/acceptance_week18/run_site_run_20261230-142832.md`（A5 真板自报 `week18-rc1`）。

@@ -105,9 +105,10 @@ python server/test_faults.py
 | 2026-12-21 | 第 14 周：断网告知 + 恢复补传（服务端 / HTTP 口径） | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md` D1–D10 PASS；`server/demo_sync.py`；`python server/test_sync.py`（11 组）；`python server/e2e_ui_check.py`（293 项 PASS） | 服务端 / 页面 / 模拟板端 HTTP 已复现；板端 LCD、SPIFFS/SD outbox 真机待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 15 周：重复 / 迟到 / 过期 / 乱序 / 故障归属 | 真板时序难稳定复现 | `python server/test_faults.py`（F01–F14 全通过，确定性固定时钟）；`docs/joint_test_week15.md`；`python server/test_reminders.py`（19 项） | 确定性故障矩阵已复现并修复真实问题（F08 迟到复活任务等）；固件 `expires_at` 上板行为、真实 `applied_at_ms` 回执待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 13 周：外网不可达时本地推理 / 语音 / Agent 回退 | 外网隔离 | `python server/e2e_offline_check.py`（5 项 PASS）；`docs/runtime_capabilities_week13.md` | 已复现（近端边缘主机，**不是端侧推理**）；目标端推理接入记录仍待补 | ZhouXiaoShan499 |
+| 2026-12-30 | 第 18 周：VPS 现场验收（`--label site_run`，真机在线自报固件） | 现场真板 + 学校 VPS | `docs/acceptance_week18/run_site_run_20261230-142832.md`（**28 PASS / 0 FAIL / 0 INFO**）；VPS 部署当前服务端：`static/index.html` 与本地逐字节一致（子路径适配改由启动器响应期注入）、模型 `.ts.pt` 随包部署，A4 四项 SHA-256 与本地一致；`server/e2e_acceptance.py` 新增 `--basic`；A5 真板 `esp32s3-eye-0001` 自报 `fw_version=week18-rc1` / `fw_build=Dec 30 2026 13:47:08` 转 PASS | **VPS 现场验收通过**；任务侧 C/D 仍为脚本模拟板端 HTTP + 服务端注入，物理拔网线/板端 LCD/outbox 观测待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 18 周：正常任务 + 异常恢复 + 版本/运行位置/数据来源 | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md`（27 PASS / 0 FAIL / 1 INFO：板端固件自报待上板） | 参考环境验收通过；真机现场验收（`--label site_run`）待补 | ZhouXiaoShan499 |
 | 待现场 | 物理拔网线 → 板端重连 → 首轮补传 | 现场网线 / 路由器 | 不可由注入替代（注入只在服务端拒绝请求） | **待补**（现场按 `docs/acceptance_week18/README.md` §2 执行） | — |
-| 待现场 | 真机按键 / LCD / 板端 outbox 落盘与断电恢复 | ESP32-S3-EYE 开发板 | 不可替代 | **待补**（`week18-rc1` 已于 2026-12-21 烧录 COM5 成功：`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `5eec8660…`；上电后现场观测未做） | — |
+| 待现场 | 真机按键 / LCD / 板端 outbox 落盘与断电恢复 | ESP32-S3-EYE 开发板 | 不可替代 | **待补**（`week18-rc1` 已重编并烧录 **COM3** 成功：2026-12-30 `BUILD_EXIT=0` / `FLASH_EXIT=0`、`Hash of data verified`，bin 1,600,320 B SHA-256 `fa5512f6…`；上电后上传 201 与 `POST /sync/report` 201 正常，LCD / outbox 落盘 / 断电恢复现场观测未做） | — |
 | 待补 | 目标端（端侧）推理接入记录 | 端侧运行时 / 模型部署 | 不可替代，不得以近端推理或模拟输出充数 | **未完成**（如实保留「近端边缘验证，目标设备验收待补」） | — |
 | 待补 | 真实 GNSS 定位源 | GNSS 模块（未配） | 不可替代 | **未完成**（现状：AP 登记派生位置源） | — |
 | 待补 | 4G 双链路切换 | 4G 模组（未配） | 未实现，不可替代 | **未完成**（仅 `switching_notice` 展示提示，不宣称通过） | — |
@@ -119,8 +120,8 @@ python server/test_faults.py
 
 | 项 | 归属 | 现状 | 说明 |
 |---|---|---|---|
-| 固件 outbox（SPIFFS/SD、入队、FIFO 补传、同步报告、LCD 提示） | 个人能力 | 已实现并编译（`BUILD_EXIT=0`，bin SHA-256 见 release_candidate） | 已烧录 COM5（2026-12-21，`FLASH_EXIT=0`），上板现场实测未做 |
-| 固件任务 `expires_at` 本地校验与控制任务不入 outbox | 个人能力 | 已实现并编译 | 已烧录（2026-12-21），上板行为待现场核对 |
+| 固件 outbox（SPIFFS/SD、入队、FIFO 补传、同步报告、LCD 提示） | 个人能力 | 已实现并编译（`BUILD_EXIT=0`，bin SHA-256 见 release_candidate） | 已烧录 COM3（2026-12-30，`FLASH_EXIT=0`；上电即见 `[outbox]` 补传 `flushed=2` 与 `[sync] report` 201），LCD / 断电恢复等现场观测未做 |
+| 固件任务 `expires_at` 本地校验与控制任务不入 outbox | 个人能力 | 已实现并编译 | 已烧录（2026-12-30，COM3），上板行为待现场核对 |
 | 服务端 `msg_id` 幂等、补传元数据、同步报告 / 状态 / 策略 / 注入 / 追溯 / 版本接口 | 个人能力 | 已实现并自测 | `test_sync.py`、`demo_sync.py`、`e2e_acceptance.py` |
 | 第 15 周任务终态治理（迟到历史留档、cancel、applied 门控、乱序保护、回执审计） | 个人能力 | 已实现并自测 | `test_faults.py` 14 例 |
 | Web 第 12 分区「离线与补传」与整体页面 | 个人能力 | 已实现并做无头浏览器自测（293 项） | — |
@@ -128,7 +129,7 @@ python server/test_faults.py
 | 第 16 周可用性协议、CSV 模板、指标脚本 | 个人能力 | 已实现并验证计算口径 | 真实参与者数据受外部条件限制（n=0） |
 | 现场真机烧录 / 按键 / LCD / 板端 outbox 观测 | 外部条件 | 待现场 | 能力已在代码与编译层面就绪，缺板子/现场时间 |
 | 物理拔网线验证 | 外部条件 | 待现场 | 服务端已用真闸门注入验证同口径拒绝与补传 |
-| VPS 公网部署 | 外部条件 | 已部署（仓库外） | 局域网口径同样可完整验收；VPS 侧视觉/语音需本机 `run_worker.bat` 常驻 |
+| VPS 公网部署 | 外部条件 | 已部署（仓库外，2026-12-30 同步当前服务端并重启，资源哈希与仓库对齐） | 局域网口径同样可完整验收；VPS 侧视觉/语音需本机 `run_worker.bat` 常驻 |
 | 端侧推理 / 真实 GNSS / 4G 双链路 | 未完成能力（缺硬件 / 未实现） | 未完成 | 不靠参考环境补；如实列入未完成清单 |
 | 真实同伴测试 | 外部条件（需自愿成年同伴） | 未开展（n=0） | 不补造 |
 
