@@ -346,6 +346,10 @@ async def agent_chat(request: Request):
         "options": (result.ambiguous_options
                     if result.status.value == "ambiguous" else None),
         "evidence": result.evidence,
+        # 第 13 周：如实标注本次解析实际走的路径（llm / keyword_fallback）与回退原因
+        "parser_mode": parsed.get("parser_mode", "keyword_fallback"),
+        "parser_model": parsed.get("parser_model", ""),
+        "fallback_reason": parsed.get("fallback_reason", ""),
         "elapsed_ms": round((time.time() - started_at) * 1000),
     })
 
@@ -456,6 +460,9 @@ async def agent_clarify(request: Request):
         "data": result.data,
         "options": None,
         "evidence": result.evidence,
+        "parser_mode": chosen.get("parser_mode", "keyword_fallback"),
+        "parser_model": chosen.get("parser_model", ""),
+        "fallback_reason": chosen.get("fallback_reason", ""),
         "elapsed_ms": round((time.time() - started_at) * 1000),
     })
 

@@ -83,10 +83,19 @@ def _load():
     if ts_path and os.path.isfile(ts_path):
         try:
             import torch
-            module = torch.jit.load(ts_path, map_location="cpu")
+            loader = getattr(torch.jit, "load", None)
+            if loader is None:
+                # torch 2.16 起移除了 torch.jit.load（TorchScript 前端下线）
+                raise VisionUnavailable(
+                    "当前 torch %s 已移除 torch.jit.load，无法加载 TorchScript 模型；"
+                    "请安装 torch<2.16（pip install \"torch<2.16\"）或提供 ONNX 模型"
+                    % getattr(torch, "__version__", "?"))
+            module = loader(ts_path, map_location="cpu")
             module.eval()
             _state.update(backend="torchscript", model=module, spec=spec)
             return
+        except VisionUnavailable:
+            raise
         except Exception as e:                      # noqa: BLE001
             raise VisionUnavailable(f"TorchScript 加载失败: {type(e).__name__}: {e}")
 
@@ -188,6 +197,22 @@ def predict(jpeg_bytes):
     }
 
 
+_TORCHSCRIPT_LAST_MAJOR_MINOR = (2, 15)
+
+
+def _torch_supports_torchscript():
+    """torch 2.16 起移除了 torch.jit.load；只看包元数据，不 import torch（省 2 秒）。"""
+    if importlib.util.find_spec("torch") is None:
+        return False
+    try:
+        from importlib.metadata import version as _pkg_version
+        ver = _pkg_version("torch").split("+")[0]
+        major, minor = (int(x) for x in ver.split(".")[:2])
+        return (major, minor) <= _TORCHSCRIPT_LAST_MAJOR_MINOR
+    except Exception:                               # noqa: BLE001 - 解析不了交给加载期报错
+        return True
+
+
 def status():
     """给 /api/v1/vision/status 与前端用的自检信息（不会因此加载模型）。"""
     spec = _state["spec"] if _state["loaded"] else _read_spec()
@@ -204,14 +229,19 @@ def status():
     # 不真的 import —— 和懒加载的前提一致（import torch 要 2 秒）。
     deps = {
         "torch": importlib.util.find_spec("torch") is not None,
+        "torch_jit": _torch_supports_torchscript(),
         "onnxruntime": importlib.util.find_spec("onnxruntime") is not None,
     }
-    runnable = (present["torchscript"] and deps["torch"]) or (present["onnx"] and deps["onnxruntime"])
+    runnable = ((present["torchscript"] and deps["torch"] and deps["torch_jit"])
+                or (present["onnx"] and deps["onnxruntime"]))
     # 不可用时必须说清「缺什么」——页面直接显示这句，比只说 ready=false 有用得多
     if not VISION_ENABLED:
         reason = "推理已关闭（VISION_ENABLED=0）"
     elif not (present["torchscript"] or present["onnx"]):
         reason = "模型文件缺失：%s" % MODEL_DIR
+    elif not runnable and present["torchscript"] and deps["torch"] and not deps["torch_jit"]:
+        reason = ("当前 torch 已移除 TorchScript 前端（2.16 起），"
+                  "请安装 torch<2.16 或提供 ONNX 模型")
     elif not runnable:
         reason = "缺少运行时依赖（torch / onnxruntime），pip install -r requirements-vision.txt"
     else:
@@ -231,6 +261,11 @@ def status():
         "ready": VISION_ENABLED and runnable,
         "reason": reason,
         "error": _state["error"],
+        # 第 13 周：推理运行在电脑端服务端（近端边缘），不是目标端侧推理
+        "runtime_location": "near_edge_host_pc",
+        "runtime_location_cn": "近端边缘主机（电脑）",
+        "target_device_inference": False,
+        "acceptance_note": "近端边缘验证，目标设备验收待补",
     }
 
 

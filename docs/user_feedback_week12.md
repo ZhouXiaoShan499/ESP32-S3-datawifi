@@ -11,6 +11,20 @@
 > `server/static/*`（第 11 个分区「提醒与纠错」）、`server/test_reminders.py`
 > （18 项自测，不需要 torch）、`server/e2e_ui_check.py`（第 22 组，39 条 UI 断言）。
 
+> **更新（2026-12-16，第 13 周收尾）**：
+> - 第 12 周补齐项：**同一事件重放不重复提醒**——同一 `photo_id` 同类型重放不会重复登记
+>   提醒（`_ask_vision_inquiry` 的 `photo_id` 幂等，`server/main.py:3816`），
+>   `test_reminders.py` 第 5b 项覆盖；`test_reminders.py` 18 → **19 项**。
+> - 规则集升为 **R1–R10 / `ctx-3`**：`R7`（用户纠错优先）仍是本文的提醒事实口径；
+>   新增 R9 模型推断单列（`vision_results` 为 `origin=model_inference`，不是观测事实）、
+>   R10 待确认回答短期留档（`context_answers`，TTL 默认 600 s）、R3 补传按原观测时间。
+> - 计数同步：`test_context.py` 18 → **21 项**；`test_agent.py` 25 → **26 项**（含实际解析
+>   模式 `parser_mode` / `fallback_reason`）；`e2e_ui_check.py` 240 → **254 项**；
+>   数据库共 **20 张表**（`context_answers` 新增）。
+> - 第 13 周补充：Agent 响应标明实际解析模式、视觉运行位置标「近端边缘验证，目标设备验收待补」，
+>   离线 / 本地可用自检见 [`runtime_capabilities_week13.md`](runtime_capabilities_week13.md)。
+> 下文保留第 12 周原始记录；现行计数与口径以本更新块为准。
+
 ---
 
 ## 一、结论先行

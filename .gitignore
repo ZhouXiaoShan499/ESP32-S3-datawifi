@@ -1,5 +1,6 @@
 # ---- ESP-IDF build artifacts ----
 build/
+build_stale*/
 sdkconfig
 sdkconfig.old
 
@@ -55,6 +56,9 @@ tmp*idf*
 # 的受跟踪文件（复核命令：git ls-files -i -c --exclude-standard 应为空）。
 /tmp_*
 /flash_log*.txt
+
+# ---- VPS 平台整包部署暂存目录（5MB+ 的打包产物/本机部署配置，不进源码仓库）----
+vps_upload/
 
 # ---- Web/server runtime artifacts ----
 server/data/

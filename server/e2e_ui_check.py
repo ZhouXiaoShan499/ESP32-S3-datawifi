@@ -44,11 +44,17 @@ Web 界面端到端自检（可选，需要本机已安装 Edge 或 Chrome 的�
     待确认追问、冲突与豁免四块列表，以及冲突样例留档表；顺带断言重复读取不会把
     同一条冲突重复留档，且 /api/v1/devices 字段集合依旧没变。
 
-  * 主动提醒与用户纠错（第 12 周，最后两次 dump）：显式改偏好写出第 1 版 →
+  * 主动提醒与用户纠错（第 12 周，第 22 次 dump）：显式改偏好写出第 1 版 →
     四条待回应提醒各走一种反馈（纠正 / 稍后 / 忽略 / 确认）→ 断言各自的后续影响
     （类型静默 / 全局稍后且不收口 / 冷却翻倍 / 下发重拍且偏好不变）→ 恢复默认 →
     回退到第 1 版（写新版本、历史一行不删）→ 前后等长窗口对照与多源增量表；
     页面侧断言偏好条、四个动作按钮、版本 diff 表、反馈流水表与两张对照表。
+
+  * 离线与补传（第 14 周，最后四次 dump）：msg_id 幂等重发 → 旧时刻消息标补传 →
+    同步报告 → #tab=sync 渲染（链路依据 / 队列水位 / 消息流水 / 策略分开列 /
+    注入模式下拉）→ offline 真闸门真拒绝（503 + X-Injected-Fault）→ 清除后同
+    msg_id 补传成功 → switching_notice 仅展示注入（不拦请求、不冒充 4G 切换、
+    顶掉旧注入）→ 清除；并断言 /api/v1/devices 字段集合不变。
 
 运行：python server/e2e_ui_check.py
   未找到浏览器时打印 [SKIP] 并以 0 退出；可用 EDGE_PATH 指定浏览器可执行文件。
@@ -658,6 +664,8 @@ def main_run():
     vinfo = any_text(domv, "visionInfo")
     check("vision info line shows model and backend",
           "模型" in vinfo and ("torchscript" in vinfo or "onnx" in vinfo), vinfo[:200])
+    check("vision info line states runtime location and acceptance gap",
+          "近端边缘" in vinfo and "目标设备验收待补" in vinfo, vinfo[:260])
     vtable = any_text(domv, "visionTableWrap")
     # 这张是合成图，模型可能解不出内容而拒识 —— 拒识同样是合法结论，
     # 断言只要求「这一行被渲染出来」，不要求某个具体标签。
@@ -925,6 +933,11 @@ def main_run():
     nlu_mode = field(dom15, "voiceNluState")
     check("voice assistant shows the actual language-parser mode",
           "LLM" in nlu_mode or "关键词回退" in nlu_mode, nlu_mode)
+    nlu_tag = re.search(r'<span[^>]*id="voiceNluState"[^>]*>', dom15)
+    nlu_tag = nlu_tag.group(0) if nlu_tag else ""
+    check("voice assistant stamps the parser mode returned by the Agent",
+          'data-parser-mode="keyword_fallback"' in nlu_tag
+          or 'data-parser-mode="llm"' in nlu_tag, nlu_tag[:220])
 
     # 20) 多源状态（第 10 周）：板端观测上报 → 六源四态 → 页面卡片 + 观测流水。
     #     这里用 HTTP 模拟固件的 obs_report_task（每 60s 报 network/clock/imu），
@@ -961,8 +974,8 @@ def main_run():
 
     st, body = get_json("/api/v1/sources?device_id=" + DEV)
     by_src = {s["source"]: s for s in body["sources"]}
-    check("sources api derives four states per source",
-          st == 200 and len(body["sources"]) == 6
+    check("sources api derives five states per source",
+          st == 200 and len(body["sources"]) == len(main.SOURCE_ORDER)
           and by_src["imu"]["state"] == "ok"
           and by_src["network"]["state"] == "ok"
           and by_src["clock"]["state"] == "failed"
@@ -984,15 +997,30 @@ def main_run():
     check("sources badge flags the failed source",
           "1 个源失败" in field(doms, "sourcesBadge"), field(doms, "sourcesBadge"))
     counts = any_text(doms, "sourcesCounts")
-    check("sources counts show all four states",
-          all(w in counts for w in ("成功", "陈旧", "失败", "未尝试")), counts[:200])
+    check("sources counts show all five states",
+          all(w in counts for w in ("成功", "无解", "陈旧", "失败", "未尝试")),
+          counts[:200])
     grid = any_text(doms, "sourcesGrid")
     check("source cards carry per-source state",
           'data-source="network" data-state="ok"' in grid
           and 'data-source="clock" data-state="failed"' in grid
           and 'data-source="imu"' in grid, grid[:260])
+    check("seventh position card starts as never",
+          'data-source="position" data-state="never"' in grid, grid[:300])
     check("failed source card explains why",
           "SNTP 未同步" in grid and "最近一次证据是失败" in grid, grid[:260])
+    # 第七源真造一条 no_fix：橙色「无解」与「不是设备故障」必须真的渲染出来。
+    st, body = post_json("/api/v1/observations",
+                         {"device_id": DEV, "source": "position",
+                          "outcome": "no_fix", "detail": "该 AP 未登记位置"})
+    check("position observation accepted with outcome=no_fix",
+          st == 201 and body["observation"]["outcome"] == "no_fix",
+          str(body)[:220])
+    doms_nf = dump_dom(browser, BASE + "/ui/#tab=sources")
+    grid_nf = any_text(doms_nf, "sourcesGrid")
+    check("no_fix card is orange and says it is not a fault",
+          'data-source="position" data-state="no_fix"' in grid_nf
+          and "无解" in grid_nf and "不是设备故障" in grid_nf, grid_nf[:320])
     check("sources hint separates stale from failed",
           "陈旧不等于失败" in doms and "主动暂停" in doms, "hint")
     obs_tb = tbody_html(doms, "obsHistoryBody")
@@ -1001,6 +1029,55 @@ def main_run():
           obs_tb[:260])
     check("observation history marks unsynced clock",
           "未对时" in obs_tb, obs_tb[:260])
+    obs_tb_nf = tbody_html(doms_nf, "obsHistoryBody")
+    check("observation history renders no_fix as its own chip",
+          "src-chip no_fix" in obs_tb_nf and "无解" in obs_tb_nf, obs_tb_nf[:260])
+
+    # 位置源 P1：AP 登记卡片 + network(bssid) → 服务端派生 position 观测。
+    check("position card lists registration form and empty table",
+          "位置源 AP 登记" in doms_nf and 'id="apLocationsBody"' in doms_nf
+          and "还没有登记任何 AP" in any_text(doms_nf, "apLocationsBody"),
+          any_text(doms_nf, "apLocationsBody")[:200])
+    check("position card explains missing bssid for legacy firmware",
+          "未携带 bssid" in any_text(doms_nf, "positionCurrent"),
+          any_text(doms_nf, "positionCurrent")[:220])
+    st, body = post_json("/api/v1/position/ap-locations",
+                         {"bssid": "AA-BB-CC-DD-EE-01", "label": "3F-A 区",
+                          "note": "答辩工位"})
+    check("ap location registration normalizes bssid",
+          st == 200 and body["ap_location"]["bssid"] == "aa:bb:cc:dd:ee:01"
+          and body["ap_location"]["updated_by"] == "web:anonymous",
+          str(body)[:220])
+    st, body = post_json("/api/v1/observations", {
+        "device_id": DEV, "source": "network", "ok": True,
+        "detail": "WiFi 已连接 RSSI=-55dBm IP=192.0.2.31",
+        "metrics": {"rssi_dbm": -55, "bssid": "aa:bb:cc:dd:ee:01",
+                    "ip": "192.0.2.31"},
+    })
+    check("network observation with bssid derives position ok",
+          st == 201 and body["position_observation"] is not None
+          and body["position_observation"]["origin"] == "server_derived"
+          and body["position_observation"]["detail"] == "3F-A 区"
+          and body["position_state"]["state"] == "ok", str(body)[:260])
+    doms_ap = dump_dom(browser, BASE + "/ui/#tab=sources")
+    grid_ap = any_text(doms_ap, "sourcesGrid")
+    check("registered AP flips position card to ok with region label",
+          'data-source="position" data-state="ok"' in grid_ap
+          and "3F-A 区" in grid_ap and "服务端派生" in grid_ap,
+          grid_ap[-300:])
+    cur_ap = any_text(doms_ap, "positionCurrent")
+    check("position card shows current AP and registration status",
+          "aa:bb:cc:dd:ee:01" in cur_ap and "已登记：3F-A 区" in cur_ap,
+          cur_ap[:260])
+    tbl_ap = any_text(doms_ap, "apLocationsBody")
+    check("ap registration table lists row with delete action",
+          "aa:bb:cc:dd:ee:01" in tbl_ap and "3F-A 区" in tbl_ap
+          and "答辩工位" in tbl_ap
+          and 'data-bssid="aa:bb:cc:dd:ee:01"' in tbl_ap,
+          tbl_ap[:300])
+    hist_ap = tbody_html(doms_ap, "obsHistoryBody")
+    check("observation history marks derived position rows",
+          "服务端派生" in hist_ap and "3F-A 区" in hist_ap, hist_ap[:300])
 
     # 21) 交互上下文（第 11 周）：三层对照 + 已知事实 / 待确认 / 冲突样例。
     #     制造两条真冲突：① 刚入库照片 vs 板端报摄像头失败（C1）；
@@ -1020,17 +1097,31 @@ def main_run():
 
     st, ctx = get_json("/api/v1/context?device_id=" + DEV)
     check("context api returns three layers",
-          st == 200 and ctx["rule_version"] == "ctx-2"
-          and len(ctx["derived"]) == 6 and len(ctx["raw"]) > 0
+          st == 200 and ctx["rule_version"] == "ctx-3"
+          and len(ctx["derived"]) == len(main.SOURCE_ORDER) and len(ctx["raw"]) > 0
           and isinstance(ctx["decisions"], list), str(ctx)[:200])
     check("raw layer points back at concrete rows",
           all(r["layer"] == "raw" and "#" in r["evidence_id"]
               and r["received_at_str"] for r in ctx["raw"]),
           str(ctx["raw"][0])[:200])
+    check("raw layer tags evidence type and time basis",
+          all(r.get("evidence_type") in ("observation", "model_inference")
+              and r.get("time_basis") in ("device", "server")
+              and r.get("observed_at") is not None
+              for r in ctx["raw"]),
+          str(ctx["raw"][0])[:200])
+    check("model inference is listed apart from observations",
+          any(r.get("evidence_type") == "model_inference"
+              and r.get("is_model_inference") is True
+              and r.get("origin") == "model_inference"
+              and "模型推断" in r.get("text", "")
+              and "不是观测事实" in r.get("text", "")
+              for r in ctx["raw"]),
+          str([r for r in ctx["raw"] if r.get("is_model_inference")])[:240])
     check("derived layer carries refs window and rule",
           all(d["layer"] == "derived" and d["window_s"] > 0
-              and d["rule_id"] in ("R1", "R2", "R4")
-              and d["rule_version"] == "ctx-2" for d in ctx["derived"]),
+              and d["rule_id"] in main.CONTEXT_RULES
+              and d["rule_version"] == "ctx-3" for d in ctx["derived"]),
           str(ctx["derived"][0])[:200])
     check("imu derived state links its raw evidence",
           any(d["source"] == "imu" and d["state"] == "ok"
@@ -1048,17 +1139,26 @@ def main_run():
           len(ctx["known_facts"]) >= 7
           and any(f["fact_id"] == "clock#trust" for f in ctx["known_facts"]),
           str(len(ctx["known_facts"])))
+    check("known facts list model inference separately from states",
+          any(f["fact_id"].startswith("inference#vision_results#")
+              and f["rule_id"] == "R9" for f in ctx["known_facts"]),
+          str([f["fact_id"] for f in ctx["known_facts"]])[:220])
     check("reply separates known facts from open questions",
           "已知事实：" in ctx["reply"] and "待确认：" in ctx["reply"]
           and "证据互相矛盾" in ctx["reply"], ctx["reply"][:200])
     check("pending list turns each conflict into a question",
           any(p["pending_id"] == "conflict#C1" and p["options"]
               for p in ctx["pending"]), str(ctx["pending"])[:200])
+    check("pending items declare whether they are answerable",
+          all("answerable" in p and "answer_hint" in p for p in ctx["pending"])
+          and any(p["answerable"] is True and p.get("answer_hint")
+                  for p in ctx["pending"]),
+          str(ctx["pending"][0])[:220])
 
     st, hist = get_json("/api/v1/context/conflicts?device_id=" + DEV + "&limit=5")
     check("conflict samples are archived with rule version",
           st == 200 and hist["total"] >= 2
-          and all(x["rule_version"] == "ctx-2" and x["detected_at_str"]
+          and all(x["rule_version"] == "ctx-3" and x["detected_at_str"]
                   and isinstance(x["evidence_refs"], list)
                   for x in hist["conflicts"]), str(hist)[:220])
     total_before = hist["total"]
@@ -1087,16 +1187,16 @@ def main_run():
     check("context badge flags the conflicts",
           "条证据冲突" in field(domc, "contextBadge"), field(domc, "contextBadge"))
     check("context panel shows the rule version",
-          any_text(domc, "ctxRuleVer") == "ctx-2", any_text(domc, "ctxRuleVer"))
+          any_text(domc, "ctxRuleVer") == "ctx-3", any_text(domc, "ctxRuleVer"))
     rules = any_text(domc, "ctxRules")
-    check("context panel lists all seven rules",
-          all(("R%d" % i) in rules for i in range(1, 8)), rules[:200])
+    check("context panel lists all ten rules",
+          all(("R%d" % i) in rules for i in range(1, 11)), rules[:200])
     reply = any_text(domc, "ctxReply")
     check("context reply renders known facts and questions",
           "已知事实：" in reply and "待确认：" in reply, reply[:200])
     layers = tbody_html(domc, "ctxLayerBody")
     check("three-layer table has one row per source",
-          tbody_rows(domc, "ctxLayerBody") == 6
+          tbody_rows(domc, "ctxLayerBody") == len(main.SOURCE_ORDER)
           and 'data-source="camera"' in layers and 'data-source="imu"' in layers,
           layers[:240])
     check("three-layer table links raw evidence ids",
@@ -1110,18 +1210,63 @@ def main_run():
     check("pending block renders the follow-up question",
           "conflict#C1" in pending and "以哪条证据为准" in pending
           and "可选回答" in pending, pending[:240])
+    check("pending block renders answer buttons for answerable items",
+          "ctx-answer-btn" in inner_html(domc, "ctxPending")
+          and 'data-pending-id="conflict#C1"' in inner_html(domc, "ctxPending"),
+          inner_html(domc, "ctxPending")[:240])
+    check("clarified block starts empty before any answer",
+          "还没有澄清记录" in any_text(domc, "ctxClarified"),
+          any_text(domc, "ctxClarified")[:200])
     conf = any_text(domc, "ctxConflicts")
     check("conflict block renders both seeded conflicts",
           "C1" in conf and "C3" in conf and "需判断" in conf, conf[:240])
     raw_tb = tbody_html(domc, "ctxRawBody")
     check("raw evidence table marks unusable board clock",
           "observations#" in raw_tb and "未对时，不可用" in raw_tb, raw_tb[:240])
+    check("raw evidence table carries type and time basis columns",
+          'data-evidence-type="model_inference"' in raw_tb
+          and "模型推断" in raw_tb and "观测" in raw_tb
+          and ("按原观测时间" in raw_tb or "按服务端接收时刻" in raw_tb),
+          raw_tb[:260])
     hist_tb = tbody_html(domc, "ctxConflictHistoryBody")
     check("conflict history table shows archived samples",
-          "C1" in hist_tb and "ctx-2" in hist_tb
+          "C1" in hist_tb and "ctx-3" in hist_tb
           and "摄像头初始化失败" in hist_tb, hist_tb[:260])
     check("context hint states per-source windows not aligned sampling",
           "不要求设备端同时采样" in domc and "有效时间窗" in domc, "hint")
+    check("context hint explains time basis and short-lived clarification",
+          "补传按原观测时间解释" in domc and "模型推断与观测单列" in domc
+          and "记录你的澄清" in domc, "hint")
+
+    # 21') 待确认回答（第 11 周 R10）：记录回答 → 短期移入「已澄清」→ 回复带上澄清段；
+    #      冲突本身仍留在「证据冲突」里，只是不再追问；不改底层源状态。
+    c1_opts = next(p["options"] for p in ctx["pending"]
+                   if p["pending_id"] == "conflict#C1")
+    st, body = post_json("/api/v1/context/pending/answer", {
+        "device_id": DEV, "pending_id": "conflict#C1",
+        "answer": c1_opts[0], "by": "web"})
+    check("context pending answer is accepted",
+          st == 200 and body["ok"] is True
+          and body["answer"]["answer"] == c1_opts[0]
+          and body["answer"]["by"] == "web" and body["ttl_s"] > 0,
+          str(body)[:240])
+    st, ctx2 = get_json("/api/v1/context?device_id=" + DEV)
+    check("answered pending moves to clarified and leaves the open list",
+          any(c["pending_id"] == "conflict#C1" and c["answer"] == c1_opts[0]
+              and c["answer_ttl_s"] > 0 for c in ctx2["clarified"])
+          and all(p["pending_id"] != "conflict#C1" for p in ctx2["pending"])
+          and "已澄清（用户回答，短期有效）：" in ctx2["reply"]
+          and any(c["rule_id"] == "C1" for c in ctx2["conflicts"]),
+          str(ctx2["clarified"])[:240])
+    domc2 = dump_dom(browser, BASE + "/ui/#tab=context")
+    clar = any_text(domc2, "ctxClarified")
+    check("clarified block renders the recorded answer",
+          "conflict#C1" in clar and "回答：" + c1_opts[0] in clar
+          and "已回答" in clar and "TTL" in clar, clar[:260])
+    check("answered item is no longer asked again",
+          "conflict#C1" not in inner_html(domc2, "ctxPending")
+          and "conflict#C1" in any_text(domc2, "ctxReply"),
+          inner_html(domc2, "ctxPending")[:220])
 
     # 22) 主动提醒与用户纠错（第 12 周）：显式偏好 → 五种有限反馈 → 配置逐版留档
     #     → 回退 → 前后等长窗口对照。同第 17''' 节的理由，本机 e2e 没有 torch，
@@ -1273,7 +1418,7 @@ def main_run():
     check("compare uses equal windows on both sides",
           st == 200 and cmp["window_s"] == 600
           and cmp["before"]["window_s"] == cmp["after"]["window_s"]
-          and cmp["split_version"] == 6 and len(cmp["by_source"]) == 6,
+          and cmp["split_version"] == 6 and len(cmp["by_source"]) == len(main.SOURCE_ORDER),
           str(cmp)[:240])
     check("compare counts reminders and recapture tasks",
           cmp["before"]["reminders"] >= 4 and cmp["after"]["reminders"] == 0
@@ -1331,8 +1476,229 @@ def main_run():
           any_text(domr2, "rmCompareReply")[:220])
     stb = tbody_html(domr2, "rmSourceBody")
     check("multi-source increment table covers six sources",
-          tbody_rows(domr2, "rmSourceBody") == 6 and "查不到" in stb
+          tbody_rows(domr2, "rmSourceBody") == len(main.SOURCE_ORDER) and "查不到" in stb
           and "直播只在内存留最新一帧" in stb, stb[:260])
+
+    # 23) 离线与补传（第 14 周）：msg_id 幂等 + 补传元数据 → 同步报告 → #tab=sync
+    #     渲染（未知不冒充在线 / 队列未上报≠0 / 在线离线必须带依据 / 策略分开列）
+    #     → 真闸门注入（offline 真拒绝，清除后同 msg_id 补传成功）→ 仅展示注入
+    #     （不拦请求、不冒充 4G 切换）→ 清除。
+    now_s = time.time()
+    old_ts = int((now_s - 300) * 1000)
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2", "ts_ms": old_ts,
+        "msg_id": "e2e-sync-up-0001", "samples": make_samples(2)})
+    check("sync seed backfilled upload accepted",
+          st == 201 and body.get("idempotent") is False
+          and body.get("msg_id") == "e2e-sync-up-0001", str(body)[:160])
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2", "ts_ms": old_ts,
+        "msg_id": "e2e-sync-up-0001", "samples": make_samples(2)})
+    check("same msg_id resend is idempotent (200, same upload id)",
+          st == 200 and body.get("idempotent") is True, str(body)[:160])
+    sync_up_id = body["upload_id"]
+
+    old_photo_ts = int((now_s - 90) * 1000)
+    st, body = post_jpeg(
+        "/api/v1/photos?device_id=%s&w=320&h=240&ts_ms=%d&msg_id=e2e-sync-ph-0001"
+        % (DEV, old_photo_ts), jpeg_bytes(200, 0x55))
+    check("sync seed backfilled photo accepted",
+          st == 201 and body.get("msg_id") == "e2e-sync-ph-0001"
+          and body["photo"].get("backfilled") is True, str(body)[:200])
+    st, body = post_json("/api/v1/observations", {
+        "device_id": DEV, "source": "clock", "ok": True,
+        "detail": "SNTP 已同步（e2e 补传）", "ts_ms": int((now_s - 120) * 1000),
+        "msg_id": "e2e-sync-obs-0001"})
+    check("sync seed backfilled observation accepted",
+          st == 201 and body.get("idempotent") is False
+          and body["observation"].get("backfilled") is True, str(body)[:200])
+
+    st, rep = post_json("/api/v1/sync/report", {
+        "device_id": DEV, "event": "periodic", "link_state": "online",
+        "pending": 2, "flushed": 7, "dropped": 0, "rejected": 1,
+        "queue_limit": 50, "bytes_used": 2048,
+        "oldest_ts_ms": old_ts, "newest_ts_ms": int(now_s * 1000),
+        "detail": "E2E 周期报告", "msg_id": "e2e-sync-rep-0001"})
+    check("sync report accepted", st == 201 and rep["report"]["pending"] == 2,
+          str(rep)[:200])
+    st, rep2 = post_json("/api/v1/sync/report", {
+        "device_id": DEV, "event": "periodic", "msg_id": "e2e-sync-rep-0001"})
+    check("sync report resend is idempotent",
+          st == 200 and rep2.get("idempotent") is True, str(rep2)[:160])
+
+    doms1 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    check("sync tab is the active panel",
+          "tab-panel active" in elem_class(doms1, "panel-sync"),
+          elem_class(doms1, "panel-sync"))
+    b1 = field(doms1, "syncBadge")
+    check("sync badge says online with device-reported basis",
+          "在线（板端自述）" in b1 and "板端同步报告" in b1, b1)
+    ln = any_text(doms1, "syncLink")
+    check("link card states the basis (source=device_reported, self-report online)",
+          "source=device_reported" in ln and "自述 online" in ln, ln[:260])
+    ob = any_text(doms1, "syncOutbox")
+    check("outbox card shows board-reported water marks",
+          "pending 2 / 队列上限 50" in ob and "已补传 flushed 7" in ob
+          and "被拒 rejected 1" in ob and "板端自报" in ob, ob[:260])
+    cnt = any_text(doms1, "syncCounts")
+    check("sync counts summarize link / queue / injection",
+          "<b>链路</b> 在线（板端自述）" in cnt and "<b>待发</b> 2" in cnt
+          and "<b>注入</b> 无" in cnt, cnt[:260])
+    mtb = tbody_html(doms1, "syncMessagesBody")
+    check("message flow marks the old messages as backfilled with delay",
+          tbody_rows(doms1, "syncMessagesBody") >= 3
+          and "msg_id e2e-sync-up-0001" in mtb and "补传" in mtb
+          and "超阈值" in mtb and "按原观测时间" in mtb, mtb[:320])
+    ptb = tbody_html(doms1, "syncPolicyBody")
+    check("policy table separates raw retention from control ttl",
+          tbody_rows(doms1, "syncPolicyBody") == 8
+          and "原始数据保留" in ptb and "控制指令有效期" in ptb
+          and "采样批次与样本" in ptb and "采集任务默认超时" in ptb, ptb[:300])
+    selh = inner_html(doms1, "syncInjectMode")
+    check("inject mode selector marks gate vs display-only modes",
+          "offline" in selh and "reject503" in selh and "rate429" in selh
+          and "queue_full_hint" in selh and "switching_notice" in selh
+          and "[真闸门]" in selh and "[仅展示]" in selh, selh[:260])
+    check("trace section exists in the sync panel",
+          'id="syncTraceBody"' in doms1 and 'id="syncTraceBtn"' in doms1, "")
+
+    st, tr = get_json("/api/v1/trace?q=e2e-sync-up-0001")
+    check("trace finds the upload by msg_id",
+          st == 200 and tr["count"] == 1 and tr["matches"][0]["_table"] == "uploads",
+          str(tr)[:200])
+    st, tr = get_json("/api/v1/trace?q=%d" % sync_up_id)
+    check("trace finds the upload by row id (once, despite idempotent resend)",
+          st == 200 and any(m["_table"] == "uploads" and m["id"] == sync_up_id
+                            for m in tr["matches"]), str(tr)[:200])
+
+    # 真闸门：offline 注入期间上传被真实拒绝（503 + X-Injected-Fault），清除后同 msg_id 可补传
+    st, inj = post_json("/api/v1/sync/inject", {
+        "device_id": DEV, "mode": "offline", "duration_s": 60,
+        "reason": "E2E 模拟断网"})
+    check("offline injection registered as a real gate",
+          st == 201 and inj["injection"]["affects_gate"] is True
+          and inj["injection"]["kind"] == "gate", str(inj)[:200])
+    gate_status, gate_hdr, gate_body = 0, "", ""
+    try:
+        req = urllib.request.Request(
+            BASE + "/api/v1/upload",
+            data=json.dumps({
+                "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+                "ts_ms": int(time.time() * 1000), "msg_id": "e2e-sync-gate-0001",
+                "samples": make_samples(2)}).encode("utf-8"),
+            method="POST", headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                gate_status = resp.status
+        except urllib.error.HTTPError as exc:
+            gate_status = exc.code
+            gate_hdr = exc.headers.get("X-Injected-Fault", "")
+            gate_body = exc.read().decode("utf-8")
+    except Exception as exc:                       # noqa: BLE001
+        gate_body = str(exc)
+    check("offline gate really rejects an upload (503 + X-Injected-Fault)",
+          gate_status == 503 and gate_hdr == "offline"
+          and "INJECTED_OFFLINE" in gate_body,
+          "%s %s %s" % (gate_status, gate_hdr, gate_body[:120]))
+
+    doms2 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    b2 = field(doms2, "syncBadge")
+    check("sync badge flips to injected offline while the gate is active",
+          "离线（注入）" in b2 and "故障注入模拟" in b2, b2)
+    l2 = any_text(doms2, "syncLink")
+    check("link card marks the offline as injected, not observed",
+          "source=injected" in l2 and "不是现场观测" in l2, l2[:260])
+    ib2 = field(doms2, "syncInjectBadge")
+    check("inject badge names the active gate",
+          "真闸门注入中" in ib2 and "模拟断网" in ib2, ib2)
+    inj2 = any_text(doms2, "syncInjection")
+    check("injection card states affects_gate and display_only flags",
+          "affects_gate=true" in inj2 and "display_only=false" in inj2
+          and "E2E 模拟断网" in inj2, inj2[:260])
+
+    st, cleared = delete_json("/api/v1/sync/inject/" + DEV)
+    check("offline gate cleared",
+          st == 200 and cleared.get("cleared") == 1, str(cleared)[:120])
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+        "ts_ms": old_ts, "msg_id": "e2e-sync-gate-0001",
+        "samples": make_samples(2)})
+    check("after clearing the gate the same msg_id uploads (backfill)",
+          st == 201 and body.get("idempotent") is False, str(body)[:160])
+
+    # 仅展示注入：不拦请求、不冒充 4G，且把刚才的 offline 行顶成 superseded
+    st, inj3 = post_json("/api/v1/sync/inject", {
+        "device_id": DEV, "mode": "switching_notice", "duration_s": 60})
+    check("switching_notice injection is display-only",
+          st == 201 and inj3["affects_gate"] is False
+          and inj3["injection"]["display_only"] is True, str(inj3)[:200])
+    st, body = post_json("/api/v1/upload", {
+        "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
+        "ts_ms": int(time.time() * 1000), "msg_id": "e2e-sync-hint-up-0001",
+        "samples": make_samples(2)})
+    check("display-only injection does not block uploads", st == 201,
+          str(body)[:140])
+    doms3 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    nt = any_text(doms3, "syncNotices")
+    check("display-only notice is shown and marked display-only",
+          "仅展示 · 不拦请求" in nt and "不会发生真实网络切换" in nt, nt[:260])
+    b3 = field(doms3, "syncBadge")
+    check("display-only injection does not fake an offline link",
+          "在线（板端自述）" in b3 and "故障注入模拟" not in b3, b3)
+    ib3 = field(doms3, "syncInjectBadge")
+    check("inject badge names the display-only mode",
+          "仅展示注入中" in ib3 and "网络切换提示" in ib3, ib3)
+    itb = tbody_html(doms3, "syncInjectionsBody")
+    check("injection history shows the cleared gate and the active hint",
+          tbody_rows(doms3, "syncInjectionsBody") >= 2
+          and "手动清除" in itb and "生效中" in itb, itb[:320])
+
+    st, cleared = delete_json("/api/v1/sync/inject/" + DEV)
+    check("display-only injection cleared",
+          st == 200 and cleared.get("cleared") == 1, str(cleared)[:120])
+    doms4 = dump_dom(browser, BASE + "/ui/#tab=sync")
+    ib4 = field(doms4, "syncInjectBadge")
+    inj4 = any_text(doms4, "syncInjection")
+    check("after clearing, the panel shows no active injection",
+          "无注入" in ib4 and "当前没有生效中的注入" in inj4,
+          ib4 + " | " + inj4[:160])
+    check("notices box is empty after clearing",
+          "没有仅展示类注入提示" in any_text(doms4, "syncNotices"),
+          any_text(doms4, "syncNotices")[:160])
+    st, body = get_json("/api/v1/devices")
+    row = next(d for d in body["devices"] if d["device_id"] == DEV)
+    check("devices endpoint unchanged after sync writes",
+          set(row) == {"device_id", "uploads", "photos", "last_seen",
+                       "pending_tasks", "periodic_paused"}, str(row)[:200])
+
+    # 20) 画廊分页：照片多于 12 张时首屏只渲染最近 12 张，更早的照片通过「加载更多」按钮翻出
+    gal_ids = []
+    for i in range(13):
+        st, body = post_jpeg(
+            "/api/v1/photos?device_id=%s&w=640&h=480&ts_ms=%d"
+            % (DEV, int(time.time() * 1000)), jpeg_bytes(64 + i, 0x21 + i))
+        assert st == 201, body
+        gal_ids.append(body["photo_id"])
+    st, full = get_json("/api/v1/photos?device_id=%s&limit=200" % DEV)
+    rows_total = full["total"] + full["purged_total"]
+    newest12 = sorted(gal_ids, reverse=True)[:12]
+    dom_more = dump_dom(browser, BASE + "/ui/")
+    grid_more = any_text(dom_more, "photoGrid")
+    shown_ids = [int(x) for x in re.findall(r'data-photo-id="(\d+)"', grid_more)]
+    check("gallery page 1 shows the newest 12 photos only",
+          len(shown_ids) == 12 and shown_ids == newest12, str(shown_ids)[:200])
+    check("13th photo waits in later page",
+          ('data-photo-id="%d"' % gal_ids[0]) not in grid_more,
+          "oldest of the 13 new photos should not be on page 1")
+    more_btn = re.search(r'<button[^>]*id="photoMore"[^>]*>(.*?)</button>', dom_more, re.S)
+    more_head = re.split(r'>', more_btn.group(0))[0] if more_btn else ""
+    check("load-more button is shown with counts",
+          more_btn is not None and "hidden" not in more_head
+          and ("加载更多（已显示 12 / %d 条）" % rows_total) in more_btn.group(1),
+          (more_btn.group(0)[:200] if more_btn else "photoMore button missing"))
+    check("photo info reports the full total beyond page 1",
+          ("共 %d 张有效" % full["total"]) in field(dom_more, "photoInfo"),
+          field(dom_more, "photoInfo"))
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 

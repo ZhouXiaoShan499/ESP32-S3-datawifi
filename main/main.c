@@ -52,6 +52,7 @@
 #include "lvgl.h"
 #include "cJSON.h"
 #include "esp_http_client.h"
+#include "mbedtls/base64.h"   /* Basic auth header (VPS behind nginx auth_basic) */
 #include "nvs_flash.h"
 #include "sdmmc_cmd.h"
 /* Shared BSP I2C bus (IMU + camera SCCB) - the NEW driver, never driver/i2c.h */
@@ -75,6 +76,7 @@
  * 在「还给驱动之前把缓冲写 0」时必须做 C2M cache 同步（见 camera_wipe_map_locked()）。 */
 #include "esp_cache.h"
 #include "esp_memory_utils.h"
+#include "outbox.h"      /* 第 14 周：离线补传队列（SD 优先，回退 SPIFFS spool 分区） */
 
 /* ================================================================
  *  Common Config
@@ -97,6 +99,26 @@
 #define UPLOAD_RETRY_BACKOFF_MS  500      /* 500 ms, 1 s (doubles per retry) */
 #define UPLOAD_SOURCE            "qma6100p"
 #define UPLOAD_UNIT              "m/s^2"
+
+/* 第 14 周：离线补传（outbox）与同步报告。
+ * uploader_task 在没有新批次时也按 OUTBOX_FLUSH_IDLE_MS 醒来一轮：先补发
+ * outbox 里的旧消息，再按周期/重连事件向 /api/v1/sync/report 报水位。 */
+#define SYNC_REPORT_API_PATH     "/api/v1/sync/report"
+#define SYNC_REPORT_PERIOD_MS    60000    /* 常规同步报告周期 */
+#define SYNC_REPORT_HTTP_TIMEOUT_MS 5000
+#define OUTBOX_FLUSH_IDLE_MS     1000     /* 无批次时 uploader_task 的唤醒周期 */
+#define OUTBOX_FLUSH_BURST       8        /* 每次唤醒最多连续补发几条 */
+
+/* 第 15/18 周：版本冻结标识。每次 sync report 都带 fw_version / fw_build，
+ * 服务端 /api/v1/versions 取最近一条上报与页面脚本/模型哈希一起登记。 */
+#define FW_VERSION               "week18-rc1"
+#define FW_BUILD                 __DATE__ " " __TIME__
+
+typedef enum {
+    UPLOAD_RESULT_OK = 0,     /* 2xx：实时送达 */
+    UPLOAD_RESULT_QUEUED,     /* 离线/5xx/429：已写入 outbox，等恢复后补传 */
+    UPLOAD_RESULT_FAILED,     /* 4xx（非 429）或 outbox 不可用/已满 */
+} upload_result_t;
 
 /* 按需采集任务（manual capture task）config。
  * 板端每 TASK_POLL_INTERVAL_MS 轮询 /api/v1/tasks/next：
@@ -200,9 +222,15 @@
  * 知道「系统在问我」，并且能用实体键回答——这是「语音 + 视觉 + 实体」三合一
  * 里实体那一半。
  *
- *   inquiry_task（独立任务）每 15 s 拉一次 /vision/inquiries?active=1&limit=1
- *     → 有：屏幕第 188 行显示 "ASK:遮挡 3f2a"，绿灯慢闪两下
+ *   inquiry_task（独立任务）每 15 s 拉一次 /vision/inquiries?active=1&limit=3
+ *     → 有 pending：屏幕第 188 行显示 "ASK:遮挡 3f2a"，绿灯常亮到收口
+ *     → 只有 ack：不显示（人已经选过「稍后」，屏幕不该继续催）
  *     → 无：清掉提示，恢复原来的闭环/状态显示
+ *
+ * 为什么是 limit=3 而不是 1：active=1 同时包含 pending 与 ack，服务端按
+ * created_at 倒序。取 1 条时，一条更晚的 ack 会把真正的 pending 顶掉，
+ * 屏幕上看着「有询问」，按下去却是在回答那条「稍后」——前端修过同一个坑
+ * （app.js 的 refreshInquirySignal 取 3 条再 find pending），板端这里补齐。
  *   Button D 单击 = 确认重拍（POST /events/respond action=confirm）
  *   Button D 长按 = 忽略（action=cancel）
  *
@@ -214,7 +242,7 @@
 #define INQUIRY_POLL_INTERVAL_MS 15000
 #define INQUIRY_TASK_STACK       4096
 #define INQUIRY_TASK_PRIO        2        /* 低于 loop_task(3)：询问不该抢闭环的时序 */
-#define INQUIRY_RESP_BUF_LEN     1024
+#define INQUIRY_RESP_BUF_LEN     4096     /* 实测 3 条约 2.9 KB（中文按 3 字节），留余量 */
 #define INQUIRY_TEXT_LEN         40
 /* 闪烁字节高位置 1 = 慢闪：低 7 位仍是次数。用它把「有询问」与闭环的
  * 1/2/3/4 次快闪区分开，不必再造一个队列或第二个 LED 状态机。
@@ -360,6 +388,16 @@
 #endif
 #ifndef CONFIG_SENSOR_TOKEN
 #define CONFIG_SENSOR_TOKEN ""    /* empty = no auth (LAN debugging only) */
+#endif
+/* Platforms that publish the app behind nginx auth_basic (e.g. a school VPS
+ * served from /groups/<account>/) reject every request with 401 before it
+ * reaches the Python receiver. Both are empty by default so a plain LAN
+ * server keeps behaving exactly as before. */
+#ifndef CONFIG_SENSOR_BASIC_USER
+#define CONFIG_SENSOR_BASIC_USER ""
+#endif
+#ifndef CONFIG_SENSOR_BASIC_PASS
+#define CONFIG_SENSOR_BASIC_PASS ""
 #endif
 
 /* 6-face calibration config */
@@ -907,6 +945,7 @@ static void refresh_ui(void)
     bool time_synced = false;
     bool have_ip = false;
     char net_buf[24];
+    outbox_stats_t ob_stats;
 
     /* Do not touch LVGL objects before they are created */
     if (!s_ui_ready) {
@@ -959,6 +998,9 @@ static void refresh_ui(void)
     } else {
         snprintf(net_buf, sizeof(net_buf), IPSTR, IP2STR(&ip_info.ip));
     }
+
+    /* 第 14 周：outbox 待发条数（断网时在状态栏显式给出 OUT:N，不静默丢数据） */
+    outbox_get_stats(&ob_stats);
 
     if (!bsp_display_lock(0)) {
         return;
@@ -1096,12 +1138,21 @@ static void refresh_ui(void)
         freq_status = "100Hz:--";
     }
     /* 长按 Button A = 实时直播开关，状态打在状态栏上（不看 Web 页也能确认）。
-     * 240 px 宽只放得下诊断信息（SD / 采样频率 / 直播）；旧的
+     * 240 px 宽只放得下诊断信息（SD / 采样频率 / 末位 token）；旧的
      * "A:Stop A2s:Live:… B2s:Mode SD:…" 比一屏还长，后半截永远看不到，
-     * 而按键提示在 docs / 板面丝印上已有说明。 */
-    lv_label_set_text_fmt(s_status_bar, "SD:%s %s Live:%s",
-                          sd_ready ? "OK" : "---", freq_status,
-                          s_live_streaming ? "ON" : "OFF");
+     * 而按键提示在 docs / 板面丝印上已有说明。
+     * 第 14 周：有离线待发消息时末位让给 OUT:N（补传水位数），断网时
+     * NET:-- + OUT:N 同屏可见；直播中优先显示 Live:ON，补传完成即恢复。 */
+    char tail_buf[24];
+    if (s_live_streaming) {
+        snprintf(tail_buf, sizeof(tail_buf), "Live:ON");
+    } else if (ob_stats.pending > 0) {
+        snprintf(tail_buf, sizeof(tail_buf), "OUT:%" PRIu32, ob_stats.pending);
+    } else {
+        snprintf(tail_buf, sizeof(tail_buf), "Live:OFF");
+    }
+    lv_label_set_text_fmt(s_status_bar, "SD:%s %s %s",
+                          sd_ready ? "OK" : "---", freq_status, tail_buf);
 
     bsp_display_unlock();
 }
@@ -4045,31 +4096,64 @@ static void upload_accumulate(uint64_t ts_ms, float ax, float ay, float az)
     }
 }
 
-/* Build JSON and POST one batch to the configured FastAPI receiver.
- * Uses bounded retries so a transient WiFi/AP hiccup does not throw away a
- * whole second of samples on the first failure.
- * Returns true when the server accepted the batch (HTTP 2xx). */
-static bool upload_post_batch(upload_batch_t *batch)
+/* Apply the configured authorization header, if any.
+ *
+ * Basic takes precedence over the Bearer token: when a proxy terminates
+ * auth_basic in front of the app it challenges every request before the app
+ * ever sees the token, so sending only "Bearer" there yields 401 forever.
+ * A plain LAN server keeps using Bearer (SENSOR_TOKEN) exactly as before, and
+ * a board with neither configured sends no Authorization header at all.
+ * Returns true when a header was set. */
+static bool apply_auth_header(esp_http_client_handle_t client)
 {
-    if (!batch || batch->count == 0) {
-        return false;
+    if (CONFIG_SENSOR_BASIC_USER[0] != '\0') {
+        char raw[128];
+        unsigned char b64[192];
+        char header[224];
+        size_t olen = 0;
+        int n = snprintf(raw, sizeof(raw), "%s:%s",
+                         CONFIG_SENSOR_BASIC_USER, CONFIG_SENSOR_BASIC_PASS);
+        if (n <= 0 || (size_t)n >= sizeof(raw)) {
+            ESP_LOGW(TAG, "[auth] basic credentials too long, header skipped");
+            return false;
+        }
+        int rc = mbedtls_base64_encode(b64, sizeof(b64) - 1, &olen,
+                                       (const unsigned char *)raw, (size_t)n);
+        memset(raw, 0, sizeof(raw));   /* do not leave the password on the stack */
+        if (rc != 0) {
+            ESP_LOGW(TAG, "[auth] base64 encode failed (rc=%d)", rc);
+            return false;
+        }
+        b64[olen] = '\0';
+        snprintf(header, sizeof(header), "Basic %s", (char *)b64);
+        esp_http_client_set_header(client, "Authorization", header);
+        return true;
     }
-
-    if (!s_wifi_connected) {
-        ESP_LOGW(TAG, "[upload] skip: WiFi not connected");
-        return false;
+    if (CONFIG_SENSOR_TOKEN[0] != '\0') {
+        char auth[160];
+        snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_SENSOR_TOKEN);
+        esp_http_client_set_header(client, "Authorization", auth);
+        return true;
     }
+    return false;
+}
 
+/* Build the upload JSON body. msg_id (random, 6–64 chars) makes the POST
+ * idempotent: a resend from the outbox after a network drop or timeout hits
+ * the same uploads row instead of duplicating samples (server week 14). */
+static char *upload_build_payload(const upload_batch_t *batch, const char *msg_id)
+{
     log_heap("upload: pre-cJSON");
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         ESP_LOGE(TAG, "[upload] cJSON_CreateObject failed - heap exhausted");
-        return false;
+        return NULL;
     }
     cJSON_AddStringToObject(root, "device_id", CONFIG_SENSOR_DEVICE_ID);
     cJSON_AddStringToObject(root, "source",    UPLOAD_SOURCE);
     cJSON_AddStringToObject(root, "unit",      UPLOAD_UNIT);
     cJSON_AddNumberToObject(root, "ts_ms",     (double)batch->ts_ms);
+    cJSON_AddStringToObject(root, "msg_id",    msg_id);
     /* On-demand batches carry the task id so the server can close the task and
      * dedup replays; periodic batches keep the legacy body (no extra fields). */
     if (batch->trigger[0] != '\0') {
@@ -4080,6 +4164,10 @@ static bool upload_post_batch(upload_batch_t *batch)
     }
 
     cJSON *arr = cJSON_CreateArray();
+    if (!arr) {
+        cJSON_Delete(root);
+        return NULL;
+    }
     cJSON_AddItemToObject(root, "samples", arr);
     for (uint32_t k = 0; k < batch->count; k++) {
         const upload_sample_t *sm = &batch->samples[k];
@@ -4097,18 +4185,52 @@ static bool upload_post_batch(upload_batch_t *batch)
     cJSON_Delete(root);
     if (!payload) {
         ESP_LOGE(TAG, "[upload] cJSON_PrintUnformatted failed - heap exhausted");
-        return false;
     }
+    return payload;
+}
+
+/* Build JSON and POST one batch to the configured FastAPI receiver.
+ * Uses bounded retries so a transient WiFi/AP hiccup does not throw away a
+ * whole second of samples on the first failure.
+ * 第 14 周：离线、5xx、429 或重试耗尽 → 整条 body 写入 outbox（返回 QUEUED），
+ * 恢复后由 uploader_task 用同一 msg_id 补传；只有 4xx（429 除外）才算被拒。 */
+static upload_result_t upload_post_batch(upload_batch_t *batch)
+{
+    if (!batch || batch->count == 0) {
+        return UPLOAD_RESULT_FAILED;
+    }
+
+    char msg_id[40];
+    outbox_new_msg_id(msg_id, sizeof(msg_id), "up");
+    char *payload = upload_build_payload(batch, msg_id);
+    if (!payload) {
+        return UPLOAD_RESULT_FAILED;
+    }
+    const size_t payload_len = strlen(payload);
+
+    if (!s_wifi_connected) {
+        bool queued = outbox_enqueue(OUTBOX_KIND_UPLOAD, CONFIG_SENSOR_SERVER_URL,
+                                     "application/json", payload, payload_len,
+                                     batch->ts_ms);
+        ESP_LOGW(TAG, "[upload] offline: %s ts=%" PRIu64 " n=%" PRIu32
+                      " msg_id=%s",
+                 queued ? "queued to outbox" : "DROPPED (outbox unavailable/full)",
+                 batch->ts_ms, batch->count, msg_id);
+        free(payload);
+        return queued ? UPLOAD_RESULT_QUEUED : UPLOAD_RESULT_FAILED;
+    }
+
     ESP_LOGI(TAG, "[upload] payload=%u B for n=%" PRIu32 " samples",
-             (unsigned)strlen(payload), batch->count);
+             (unsigned)payload_len, batch->count);
     log_heap("upload: post-cJSON");
 
     /* Retrying here (not in uploader_task) keeps batches in order and does not
-     * touch the drift-free 100 Hz sampler. A 4xx means the server rejected the
-     * payload itself, so that is not retried; 5xx / network errors are. */
-    const bool has_token = (CONFIG_SENSOR_TOKEN[0] != '\0');
+     * touch the drift-free 100 Hz sampler. A 4xx (except 429) means the server
+     * rejected the payload itself, so that is not retried; 5xx / network errors
+     * are retried, then queued to the outbox instead of being thrown away. */
     esp_err_t err = ESP_FAIL;
     int status = 0;
+    bool retryable_giveup = false;
 
     for (int attempt = 1; attempt <= UPLOAD_MAX_ATTEMPTS; attempt++) {
         esp_http_client_config_t cfg = {
@@ -4122,14 +4244,8 @@ static bool upload_post_batch(upload_batch_t *batch)
         status = 0;
         if (client) {
             esp_http_client_set_header(client, "Content-Type", "application/json");
-            if (has_token) {
-                /* Optional shared-secret auth; server only enforces it when
-                 * SENSOR_TOKEN is configured there too. */
-                char auth[160];
-                snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_SENSOR_TOKEN);
-                esp_http_client_set_header(client, "Authorization", auth);
-            }
-            esp_http_client_set_post_field(client, payload, (int)strlen(payload));
+            apply_auth_header(client);   /* Basic (VPS) or Bearer (LAN), if configured */
+            esp_http_client_set_post_field(client, payload, (int)payload_len);
             err = esp_http_client_perform(client);
             status = esp_http_client_get_status_code(client);
             esp_http_client_cleanup(client);
@@ -4137,10 +4253,10 @@ static bool upload_post_batch(upload_batch_t *batch)
 
         if (err == ESP_OK && status >= 200 && status < 300) {
             ESP_LOGI(TAG, "[upload] OK ts=%" PRIu64 " n=%" PRIu32
-                          " http=%d attempt=%d",
-                     batch->ts_ms, batch->count, status, attempt);
+                          " http=%d attempt=%d msg_id=%s",
+                     batch->ts_ms, batch->count, status, attempt, msg_id);
             free(payload);
-            return true;
+            return UPLOAD_RESULT_OK;
         }
 
         ESP_LOGW(TAG, "[upload] attempt %d/%d failed ts=%" PRIu64
@@ -4148,22 +4264,42 @@ static bool upload_post_batch(upload_batch_t *batch)
                  attempt, UPLOAD_MAX_ATTEMPTS, batch->ts_ms, batch->count,
                  esp_err_to_name(err), status);
 
+        if (status == 429) {
+            /* 限流（含故障注入 rate429）：不是 payload 的问题，停止连打，入队等恢复 */
+            ESP_LOGW(TAG, "[upload] rate limited (http=429), stop retrying -> outbox");
+            break;
+        }
         if (status >= 400 && status < 500) {
             ESP_LOGW(TAG, "[upload] payload rejected (http=%d), stop retrying",
                      status);
-            break;
+            free(payload);
+            ESP_LOGW(TAG, "[upload] FAIL (rejected) ts=%" PRIu64 " n=%" PRIu32
+                          " request_id=%s http=%d",
+                     batch->ts_ms, batch->count,
+                     batch->request_id[0] ? batch->request_id : "-", status);
+            return UPLOAD_RESULT_FAILED;
         }
         if (attempt < UPLOAD_MAX_ATTEMPTS) {
             vTaskDelay(pdMS_TO_TICKS(UPLOAD_RETRY_BACKOFF_MS << (attempt - 1)));
+        } else {
+            retryable_giveup = true;
         }
     }
 
-    ESP_LOGW(TAG, "[upload] FAIL (gave up) ts=%" PRIu64 " n=%" PRIu32
-                  " request_id=%s",
+    bool queued = false;
+    if (retryable_giveup || status == 429) {
+        queued = outbox_enqueue(OUTBOX_KIND_UPLOAD, CONFIG_SENSOR_SERVER_URL,
+                                "application/json", payload, payload_len,
+                                batch->ts_ms);
+    }
+    ESP_LOGW(TAG, "[upload] FAIL (%s) ts=%" PRIu64 " n=%" PRIu32
+                  " request_id=%s http=%d -> %s",
+             retryable_giveup ? "gave up" : "error",
              batch->ts_ms, batch->count,
-             batch->request_id[0] ? batch->request_id : "-");
+             batch->request_id[0] ? batch->request_id : "-", status,
+             queued ? "queued to outbox" : "DROPPED (outbox unavailable/full)");
     free(payload);
-    return false;
+    return queued ? UPLOAD_RESULT_QUEUED : UPLOAD_RESULT_FAILED;
 }
 
 /* ================================================================
@@ -4415,7 +4551,7 @@ static bool manual_capture_consumes_sample(uint64_t ts_ms, float ax, float ay,
          * and refuse to start when the task already expired server-side. */
         if (s_time_synced && s_manual.server_expires_ms > 0
             && manual_now_epoch_ms() > s_manual.server_expires_ms) {
-            manual_fail_locked("task expired before capture");
+            manual_fail_locked("expired_locally");
             xSemaphoreGive(s_task_mutex);
             return false;
         }
@@ -4531,13 +4667,13 @@ static bool server_api_url(char *out, size_t out_len, const char *path)
     return (n > 0 && (size_t)n < out_len);
 }
 
+/* Attach auth to every board -> server call (task poll/ack, live frames,
+ * events, photos). Same precedence as the uploader: Basic for platforms that
+ * sit behind auth_basic, Bearer for a token-protected LAN server, nothing
+ * when neither is configured. */
 static void task_http_common(esp_http_client_handle_t client)
 {
-    if (CONFIG_SENSOR_TOKEN[0] != '\0') {
-        char auth[160];
-        snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_SENSOR_TOKEN);
-        esp_http_client_set_header(client, "Authorization", auth);
-    }
+    apply_auth_header(client);
 }
 
 /* GET url and copy the (truncated) body into out. true = HTTP 2xx. */
@@ -4570,14 +4706,19 @@ static bool http_get_text(const char *url, char *out, size_t out_len)
     return true;
 }
 
-/* POST a JSON body ("{}" when json is NULL). true = HTTP 2xx. */
-static bool http_post_text(const char *url, const char *json)
+/* POST a JSON body; returns true on HTTP 2xx. status_out (optional) gets the
+ * HTTP status code (0 = network-layer failure, no status received). */
+static bool http_post_json_ex(const char *url, const char *json, int timeout_ms,
+                              int *status_out)
 {
     const char *body = json ? json : "{}";
+    if (status_out) {
+        *status_out = 0;
+    }
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = TASK_HTTP_TIMEOUT_MS,
+        .timeout_ms = timeout_ms,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
@@ -4589,9 +4730,18 @@ static bool http_post_text(const char *url, const char *json)
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
-    if (err != ESP_OK || status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "[task] POST %s failed err=%s http=%d",
-                 url, esp_err_to_name(err), status);
+    if (status_out) {
+        *status_out = status;
+    }
+    return (err == ESP_OK && status >= 200 && status < 300);
+}
+
+/* POST a JSON body ("{}" when json is NULL). true = HTTP 2xx. */
+static bool http_post_text(const char *url, const char *json)
+{
+    int status = 0;
+    if (!http_post_json_ex(url, json, TASK_HTTP_TIMEOUT_MS, &status)) {
+        ESP_LOGW(TAG, "[task] POST %s failed http=%d", url, status);
         return false;
     }
     return true;
@@ -4647,14 +4797,32 @@ static bool task_post_applied(const char *request_id, int64_t paused_until_epoch
     return http_post_text(url, body);
 }
 
+/* 构造 /api/v1/photos 的完整 URL（含 msg_id：补传/重发幂等，服务端第 14 周）。
+ * outbox 入队时也要用同一个 URL，所以单独抽出来。 */
+static bool photo_build_url(const char *request_id, const char *msg_id,
+                            uint64_t ts_ms, uint32_t w, uint32_t h,
+                            char *url, size_t url_len)
+{
+    char path[288];
+    snprintf(path, sizeof(path),
+             PHOTO_API_PATH "?device_id=%s&request_id=%s&ts_ms=%" PRIu64
+             "&w=%" PRIu32 "&h=%" PRIu32 "&msg_id=%s",
+             CONFIG_SENSOR_DEVICE_ID, request_id, ts_ms, w, h, msg_id);
+    if (!server_api_url(url, url_len, path)) {
+        ESP_LOGW(TAG, "[photo] cannot derive API base from '%s'",
+                 CONFIG_SENSOR_SERVER_URL);
+        return false;
+    }
+    return true;
+}
+
 /* POST 一帧 JPEG 到 /api/v1/photos（流式发送，不再把整帧拷进 http 发送缓冲）。
  * 成功 = HTTP 2xx：服务端在同一事务里存图并把 camera 任务置 completed。
  * status_out 回传 HTTP 状态码（0 = 网络层失败，没拿到状态码）。 */
 static bool photo_post_frame(const jpeg_frame_t *frame, const char *request_id,
-                             uint64_t ts_ms, int *status_out)
+                             const char *msg_id, uint64_t ts_ms, int *status_out)
 {
-    char path[224];
-    char url[288];
+    char url[320];
     char resp[PHOTO_RESP_BUF_LEN];
     http_buf_t hb = { .buf = resp, .len = 0, .cap = sizeof(resp) };
     int status = 0;
@@ -4667,14 +4835,8 @@ static bool photo_post_frame(const jpeg_frame_t *frame, const char *request_id,
     }
     memset(resp, 0, sizeof(resp));
 
-    snprintf(path, sizeof(path),
-             PHOTO_API_PATH "?device_id=%s&request_id=%s&ts_ms=%" PRIu64
-             "&w=%" PRIu32 "&h=%" PRIu32,
-             CONFIG_SENSOR_DEVICE_ID, request_id, ts_ms,
-             frame->width, frame->height);
-    if (!server_api_url(url, sizeof(url), path)) {
-        ESP_LOGW(TAG, "[photo] cannot derive API base from '%s'",
-                 CONFIG_SENSOR_SERVER_URL);
+    if (!photo_build_url(request_id, msg_id, ts_ms, frame->width, frame->height,
+                         url, sizeof(url))) {
         return false;
     }
 
@@ -4729,7 +4891,7 @@ static void task_handle_camera(const char *request_id, int64_t server_expires_ms
 {
     if (s_time_synced && server_expires_ms > 0
         && manual_now_epoch_ms() > server_expires_ms) {
-        task_post_fail(request_id, "task expired before capture");
+        task_post_fail(request_id, "expired_locally");
         return;
     }
 
@@ -4752,16 +4914,35 @@ static void task_handle_camera(const char *request_id, int64_t server_expires_ms
              (unsigned)frame.len, frame.width, frame.height, request_id);
 
     const uint64_t ts_ms = (uint64_t)manual_now_epoch_ms();
+    char msg_id[40];
+    outbox_new_msg_id(msg_id, sizeof(msg_id), "ph");
+    char photo_url[320];
+    bool have_url = photo_build_url(request_id, msg_id, ts_ms,
+                                    frame.width, frame.height,
+                                    photo_url, sizeof(photo_url));
     int status = 0;
-    bool ok = photo_post_frame(&frame, request_id, ts_ms, &status);
-    ESP_LOGI(TAG, "[photo] upload %s ts=%" PRIu64 " bytes=%u http=%d",
-             ok ? "OK" : "FAIL", ts_ms, (unsigned)frame.len, status);
+    bool ok = false;
+    if (s_wifi_connected) {
+        ok = photo_post_frame(&frame, request_id, msg_id, ts_ms, &status);
+    } else {
+        ESP_LOGW(TAG, "[photo] offline: frame for %s not sent now", request_id);
+    }
+    bool queued = false;
+    if (!ok && have_url && (status == 0 || status == 429 || status >= 500)) {
+        /* 离线 / 5xx / 429：整帧入 outbox，恢复后用同一 msg_id 补传；
+         * 服务端在存图同一事务里把 camera 任务置 completed，所以不再发 /fail。 */
+        queued = outbox_enqueue(OUTBOX_KIND_PHOTO, photo_url, "image/jpeg",
+                                frame.data, frame.len, ts_ms);
+    }
+    ESP_LOGI(TAG, "[photo] upload %s ts=%" PRIu64 " bytes=%u http=%d msg_id=%s%s",
+             ok ? "OK" : (queued ? "QUEUED" : "FAIL"), ts_ms, (unsigned)frame.len,
+             status, msg_id, queued ? " (outbox)" : "");
     jpeg_frame_free(&frame);
 
-    if (!ok && (status == 0 || status >= 500)) {
-        /* 5xx / 网络错误：服务端不一定知道这次拍照的下场，由板端补一条 fail。
-         * 4xx 则相反——服务端已经判定这张照片不合法并把任务置 failed（或根本不
-         * 认识这个 request_id），再发 /fail 只会互相覆盖，所以只记日志。 */
+    if (!ok && !queued && (status == 0 || status >= 500)) {
+        /* 5xx / 网络错误且 outbox 不可用：服务端不一定知道这次拍照的下场，由板端
+         * 补一条 fail。4xx（429 除外）则相反——服务端已经判定这张照片不合法并把
+         * 任务置 failed（或根本不认识这个 request_id），再发 /fail 只会互相覆盖。 */
         task_post_fail(request_id, "photo upload failed");
     }
     log_heap("task: photo done");
@@ -5170,6 +5351,19 @@ static void task_handle_next_response(const char *resp)
     char request_id[TASK_REQUEST_ID_LEN];
     snprintf(request_id, sizeof(request_id), "%s", rid->valuestring);
 
+    /* 第 15 周：领取任务时先校验 expires_at（仅在时钟已同步时）。
+     * 领到就已过期的任务不执行（不切暂停、不拍照、不采数据，控制回执也不进
+     * outbox），直接回报 expired_locally；服务端据此只记审计，不碰 device_control。 */
+    int64_t claim_expires_ms = cJSON_IsNumber(exp)
+                                   ? expires_to_epoch_ms(exp->valuedouble) : 0;
+    if (s_time_synced && claim_expires_ms > 0
+        && manual_now_epoch_ms() > claim_expires_ms) {
+        cJSON_Delete(root);
+        ESP_LOGW(TAG, "[task] %s expired before claim - not executing", request_id);
+        task_post_fail(request_id, "expired_locally");
+        return;
+    }
+
     /* Control tasks (pause/resume) are handled first and never reach the sample
      * bookkeeping below: they carry no samples, so sample_count / rate must not
      * be validated against them. */
@@ -5198,10 +5392,8 @@ static void task_handle_next_response(const char *resp)
      * 所以必须在下面的 sample_count / sample_rate_hz 校验之前分流。 */
     if (cJSON_IsString(kind) && kind->valuestring
         && strcmp(kind->valuestring, "camera") == 0) {
-        int64_t cam_expires_ms = cJSON_IsNumber(exp)
-                                     ? expires_to_epoch_ms(exp->valuedouble) : 0;
         cJSON_Delete(root);
-        task_handle_camera(request_id, cam_expires_ms);
+        task_handle_camera(request_id, claim_expires_ms);
         return;
     }
 
@@ -5220,8 +5412,7 @@ static void task_handle_next_response(const char *resp)
     }
     uint32_t target = (uint32_t)cnt->valuedouble;
     uint32_t rate_hz = (uint32_t)rate->valuedouble;
-    int64_t expires_ms = cJSON_IsNumber(exp)
-                             ? expires_to_epoch_ms(exp->valuedouble) : 0;
+    int64_t expires_ms = claim_expires_ms;
     cJSON_Delete(root);
 
     if (target == 0 || target > TASK_MAX_SAMPLES || rate_hz == 0
@@ -5575,27 +5766,39 @@ static void loop_respond_long_press_cb(void *arg, void *data)
 
 /* ---------- 网络侧：触发上报 / 回应上报 / 轮询远端状态 ---------- */
 
+static char *loop_build_trigger_body(const char *rid, uint64_t *ts_ms_out)
+{
+    uint64_t ts_ms = (uint64_t)time(NULL) * 1000ULL;
+    if (ts_ms_out) {
+        *ts_ms_out = ts_ms;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "device_id", CONFIG_SENSOR_DEVICE_ID);
+    cJSON_AddStringToObject(root, "source", UPLOAD_SOURCE);
+    cJSON_AddStringToObject(root, "kind", "alert");
+    cJSON_AddStringToObject(root, "request_id", rid);
+    cJSON_AddNumberToObject(root, "ts_ms", (double)ts_ms);
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) {
+        log_heap("loop: trigger print failed");
+    }
+    return body;
+}
+
 static bool loop_post_trigger(const char *rid)
 {
     char url[192];
     if (!server_api_url(url, sizeof(url), LOOP_API_PATH_TRIGGER)) {
         return false;
     }
-
-    cJSON *root = cJSON_CreateObject();
-    if (!root) {
-        return false;
-    }
-    cJSON_AddStringToObject(root, "device_id", CONFIG_SENSOR_DEVICE_ID);
-    cJSON_AddStringToObject(root, "source", UPLOAD_SOURCE);
-    cJSON_AddStringToObject(root, "kind", "alert");
-    cJSON_AddStringToObject(root, "request_id", rid);
-    cJSON_AddNumberToObject(root, "ts_ms", (double)(time(NULL) * 1000LL));
-
-    char *body = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
+    uint64_t ts_ms = 0;
+    char *body = loop_build_trigger_body(rid, &ts_ms);
     if (!body) {
-        log_heap("loop: trigger print failed");
         return false;
     }
 
@@ -5603,6 +5806,27 @@ static bool loop_post_trigger(const char *rid)
     free(body);
     ESP_LOGI(TAG, "[loop] trigger %s -> %s", ok ? "OK" : "FAIL", rid);
     return ok;
+}
+
+/* 离线/网络失败时把触发事件整条写进 outbox：幂等键是 request_id（服务端对
+ * 重复 trigger 返回 200 idempotent），恢复后由 uploader_task 补发。 */
+static bool loop_enqueue_trigger(const char *rid)
+{
+    char url[192];
+    if (!server_api_url(url, sizeof(url), LOOP_API_PATH_TRIGGER)) {
+        return false;
+    }
+    uint64_t ts_ms = 0;
+    char *body = loop_build_trigger_body(rid, &ts_ms);
+    if (!body) {
+        return false;
+    }
+    bool queued = outbox_enqueue(OUTBOX_KIND_EVENT, url, "application/json",
+                                 body, strlen(body), ts_ms);
+    free(body);
+    ESP_LOGW(TAG, "[loop] trigger %s -> %s (%s)", queued ? "QUEUED" : "FAIL", rid,
+             queued ? "outbox" : "outbox unavailable/full");
+    return queued;
 }
 
 static bool loop_post_respond(const char *rid, const char *action)
@@ -5708,11 +5932,17 @@ static void loop_task(void *arg)
         }
 
         if (!s_wifi_connected) {
-            /* 离线：标志已经清了，但本地反馈（灯/屏）早于网络发生，
-             * 这里只提示失败，不让状态机永久卡住。 */
+            /* 离线：触发事件不丢——写进 outbox（LOOP:QUEUED），联网后自动补发；
+             * outbox 不可用才退回原来的 LOOP:NO NET。 */
             if (do_trigger) {
-                loop_led_flash(LOOP_BLINK_FAIL);
-                loop_set_state(LOOP_COMPLETED, "LOOP:NO NET");
+                loop_snapshot(rid, sizeof(rid));
+                if (rid[0] && loop_enqueue_trigger(rid)) {
+                    loop_led_flash(LOOP_BLINK_RESPOND);
+                    loop_set_state(LOOP_COMPLETED, "LOOP:QUEUED");
+                } else {
+                    loop_led_flash(LOOP_BLINK_FAIL);
+                    loop_set_state(LOOP_COMPLETED, "LOOP:NO NET");
+                }
                 s_loop_done_at_ms = esp_timer_get_time() / 1000;
             }
             continue;
@@ -5722,6 +5952,11 @@ static void loop_task(void *arg)
             loop_snapshot(rid, sizeof(rid));
             if (loop_post_trigger(rid)) {
                 s_loop_deadline_ms = esp_timer_get_time() / 1000 + LOOP_LOCAL_TIMEOUT_MS;
+            } else if (rid[0] && loop_enqueue_trigger(rid)) {
+                loop_led_flash(LOOP_BLINK_RESPOND);
+                loop_set_state(LOOP_COMPLETED, "LOOP:QUEUED");
+                s_loop_done_at_ms = esp_timer_get_time() / 1000;
+                continue;
             } else {
                 loop_led_flash(LOOP_BLINK_FAIL);
                 loop_set_state(LOOP_COMPLETED, "LOOP:FAIL");
@@ -5854,7 +6089,7 @@ static int inquiry_fetch(char *rid_out, size_t rid_len,
     if (!server_api_url(base, sizeof(base), INQUIRY_API_PATH)) {
         return -1;
     }
-    snprintf(url, sizeof(url), "%s?device_id=%s&active=1&limit=1",
+    snprintf(url, sizeof(url), "%s?device_id=%s&active=1&limit=3",
              base, CONFIG_SENSOR_DEVICE_ID);
 
     /* 响应缓冲优先 PSRAM：1 KB 放在任务栈里会挤掉 HTTP 客户端的余量 */
@@ -5873,20 +6108,28 @@ static int inquiry_fetch(char *rid_out, size_t rid_len,
         cJSON *root = cJSON_Parse(resp);
         if (root != NULL) {
             cJSON *arr = cJSON_GetObjectItem(root, "inquiries");
-            cJSON *first = cJSON_IsArray(arr) ? cJSON_GetArrayItem(arr, 0) : NULL;
-            if (first == NULL) {
+            /* 只认 pending：ack 是「稍后」，人已经选过了，屏幕不该继续催；
+             * 而且倒序下一条更晚的 ack 会把 pending 顶掉（见文件头注释）。 */
+            cJSON *pick = NULL;
+            if (cJSON_IsArray(arr)) {
+                int n = cJSON_GetArraySize(arr);
+                for (int i = 0; i < n; i++) {
+                    cJSON *it = cJSON_GetArrayItem(arr, i);
+                    cJSON *st = cJSON_GetObjectItem(it, "status");
+                    if (cJSON_IsString(st) && strcmp(st->valuestring, "pending") == 0) {
+                        pick = it;
+                        break;
+                    }
+                }
+            }
+            if (pick == NULL) {
                 result = 0;
             } else {
-                cJSON *j_rid = cJSON_GetObjectItem(first, "request_id");
-                cJSON *j_kind = cJSON_GetObjectItem(first, "kind");
-                cJSON *j_status = cJSON_GetObjectItem(first, "status");
+                cJSON *j_rid = cJSON_GetObjectItem(pick, "request_id");
+                cJSON *j_kind = cJSON_GetObjectItem(pick, "kind");
                 const char *rid = cJSON_IsString(j_rid) ? j_rid->valuestring : NULL;
                 const char *kind = cJSON_IsString(j_kind) ? j_kind->valuestring : NULL;
-                const char *status = cJSON_IsString(j_status) ? j_status->valuestring : NULL;
-                bool still_open = (status == NULL ||
-                                   strcmp(status, "pending") == 0 ||
-                                   strcmp(status, "ack") == 0);
-                if (rid != NULL && rid[0] != '\0' && still_open) {
+                if (rid != NULL && rid[0] != '\0') {
                     snprintf(rid_out, rid_len, "%s", rid);
                     snprintf(text_out, text_len, "ASK:%s %.4s",
                              inquiry_kind_short(kind), rid);
@@ -6016,21 +6259,190 @@ static void loop_module_init(void)
              (int)LOOP_LED_GPIO, LOOP_LED_REST_ON ? "on" : "off");
 }
 
-/* Uploader task: drain the queue and POST batches one at a time. */
+/* ---------- 第 14 周：outbox 补传 + 同步报告 ---------- */
+
+/* 把 outbox 里最旧一条 POST 出去（只在 uploader_task 里调用）。
+ * 返回 1 = 发掉一条（2xx 或不可重试的 4xx），0 = 没有待发，-1 = 可重试失败。 */
+static int outbox_flush_one(void)
+{
+    outbox_item_t item;
+    if (!outbox_oldest(&item)) {
+        return 0;
+    }
+    void *body = NULL;
+    size_t body_len = 0;
+    if (!outbox_read_body(&item, &body, &body_len)) {
+        ESP_LOGW(TAG, "[outbox] read body failed for %s (seq=%" PRIu32 ")",
+                 item.file, item.seq);
+        outbox_finish(&item, OUTBOX_FINISH_KEEP);
+        return -1;
+    }
+
+    esp_err_t err = ESP_FAIL;
+    int status = 0;
+    esp_http_client_config_t cfg = {
+        .url         = item.url,
+        .method      = HTTP_METHOD_POST,
+        .timeout_ms  = 10000,
+        .buffer_size = 4096,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client) {
+        esp_http_client_set_header(client, "Content-Type", item.ctype);
+        apply_auth_header(client);   /* Basic (VPS) or Bearer (LAN), if configured */
+        esp_http_client_set_post_field(client, (const char *)body, (int)body_len);
+        err = esp_http_client_perform(client);
+        status = esp_http_client_get_status_code(client);
+        esp_http_client_cleanup(client);
+    }
+    free(body);
+
+    outbox_finish_t outcome;
+    if (err == ESP_OK && status >= 200 && status < 300) {
+        outcome = OUTBOX_FINISH_OK;
+    } else if (err == ESP_OK && status >= 400 && status < 500 &&
+               status != 401 && status != 403 && status != 408 && status != 429) {
+        /* 400/404/409/413/422…：消息本身被服务端判定无效，重发多少次都一样 */
+        outcome = OUTBOX_FINISH_REJECTED;
+    } else {
+        /* 429/5xx/401/403/网络错：保留文件，下一轮再试（先不删，等恢复） */
+        outcome = OUTBOX_FINISH_KEEP;
+    }
+    ESP_LOGI(TAG, "[outbox] flush %s seq=%" PRIu32 " kind=%s http=%d err=%s -> %s",
+             item.file, item.seq, outbox_kind_name(item.kind), status,
+             esp_err_to_name(err),
+             outcome == OUTBOX_FINISH_OK ? "OK" :
+             outcome == OUTBOX_FINISH_REJECTED ? "REJECTED" : "KEEP (retry later)");
+    outbox_finish(&item, outcome);
+    return (outcome == OUTBOX_FINISH_KEEP) ? -1 : 1;
+}
+
+/* 向 /api/v1/sync/report 上报 outbox 水位 + 链路自述（online）。只在上网时调用。 */
+static void sync_report_send(const char *event)
+{
+    char url[192];
+    if (!server_api_url(url, sizeof(url), SYNC_REPORT_API_PATH)) {
+        return;
+    }
+    outbox_stats_t st;
+    outbox_get_stats(&st);
+    char msg_id[40];
+    outbox_new_msg_id(msg_id, sizeof(msg_id), "sr");
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "device_id", CONFIG_SENSOR_DEVICE_ID);
+    cJSON_AddStringToObject(root, "event", event);
+    cJSON_AddStringToObject(root, "link_state", "online");
+    cJSON_AddStringToObject(root, "fw_version", FW_VERSION);
+    cJSON_AddStringToObject(root, "fw_build", FW_BUILD);
+    cJSON_AddBoolToObject(root, "spool_available", st.available);
+    cJSON_AddNumberToObject(root, "pending", st.pending);
+    cJSON_AddNumberToObject(root, "flushed", st.flushed);
+    cJSON_AddNumberToObject(root, "dropped", st.dropped);
+    cJSON_AddNumberToObject(root, "rejected", st.rejected);
+    cJSON_AddNumberToObject(root, "queue_limit", st.queue_limit);
+    cJSON_AddNumberToObject(root, "bytes_used", st.bytes_used);
+    if (st.has_pending) {
+        cJSON_AddNumberToObject(root, "oldest_ts_ms", (double)st.oldest_ts_ms);
+        cJSON_AddNumberToObject(root, "newest_ts_ms", (double)st.newest_ts_ms);
+    }
+    char detail[96];
+    snprintf(detail, sizeof(detail), "outbox@%s pending=%" PRIu32 " flushed=%" PRIu32,
+             st.storage, st.pending, st.flushed);
+    cJSON_AddStringToObject(root, "detail", detail);
+    cJSON_AddNumberToObject(root, "ts_ms", (double)(time(NULL) * 1000LL));
+    cJSON_AddStringToObject(root, "msg_id", msg_id);
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) {
+        return;
+    }
+    int status = 0;
+    bool ok = http_post_json_ex(url, body, SYNC_REPORT_HTTP_TIMEOUT_MS, &status);
+    ESP_LOGI(TAG, "[sync] report event=%s pending=%" PRIu32 " flushed=%" PRIu32
+                  " dropped=%" PRIu32 " rejected=%" PRIu32 " http=%d -> %s",
+             event, st.pending, st.flushed, st.dropped, st.rejected, status,
+             ok ? "OK" : "FAIL");
+    free(body);
+}
+
+/* Uploader task: drain the batch queue (direct POST, fall back to the outbox
+ * on offline/5xx/429), flush the outbox while online, and send sync reports.
+ * Only this task calls outbox_oldest/finish; other tasks only enqueue. */
 static void uploader_task(void *arg)
 {
     (void)arg;
     upload_batch_t *batch;
+    bool was_connected = false;
+    bool need_report = true;
+    const char *pending_event = "hello";
+    int64_t last_report_us = 0;
+
     while (true) {
-        if (xQueueReceive(s_upload_queue, &batch, portMAX_DELAY) == pdTRUE) {
-            bool ok = upload_post_batch(batch);
+        if (xQueueReceive(s_upload_queue, &batch,
+                          pdMS_TO_TICKS(OUTBOX_FLUSH_IDLE_MS)) == pdTRUE) {
+            upload_result_t res = upload_post_batch(batch);
             if (batch->request_id[0] != '\0') {
                 /* On-demand batch: releasing the manual state here is what lets
                  * the sampler resume periodic uploads (or report a failure). */
-                manual_capture_on_upload_done(ok,
-                                              ok ? NULL : "manual upload failed");
+                manual_capture_on_upload_done(res != UPLOAD_RESULT_FAILED,
+                                              res == UPLOAD_RESULT_OK ? NULL :
+                                              res == UPLOAD_RESULT_QUEUED
+                                                  ? "manual upload queued"
+                                                  : "manual upload failed");
             }
             free(batch);
+            need_report = true;
+            if (strcmp(pending_event, "hello") != 0 &&
+                strcmp(pending_event, "online") != 0) {
+                pending_event = "upload";
+            }
+        }
+
+        bool connected = s_wifi_connected;
+        if (connected && !was_connected) {
+            /* 刚重连：立刻补传 + 报一次 online（开机第一次是 hello），不等 60 s 周期 */
+            need_report = true;
+            if (strcmp(pending_event, "hello") != 0) {
+                pending_event = "online";
+            }
+            last_report_us = 0;
+        }
+        was_connected = connected;
+        if (!connected) {
+            continue;
+        }
+
+        /* 先补旧账再打报告：本轮最多连发 OUTBOX_FLUSH_BURST 条，遇可重试失败即停 */
+        if (outbox_pending_count() > 0) {
+            bool sent_any = false;
+            for (int i = 0; i < OUTBOX_FLUSH_BURST; i++) {
+                if (outbox_flush_one() <= 0) {
+                    break;
+                }
+                sent_any = true;
+            }
+            if (sent_any) {
+                need_report = true;
+                if (strcmp(pending_event, "hello") != 0 &&
+                    strcmp(pending_event, "online") != 0) {
+                    pending_event = "flush";
+                }
+            }
+        }
+
+        int64_t now_us = esp_timer_get_time();
+        if (need_report ||
+            now_us - last_report_us >= (int64_t)SYNC_REPORT_PERIOD_MS * 1000) {
+            const char *ev = need_report ? pending_event : "periodic";
+            need_report = false;
+            pending_event = "periodic";
+            last_report_us = now_us;
+            sync_report_send(ev);
         }
     }
 }
@@ -6406,6 +6818,9 @@ static bool obs_post(const char *source, bool ok, const char *detail,
         cJSON_Delete(metrics);
         return false;
     }
+    char msg_id[40];
+    outbox_new_msg_id(msg_id, sizeof(msg_id), "ob");
+    const uint64_t ts_ms = (uint64_t)time(NULL) * 1000ULL;
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         cJSON_Delete(metrics);
@@ -6423,7 +6838,8 @@ static bool obs_post(const char *source, bool ok, const char *detail,
     /* 未对时时 time(NULL) 是 1970 起的开机秒数：照发不做特殊处理，服务端按
      * EPOCH_SANE_MS 判 clock_synced=false，不会把它当真实时刻（与 photos/live
      * 同口径）。在这里伪造一个「看起来合理」的时间戳反而会污染归因。 */
-    cJSON_AddNumberToObject(root, "ts_ms", (double)(time(NULL) * 1000LL));
+    cJSON_AddNumberToObject(root, "ts_ms", (double)ts_ms);
+    cJSON_AddStringToObject(root, "msg_id", msg_id);
 
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -6431,10 +6847,21 @@ static bool obs_post(const char *source, bool ok, const char *detail,
         log_heap("obs: print failed");
         return false;
     }
-    bool sent = http_post_text(url, body);
+    int status = 0;
+    bool sent = http_post_json_ex(url, body, TASK_HTTP_TIMEOUT_MS, &status);
+    if (!sent && (status == 0 || status == 429 || status >= 500)) {
+        /* 服务端 5xx/429/网络错：这条健康事实别丢，入 outbox 等恢复补传 */
+        bool queued = outbox_enqueue(OUTBOX_KIND_OBSERVATION, url,
+                                     "application/json", body, strlen(body),
+                                     ts_ms);
+        ESP_LOGW(TAG, "[obs] %s ok=%d http=%d -> %s", source, ok ? 1 : 0, status,
+                 queued ? "QUEUED (outbox)" : "FAIL");
+        free(body);
+        return queued;
+    }
     free(body);
     ESP_LOGI(TAG, "[obs] %s ok=%d -> %s", source, ok ? 1 : 0,
-             sent ? "OK" : "FAIL");
+             sent ? "OK" : "FAIL (rejected, not queued)");
     return sent;
 }
 
@@ -6456,6 +6883,14 @@ static void obs_report_network(void)
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         rssi = ap.rssi;
         cJSON_AddNumberToObject(m, "rssi_dbm", rssi);
+        /* 位置源 P1：只多带一个 BSSID（小写冒号分隔），服务端查 ap_locations
+         * 派生 position 观测（未登记 → no_fix）。不新增扫描、不改上报节拍。 */
+        char bssid[18];
+        snprintf(bssid, sizeof(bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 (unsigned)ap.bssid[0], (unsigned)ap.bssid[1],
+                 (unsigned)ap.bssid[2], (unsigned)ap.bssid[3],
+                 (unsigned)ap.bssid[4], (unsigned)ap.bssid[5]);
+        cJSON_AddStringToObject(m, "bssid", bssid);
     }
     esp_netif_ip_info_t ip_info = {0};
     if (s_sta_netif != NULL &&
@@ -6820,8 +7255,11 @@ static void sampler_task(void *arg)
                     }
                     periodic_pause_was_on = periodic_paused;
 
-                    /* Feed this sample into the 1 s upload window (WiFi only). */
-                    if (!manual_tick && !periodic_paused && s_wifi_connected) {
+                    /* Feed this sample into the 1 s upload window. 第 14 周：断网时
+                     * 只要有 outbox 存储就继续累计，uploader_task 会把整批写入
+                     * 补传队列（满则淘汰最旧并 dropped++），恢复后按原时间补传。 */
+                    if (!manual_tick && !periodic_paused &&
+                        (s_wifi_connected || outbox_available())) {
                         upload_accumulate(timestamp_ms, ax_ms2, ay_ms2, az_ms2);
                     }
                     
@@ -7856,11 +8294,41 @@ static void voice_module_init(void)
 #endif
 }
 
+/* Report the upload endpoint once at boot.
+ *
+ * The expensive misconfiguration is a URL that is syntactically valid and
+ * reachable but points at the wrong path: the server answers 404 only after
+ * the first batch, one WAN round trip later, and the serial log then shows a
+ * bare "http=404" with no hint of *which* path was requested. Even worse,
+ * server_api_url() requires the URL to END with "/api/v1/upload" -- without
+ * that tail every derived endpoint (tasks/live/events) silently disables
+ * itself. Both cases are reported here, before Wi-Fi comes up, so a wrong
+ * endpoint costs one glance instead of a flash cycle. */
+static void log_upload_endpoint(void)
+{
+    const char *url = CONFIG_SENSOR_SERVER_URL;
+    const char *suffix = "/api/v1/upload";
+    const size_t url_len = strlen(url);
+    const size_t suffix_len = strlen(suffix);
+    const bool tail_ok = (url_len >= suffix_len) &&
+                         (strcmp(url + (url_len - suffix_len), suffix) == 0);
+    const char *auth = (CONFIG_SENSOR_BASIC_USER[0] != '\0') ? "basic" :
+                       (CONFIG_SENSOR_TOKEN[0] != '\0')     ? "bearer" : "none";
+
+    ESP_LOGI(TAG, "[cfg] upload url = %s (auth=%s)", url, auth);
+    if (!tail_ok) {
+        ESP_LOGE(TAG, "[cfg] url MUST end with %s -- uploads will 404 and "
+                      "tasks/live/events stay disabled", suffix);
+    }
+}
+
 /* ================================================================
  *  Main — Boot Sequence
  * ================================================================ */
 void app_main(void)
 {
+    log_upload_endpoint();
+
     /* 0. Mutex */
     s_state_mutex = xSemaphoreCreateMutex();
     assert(s_state_mutex != NULL);
@@ -7895,6 +8363,11 @@ void app_main(void)
     /* 4. SD card */
     init_sdcard();
     log_heap("after init_sdcard");
+
+    /* 4b. 第 14 周：离线补传队列（SD 优先 /sdcard/outbox，SD 未挂载时退回
+     *     SPIFFS spool 分区 /spool/outbox）。必须在任何任务入队之前建好。 */
+    outbox_init(s_sd_ready ? BSP_SD_MOUNT_POINT : NULL);
+    log_heap("after outbox_init");
 
     /* 5. Accelerometer */
     if (app_accel_init() == ESP_OK) {
@@ -7978,6 +8451,22 @@ void app_main(void)
      *      优先级 2（与 housekeeping 同级，最低）：三条阻塞 HTTP 最坏 15 s，
      *      绝不能让它抢采样(8)/上报(4)/领任务(3) 的 CPU。栈放 PSRAM。 */
     app_task_create(obs_report_task, "obs_report", OBS_TASK_STACK, 2, NULL);
+
+#if CONFIG_SENSOR_AUTO_START
+    /* Unattended deployment: open the 100 Hz session without waiting for a key
+     * press. Placed after the upload queue + uploader task exist, so the first
+     * batch has somewhere to go. Wi-Fi is already up (step 3); if it is not,
+     * start_collection_locked() logs the "neither SD nor Wi-Fi" warning and
+     * samples are dropped until it reconnects. Button A keeps its toggle
+     * behaviour, so one press now stops the session. */
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        esp_err_t auto_ret = start_collection_locked();
+        xSemaphoreGive(s_state_mutex);
+        ESP_LOGI(TAG, "[cfg] auto-start collection: %s",
+                 esp_err_to_name(auto_ret));
+        refresh_ui();
+    }
+#endif
 
     /* (sizeof(upload_batch_t) + 100 samples) x UPLOAD_QUEUE_LEN is the worst-case
      * heap held by in-flight periodic batches; one on-demand capture adds

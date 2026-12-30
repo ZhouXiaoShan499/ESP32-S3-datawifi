@@ -8,7 +8,7 @@
  *   GET /api/v1/window?device_id=..&seconds=30               -> 波形与三维轨迹
  *   GET /api/v1/tasks?device_id=..&limit=20                  -> 任务历史
  *   GET /api/v1/control?device_id=..                         -> 周期上报暂停状态
- *   GET /api/v1/photos?device_id=..&limit=12                 -> 照片画廊（实时拍照）
+ *   GET /api/v1/photos?device_id=..&limit=12&offset=..    -> 照片画廊（分页加载）
  *   GET /api/v1/photos/{id}                                  -> 照片 JPEG 原图
  *   GET /api/v1/live?device_id=..                            -> 直播状态（板端长按 Button A 推流）
  *   GET /api/v1/live/frame?device_id=..&seq=..               -> 直播最新一帧 JPEG（内存态）
@@ -30,8 +30,11 @@ const NUM = 5;                 // 展示头部/尾部样本条数
 const CHART_WINDOW_S = 30;     // 波形窗口秒数（与 /api/v1/window?seconds= 一致）
 const CHART_AXES = ['ax', 'ay', 'az'];
 const CHART_COLORS = { ax: '#cf222e', ay: '#1a7f37', az: '#2563eb' };
-/* 照片画廊：一次拉最近 N 张（对应 GET /api/v1/photos?limit=），点删除走 DELETE */
+/* 照片画廊：每页拉最近 PHOTO_LIMIT 张（GET /api/v1/photos?limit=），
+   点「加载更多」按页放大 limit 向前翻看更早照片，上限与接口 limit 上限一致 */
 const PHOTO_LIMIT = 12;
+const PHOTO_MAX_SHOWN = 200;
+const VISION_BADGE_MAX = 200;   // 与 GET /api/v1/vision/results 的 limit 上限一致
 /* 远程抓拍默认值（第 13 周）：服务端允许 timeout_s 5-600，但板端 3 s 才轮询一次，
    5 s 会还没领到就 timeout，所以页面下限收到 30 s。保留期留空 = 跟随全局策略。 */
 const CAPTURE_DEFAULT_TTL_S = 120;
@@ -91,7 +94,7 @@ const INQUIRY_SIGNAL = {
 /* 第 10 周：多源状态。同样必须放在文件靠上处 —— 深链直达「多源状态」tab 时
    首轮 poll() 就会调 refreshSources()，常量留在后面会命中 TDZ。 */
 const OBS_HISTORY_LIMIT = 12;
-const SOURCE_STATE_ORDER = ['ok', 'stale', 'failed', 'never'];
+const SOURCE_STATE_ORDER = ['ok', 'no_fix', 'stale', 'failed', 'never'];
 
 /* 第 11 周：交互上下文。同样必须靠上 —— 深链 #tab=context 时首轮 poll() 就会调
    refreshContext()。冲突样例只取最近 10 条：留档接口本身能翻到 200 条，
@@ -107,6 +110,13 @@ const RM_FEEDBACK_LIMIT = 10;
 const RM_QUEUE_ACTIONS = ['confirm', 'correct', 'ignore', 'later'];
 const RM_BTN_CN = { confirm: '确认', correct: '纠正', ignore: '忽略', later: '稍后' };
 const RM_LABEL_CN = { clear: '画面可用', blocked: '镜头被遮挡', degraded: '画面不可用' };
+
+/* 第 14 周：离线与补传。同理靠上 —— 深链 #tab=sync 时首轮 poll() 就会调
+   refreshSync()。注入模式顺序固定，与 /api/v1/sync/policy 的 mode_cn 对照。 */
+const SYNC_MSG_LIMIT = 20;
+const SYNC_INJECT_MODE_ORDER = ['offline', 'reject503', 'rate429',
+                                'queue_full_hint', 'switching_notice'];
+const SYNC_CLEAR_REASON_CN = { superseded: '被新注入顶替', manual: '手动清除' };
 
 const el = (id) => document.getElementById(id);
 const $ = {
@@ -186,6 +196,7 @@ const $ = {
   photoInfo: el('photoInfo'),
   photoStatus: el('photoStatus'),
   photoGrid: el('photoGrid'),
+  photoMore: el('photoMore'),
   captureAuthBadge: el('captureAuthBadge'),
   captureAuthInfo: el('captureAuthInfo'),
   captureToken: el('captureToken'),
@@ -282,6 +293,26 @@ const visionState = { filter: 'all', rows: [], summary: null, pendingId: null,
 /* ------------------------------------------------------------------ *
  * 工具
  * ------------------------------------------------------------------ */
+
+/* 非 fetch 资源（img.src / window.open / a.href / sendBeacon）的 URL 前缀。
+   VPS 平台把页面挂在 /groups/<账号>/ 子路径下，只有 fetch 被 index.html 包了
+   前缀重写；<img> 等由浏览器直接请求，丢了前缀就 404（破图 + alt 文本）。
+   本地 /ui/ 或根路径部署前缀为空，行为不变。 */
+const RES_BASE = (function () {
+  const p = (typeof location !== 'undefined' && location.pathname) || '/';
+  if (p === '/ui' || p.indexOf('/ui/') === 0) return '';
+  const m = /^\/groups\/[^/]+(?:\/|$)/.exec(p);
+  if (m) return m[0].replace(/\/+$/, '');
+  return p.replace(/[^/]*$/, '').replace(/\/+$/, '');
+})();
+
+/** 给以 '/' 开头的站内资源路径补上部署前缀（外部 URL、相对路径原样返回） */
+function resUrl(path) {
+  if (typeof path !== 'string' || path.charAt(0) !== '/' || path.charAt(1) === '/') {
+    return path;
+  }
+  return RES_BASE + path;
+}
 
 /** 容错 fetch：网络/非 2xx/解析失败都抛出带可读信息的 Error */
 async function apiGet(path) {
@@ -685,6 +716,11 @@ async function poll() {
       refreshReminders({ syncForm: true });
     }
 
+    // 同理：深链直达「离线与补传」tab 时，设备到手后补刷一次。
+    if (activeTab === 'sync' && state.current && syncState.device !== state.current) {
+      refreshSync();
+    }
+
     // 3') 摄像头实时画面：主轮询里也顺手试一次（内部有 LIVE_POLL_MIN_MS 最小
     //     间隔 + busy 保护，与下面的独立定时器重复调用无副作用，还顺带覆盖了
     //     切设备 / 点「刷新」后的即时反应）。真正的高频取图由文件末尾的
@@ -742,6 +778,9 @@ async function poll() {
     // 「提醒与纠错」同理走节流，且不传 syncForm：五个接口一起打已经很重，
     // 更不能在用户正往冷却/有效期输入框里打字时把值覆盖掉。
     if (activeTab === 'reminders' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshReminders();
+
+    // 「离线与补传」同理走节流：/sync/status 要聚合五张表的消息流水 + 注入 + 策略。
+    if (activeTab === 'sync' && pollTicks % SIDE_REFRESH_EVERY === 0) refreshSync();
 
     // 「实时拍照」分区可见时跟一次画廊与定时器：定时轮拍每拍一张都是新照片，
     // 只在切 tab 时刷新会让「已拍 3/10」和画廊对不上。首轮必刷（深链直达时
@@ -1497,8 +1536,8 @@ async function refreshLive() {
     if (st.seq !== LIVE.lastSeq) {
       LIVE.lastSeq = st.seq;
       // 服务端已带 Cache-Control: no-store；seq 兜底避免浏览器复用上一帧
-      img.src = '/api/v1/live/frame?device_id=' + encodeURIComponent(dev) +
-                '&seq=' + st.seq + '&t=' + now;
+      img.src = resUrl('/api/v1/live/frame?device_id=' + encodeURIComponent(dev) +
+                '&seq=' + st.seq + '&t=' + now);
     }
     img.classList.remove('hidden');
     if ($.liveOff) $.liveOff.classList.add('hidden');
@@ -1793,7 +1832,8 @@ function renderCaptureAudit(rows) {
     const reason = c.deny_reason || c.error ||
       ((c.quality === 'blocked' || c.quality === 'degraded') ? c.quality_cn : '—');
     const photo = c.photo_id
-      ? '<a href="/api/v1/photos/' + c.photo_id + '" target="_blank" rel="noopener">#' +
+      ? '<a href="' + resUrl('/api/v1/photos/' + c.photo_id) +
+        '" target="_blank" rel="noopener">#' +
         c.photo_id + '</a>'
       : '—';
     const perm = (c.allowed ? '允许' : '拒绝') + ' · ' + (c.auth_mode_cn || c.auth_mode || '—');
@@ -2079,19 +2119,29 @@ async function stopPhotoTimer() {
   }
 }
 
-/** 画廊：拉该设备最近 PHOTO_LIMIT 张照片并渲染（失败只在卡片内提示，不影响主面板） */
+/* 画廊当前加载条数与所属设备：点「加载更多」按页增加，切设备时归位到第一页 */
+let galleryShown = PHOTO_LIMIT;
+let galleryDevice = '';
+
+/** 画廊：拉该设备最近 galleryShown 张照片并渲染（失败只在卡片内提示，不影响主面板） */
 async function refreshGallery() {
   const grid = $.photoGrid;
   if (!grid) return;
   if (!state.current) {
     grid.innerHTML = '<div class="photo-empty">—（请先选择设备）</div>';
     if ($.photoInfo) $.photoInfo.textContent = '· 未选择设备';
+    if ($.photoMore) $.photoMore.hidden = true;
     return;
   }
+  if (galleryDevice !== state.current) {
+    galleryDevice = state.current;
+    galleryShown = PHOTO_LIMIT;
+  }
+  const want = Math.min(galleryShown, PHOTO_MAX_SHOWN);
   let data;
   try {
     data = await apiGet('/api/v1/photos?device_id=' + encodeURIComponent(state.current) +
-                        '&limit=' + PHOTO_LIMIT);
+                        '&limit=' + want);
   } catch (e) {
     grid.innerHTML = '<div class="photo-empty">—（照片列表查询失败：' + e.message + '）</div>';
     return;
@@ -2103,9 +2153,28 @@ async function refreshGallery() {
   let vmap = {};
   try {
     const v = await apiGet('/api/v1/vision/results?device_id=' +
-                           encodeURIComponent(state.current) + '&limit=' + PHOTO_LIMIT);
+                           encodeURIComponent(state.current) + '&limit=' +
+                           Math.min(want, VISION_BADGE_MAX));
     for (const r of ((v && v.results) || [])) vmap[r.photo_id] = r;
   } catch (e) { /* 静默降级 */ }
+  // rowsTotal = 有效照片 + 已清理墓碑行（列表按 id 倒序返回两者，翻页要算上墓碑）
+  const rowsTotal = (data.total ?? 0) + (data.purged_total ?? 0);
+  const hasMore = (typeof data.has_more === 'boolean')
+    ? data.has_more : (list.length < rowsTotal);
+  if ($.photoMore) {
+    if (!list.length || !hasMore) {
+      $.photoMore.hidden = true;
+      $.photoMore.disabled = false;
+    } else if (galleryShown >= PHOTO_MAX_SHOWN) {
+      $.photoMore.hidden = false;
+      $.photoMore.disabled = true;
+      $.photoMore.textContent = '已显示最近 ' + list.length + ' 条（单次上限 ' + PHOTO_MAX_SHOWN + ' 条）';
+    } else {
+      $.photoMore.hidden = false;
+      $.photoMore.disabled = false;
+      $.photoMore.textContent = '加载更多（已显示 ' + list.length + ' / ' + rowsTotal + ' 条）';
+    }
+  }
   if ($.photoInfo) {
     // total 只数**有效**照片，list 里还包含已清理的墓碑行 —— 两者可能不等。
     // 直接写「共 total 张（显示 list 张）」会出现「共 1 张（显示 2 张）」的自相矛盾，
@@ -2176,7 +2245,7 @@ function shortClock(value) {
  *  失效墓碑（p.purged）没有字节可显示：占位卡写明「配额到期已清除原图」，
  *  元数据与哈希仍照常展示 —— 这正是「完整性检验」在失效场景下的意义。 */
 function photoCard(p, vision) {
-  const url = p.url || ('/api/v1/photos/' + p.id);
+  const url = resUrl(p.url || ('/api/v1/photos/' + p.id));
   const wrap = document.createElement('div');
   wrap.className = 'photo-card';
   wrap.dataset.photoId = p.id;
@@ -2450,10 +2519,10 @@ function renderVisionAsks() {
 
     if (ev.photo_url && !ev.photo_purged) {
       const img = document.createElement('img');
-      img.src = ev.photo_url;
+      img.src = resUrl(ev.photo_url);
       img.alt = 'photo #' + ev.photo_id;
       img.title = '点击查看原图';
-      img.addEventListener('click', () => window.open(ev.photo_url, '_blank', 'noopener'));
+      img.addEventListener('click', () => window.open(resUrl(ev.photo_url), '_blank', 'noopener'));
       item.appendChild(img);
     }
 
@@ -2764,9 +2833,13 @@ async function refreshVision() {
   }
   const info = el('visionInfo');
   if (info) {
+    const loc = policy.runtime_location_cn || '近端边缘主机（电脑）';
+    const accept = policy.acceptance_note || '近端边缘验证，目标设备验收待补';
     info.textContent = policy.available === false
-      ? '· 推理未启用：' + (policy.reason || '模型文件缺失')
-      : '· 模型 ' + (policy.model_version || '—') + ' · 后端 ' + (policy.backend || '—') +
+      ? '· 推理未启用：' + (policy.reason || '模型文件缺失') +
+        ' · 运行位置 ' + loc + '（' + accept + '）'
+      : '· 运行位置 ' + loc + '（' + accept + '） · 模型 ' +
+        (policy.model_version || '—') + ' · 后端 ' + (policy.backend || '—') +
         ' · 版本随每次推理写入结果，换模型不影响旧行';
   }
   const th = policy.thresholds || {};
@@ -2862,10 +2935,10 @@ function renderVisionTable() {
 
     const tdImg = document.createElement('td');
     const img = document.createElement('img');
-    img.src = r.photo_url;
+    img.src = resUrl(r.photo_url);
     img.alt = 'photo #' + r.photo_id;
     img.title = '点击查看原图';
-    img.addEventListener('click', () => window.open(r.photo_url, '_blank', 'noopener'));
+    img.addEventListener('click', () => window.open(resUrl(r.photo_url), '_blank', 'noopener'));
     tdImg.appendChild(img);
     tr.appendChild(tdImg);
 
@@ -3020,7 +3093,7 @@ async function saveVisionFeedback() {
 /* ------------------------------------------------------------------ *
  *  多源状态区分（第 10 周）
  *
- *  六个源各自一张四态卡片 + 一张板端观测流水表。数据来自 GET /api/v1/sources
+ *  七个源各自一张五态卡片 + 一张板端观测流水表。数据来自 GET /api/v1/sources
  *  （下钻接口，不进 800 ms 主轮询的常驻请求；/devices 保持原样不动）。
  *  渲染一律 createElement + textContent：detail / note 是板端上报的自由文本，
  *  拼 innerHTML 等于把存储型 XSS 的入口开给任何能 POST 观测的客户端。
@@ -3032,7 +3105,7 @@ function renderSourceCounts(data) {
   if (!box) return;
   box.innerHTML = '';
   if (!data) {
-    box.textContent = '—（四态计数未知）';
+    box.textContent = '—（五态计数未知）';
     return;
   }
   const cn = data.state_cn || {};
@@ -3089,12 +3162,19 @@ function renderSources(data) {
     const meta = document.createElement('p');
     meta.className = 'src-meta';
     let m = '证据 ' + s.evidence + ' · 成功 ' + s.ok_count + ' 次 · 失败 ' +
-            s.fail_count + ' 次 · 陈旧阈值 ' + s.stale_after_s + ' s';
+            s.fail_count + ' 次';
+    if (s.no_fix_count) m += ' · 无解 ' + s.no_fix_count + ' 次';
+    m += ' · 陈旧阈值 ' + s.stale_after_s + ' s';
     m += '\n最近成功 ' + (s.last_ok_at_str || '—') +
          ' · 最近失败 ' + (s.last_fail_at_str || '—');
+    if (s.last_no_fix_at_str) m += ' · 最近无解 ' + s.last_no_fix_at_str;
     if (s.observation) {
-      m += '\n板端观测 ' + (s.observation.received_at_str || '—') + '：' +
-           (s.observation.detail || (s.observation.ok ? '正常' : '失败'));
+      // outcome 才是「失败 / 无解」的分界；只看 ok 会把无解显示成「失败」。
+      const oc = s.observation.outcome || (s.observation.ok ? 'ok' : 'fail');
+      const ocCn = { ok: '正常', fail: '失败', no_fix: '无解' }[oc] || oc;
+      const originCn = s.observation.origin === 'server_derived' ? '服务端派生' : '板端观测';
+      m += '\n' + originCn + ' ' + (s.observation.received_at_str || '—') + '：' +
+           (s.observation.detail || ocCn);
     }
     meta.textContent = m;
     card.appendChild(meta);
@@ -3117,20 +3197,25 @@ function renderObsHistory(list) {
   }
   for (const o of list) {
     const tr = document.createElement('tr');
+    const detailTxt = (o.detail || '—') +
+      (o.origin === 'server_derived' ? '（服务端派生）' : '');
     const texts = [
       o.received_at_str || '—',
       o.source_cn || o.source,
       null,                       // 第 3 列用 chip 渲染，见下
-      o.detail || '—',
+      detailTxt,
       o.ts_ms_str || '—',
       o.ts_ms == null ? '未带时刻' : (o.clock_synced ? '可信' : '未对时'),
     ];
     texts.forEach((txt, i) => {
       const td = document.createElement('td');
       if (i === 2) {
+        // outcome 优先：no_fix 行的 ok 也是 0，只看 ok 会把「无解」误显示成「失败」。
+        const oc = o.outcome || (o.ok ? 'ok' : 'fail');
         const chip = document.createElement('span');
-        chip.className = 'src-chip ' + (o.ok ? 'ok' : 'failed');
-        chip.textContent = o.ok ? '成功' : '失败';
+        chip.className = 'src-chip ' +
+          (oc === 'ok' ? 'ok' : oc === 'no_fix' ? 'no_fix' : 'failed');
+        chip.textContent = { ok: '成功', fail: '失败', no_fix: '无解' }[oc] || oc;
         td.appendChild(chip);
       } else {
         td.textContent = txt;
@@ -3153,6 +3238,7 @@ async function refreshSources() {
     renderObsHistory([]);
     if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
     if (info) info.textContent = '';
+    refreshPositionAp();
     return;
   }
   let data;
@@ -3193,7 +3279,170 @@ async function refreshSources() {
     obs = [];
   }
   renderObsHistory(obs);
+  refreshPositionAp();
 }
+
+/* ------------------------------------------------------------------ *
+ *  位置源 P1：AP 位置登记（BSSID → 区域名）
+ *
+ *  BSSID 来自 network 观测；这里只维护「AP 在哪」的人工登记表。
+ *  未登记的 AP → 位置源判 no_fix（橙，不是设备故障）；登记/注销后
+ *  服务端会立刻给仍连在该 AP 的设备重算，所以这里刷新一次七源卡片。
+ *  渲染一律 createElement + textContent：label/note 是人工输入，
+ *  拼 innerHTML 等于开一个存储型 XSS 入口。
+ * ------------------------------------------------------------------ */
+const positionApState = { device: '', data: null, lastCurrent: null };
+
+function renderPositionAp(data) {
+  const badge = el('positionBadge');
+  const info = el('positionInfo');
+  const curBox = el('positionCurrent');
+  const tb = el('apLocationsBody');
+  if (!curBox || !tb) return;
+  const locs = (data && data.ap_locations) || [];
+  const cur = (data && data.current) || null;
+  const posState = (data && data.position_state) || null;
+  positionApState.lastCurrent = cur;
+
+  if (badge) {
+    const st = posState && posState.state;
+    badge.className = 'badge ' + (st === 'ok' ? 'ok' : st === 'failed' ? 'err'
+      : (st === 'stale' || st === 'no_fix') ? 'warn' : 'off');
+    badge.textContent = st ? '位置源：' + (posState.state_cn || st) : '未选择设备';
+  }
+  if (info) {
+    info.textContent = (data && data.generated_at_str)
+      ? '· 生成于 ' + data.generated_at_str : '';
+  }
+
+  curBox.innerHTML = '';
+  const lines = [];
+  if (cur) {
+    const reg = cur.registered
+      ? '已登记：' + (cur.label || '—')
+      : '未登记（位置源判「无解」，不是设备故障）';
+    const rssi = cur.rssi_dbm == null ? '' : '（RSSI ' + cur.rssi_dbm + ' dBm）';
+    lines.push('当前 AP：' + cur.bssid + rssi + ' · ' + reg +
+               ' · 最近网络观测 ' + (cur.received_at_str || '—') +
+               '（' + cur.age_s + ' s 前）');
+  } else {
+    lines.push('当前 AP：' + ((data && data.current_hint) || '未知'));
+  }
+  if (posState && posState.note) lines.push('位置源：' + posState.note);
+  for (const line of lines) {
+    const p = document.createElement('div');
+    p.textContent = line;
+    curBox.appendChild(p);
+  }
+
+  tb.innerHTML = '';
+  if (!locs.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（还没有登记任何 AP：未登记的 AP 会让设备的位置源停在「无解」）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const loc of locs) {
+    const tr = document.createElement('tr');
+    const cells = [loc.bssid, loc.label || '—', loc.note || '—',
+                   loc.updated_at_str || '—', loc.updated_by || '—'];
+    for (const txt of cells) {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    }
+    const tdBtn = document.createElement('td');
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = '注销';
+    del.dataset.bssid = loc.bssid;
+    del.addEventListener('click', () => deleteApLocation(loc.bssid));
+    tdBtn.appendChild(del);
+    tr.appendChild(tdBtn);
+    tb.appendChild(tr);
+  }
+}
+
+async function refreshPositionAp() {
+  const badge = el('positionBadge');
+  const curBox = el('positionCurrent');
+  const did = state.current || '';
+  const qs = did ? '?device_id=' + encodeURIComponent(did) : '';
+  let data;
+  try {
+    data = await apiGet('/api/v1/position/ap-locations' + qs);
+  } catch (e) {
+    if (badge) { badge.className = 'badge off'; badge.textContent = '不可用'; }
+    if (curBox) curBox.textContent = '—（AP 登记表读取失败：' + e.message + '）';
+    return;
+  }
+  positionApState.device = did;
+  positionApState.data = data;
+  renderPositionAp(data);
+}
+
+async function submitPositionAp() {
+  const msg = el('apFormMsg');
+  const bssidIn = el('apBssid');
+  const labelIn = el('apLabel');
+  const noteIn = el('apNote');
+  const bssid = ((bssidIn && bssidIn.value) || '').trim();
+  const label = ((labelIn && labelIn.value) || '').trim();
+  const note = ((noteIn && noteIn.value) || '').trim();
+  if (!bssid) { if (msg) msg.textContent = '请先填 BSSID（或点「填入当前 AP」）'; return; }
+  if (!label) { if (msg) msg.textContent = '请填区域名，例如「3F-A 区」'; return; }
+  if (msg) msg.textContent = '正在提交…';
+  try {
+    const res = await apiPost('/api/v1/position/ap-locations',
+                              { bssid, label, note });
+    const loc = (res && res.ap_location) || {};
+    if (msg) msg.textContent = '已登记 ' + (loc.bssid || bssid) + ' → ' + (loc.label || label);
+    if (bssidIn) bssidIn.value = '';
+    if (labelIn) labelIn.value = '';
+    if (noteIn) noteIn.value = '';
+    await refreshPositionAp();
+    refreshSources();
+  } catch (e) {
+    if (msg) msg.textContent = '登记失败：' + e.message;
+  }
+}
+
+async function deletePositionAp(bssid) {
+  const msg = el('apFormMsg');
+  if (msg) msg.textContent = '正在注销 ' + bssid + '…';
+  try {
+    await apiDelete('/api/v1/position/ap-locations/' + encodeURIComponent(bssid));
+    if (msg) msg.textContent = '已注销 ' + bssid + '（仍在线的设备位置源会变为「无解」）';
+    await refreshPositionAp();
+    refreshSources();
+  } catch (e) {
+    if (msg) msg.textContent = '注销失败：' + e.message;
+  }
+}
+
+(function bindPositionApUi() {
+  const btn = el('apRegisterBtn');
+  if (btn) btn.addEventListener('click', () => { void submitPositionAp(); });
+  const fill = el('apFillCurrent');
+  if (fill) {
+    fill.addEventListener('click', () => {
+      const cur = positionApState.lastCurrent;
+      const msg = el('apFormMsg');
+      if (!cur || !cur.bssid) {
+        if (msg) msg.textContent = '还没有可填入的当前 AP（板端需烧录带 bssid 的固件并联网）';
+        return;
+      }
+      const bssidIn = el('apBssid');
+      if (bssidIn) bssidIn.value = cur.bssid;
+      if (msg) msg.textContent = cur.registered
+        ? '已填入当前 AP（已登记为「' + (cur.label || '—') + '」，可改名后更新）'
+        : '已填入当前 AP（尚未登记）';
+    });
+  }
+})();
 
 /* ------------------------------------------------------------------ *
  *  交互上下文（第 11 周）
@@ -3359,21 +3608,81 @@ function renderCtxFacts(list) {
 }
 
 function renderCtxPending(list) {
-  const items = list.map((p) => ctxItem({
-    kind: 'pending',
-    itemId: p.pending_id,
-    rule: p.rule_id,
-    title: p.pending_id,
-    chip: p.rule_id,
-    chipCls: 'never',
-    text: p.question,
-    meta: '为什么问：' + p.why + '\n可选回答：' + p.options.join(' / '),
-    refs: p.evidence_refs,
-  }));
+  const items = list.map((p) => {
+    let meta = '为什么问：' + p.why + '\n可选回答：' + p.options.join(' / ');
+    if (p.answer_hint) meta += '\n' + p.answer_hint;
+    const box = ctxItem({
+      kind: 'pending',
+      itemId: p.pending_id,
+      rule: p.rule_id,
+      title: p.pending_id,
+      chip: p.rule_id,
+      chipCls: 'never',
+      text: p.question,
+      meta: meta,
+      refs: p.evidence_refs,
+    });
+    if (p.answerable && Array.isArray(p.options) && p.options.length) {
+      const acts = document.createElement('div');
+      acts.className = 'ctx-actions';
+      p.options.forEach((opt, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ctx-answer-btn';
+        btn.dataset.pendingId = p.pending_id;
+        btn.dataset.answerIndex = String(idx);
+        btn.textContent = opt;
+        btn.addEventListener('click', () => {
+          void answerCtxPending(p.pending_id, opt);
+        });
+        acts.appendChild(btn);
+      });
+      box.appendChild(acts);
+    }
+    return box;
+  });
   fillCtxList('ctxPending', items,
               '—（暂无待确认：所有源都有窗口内的证据，也没有互相矛盾的证据）');
   const c = el('ctxPendingCount');
   if (c) c.textContent = '· ' + list.length + ' 条';
+}
+
+/** 回答待确认项：只写一条短期澄清事实（R10），再拉一次上下文刷新展示。 */
+async function answerCtxPending(pendingId, answer) {
+  const reply = el('ctxReply');
+  try {
+    await apiPost('/api/v1/context/pending/answer', {
+      device_id: state.current,
+      pending_id: pendingId,
+      answer: answer,
+      by: 'web',
+    });
+  } catch (e) {
+    if (reply) reply.textContent = '—（记录回答失败：' + e.message + '）';
+    return;
+  }
+  await refreshContext();
+}
+
+function renderCtxClarified(list) {
+  const items = list.map((c) => ctxItem({
+    kind: 'clarified',
+    itemId: c.pending_id,
+    rule: c.rule_id,
+    title: c.pending_id,
+    chip: '已回答',
+    chipCls: 'ok',
+    text: '回答：' + c.answer,
+    meta: '原问题：' + c.question + '\n回答时间 ' + (c.answered_at_str || '—') +
+          ' · 有效期至 ' + (c.answer_expires_at_str || '—') +
+          '（TTL ' + c.answer_ttl_s + ' s，过期后重新列为待确认） · ' +
+          c.rule_version,
+    refs: c.evidence_refs,
+  }));
+  fillCtxList('ctxClarified', items,
+              '—（还没有澄清记录：回答待确认项后短期保留）');
+  const cnt = el('ctxClarifiedCount');
+  if (cnt) cnt.textContent = '· ' + list.length + ' 条';
 }
 
 function renderCtxConflicts(list) {
@@ -3418,7 +3727,7 @@ function renderCtxRaw(list) {
   if (!list.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 7;
+    td.colSpan = 8;
     td.textContent = '—（该设备还没有任何原始观测）';
     tr.appendChild(td);
     tb.appendChild(tr);
@@ -3428,23 +3737,31 @@ function renderCtxRaw(list) {
     const tr = document.createElement('tr');
     tr.dataset.evidenceId = r.evidence_id;
     tr.dataset.source = r.source;
+    if (r.evidence_type) tr.dataset.evidenceType = r.evidence_type;
+    const basis = r.time_basis === 'device' ? '按原观测时间' : '按服务端接收时刻';
     const texts = [
       r.evidence_id,
       r.source,
-      null,                       // 第 3 列用 chip
+      r.evidence_type_cn || '观测',
+      null,                       // 第 4 列用 chip
       r.text,
       r.received_at_str || '—',
       r.age_text + ' / ' + r.window_s + ' s ' +
-        (r.within_window ? '窗口内' : '窗口外'),
+        (r.within_window ? '窗口内' : '窗口外') + '（' + basis + '）',
       r.device_ts_ms == null ? '未带时刻'
         : (r.device_ts_usable ? r.device_ts_str + '（可信）' : '未对时，不可用'),
     ];
     texts.forEach((txt, i) => {
       const td = document.createElement('td');
-      if (i === 2) {
+      if (i === 3) {
         const chip = document.createElement('span');
-        chip.className = 'src-chip ' + (r.ok ? 'ok' : 'failed');
-        chip.textContent = r.ok ? '成功' : '失败';
+        if (r.is_model_inference) {
+          chip.className = 'src-chip ' + (r.ok ? 'stale' : 'failed');
+          chip.textContent = r.ok ? '模型推断' : '推断失败';
+        } else {
+          chip.className = 'src-chip ' + (r.ok ? 'ok' : 'failed');
+          chip.textContent = r.ok ? '成功' : '失败';
+        }
         td.appendChild(chip);
       } else {
         td.textContent = txt;
@@ -3500,6 +3817,7 @@ async function refreshContext() {
     renderCtxLayers(null);
     renderCtxFacts([]);
     renderCtxPending([]);
+    renderCtxClarified([]);
     renderCtxConflicts([]);
     renderCtxExplained([]);
     renderCtxRaw([]);
@@ -3523,6 +3841,7 @@ async function refreshContext() {
   renderCtxLayers(data);
   renderCtxFacts(data.known_facts || []);
   renderCtxPending(data.pending || []);
+  renderCtxClarified(data.clarified || []);
   renderCtxConflicts(data.conflicts || []);
   renderCtxExplained(data.explained || []);
   renderCtxRaw(data.raw || []);
@@ -4050,6 +4369,13 @@ $.captureBtn.addEventListener('click', () => captureOnce());
 $.pauseBtn.addEventListener('click', () => pausePeriodic());
 $.resumeBtn.addEventListener('click', () => resumePeriodic());
 $.photoBtn.addEventListener('click', () => capturePhoto());
+if ($.photoMore) {
+  $.photoMore.addEventListener('click', () => {
+    if (galleryShown >= PHOTO_MAX_SHOWN) return;
+    galleryShown = Math.min(galleryShown + PHOTO_LIMIT, PHOTO_MAX_SHOWN);
+    refreshGallery();
+  });
+}
 $.previewBtn.addEventListener('click', () => togglePreview());
 if ($.timerStartBtn) $.timerStartBtn.addEventListener('click', () => startPhotoTimer());
 if ($.timerStopBtn) $.timerStopBtn.addEventListener('click', () => stopPhotoTimer());
@@ -5020,6 +5346,29 @@ function voiceLog(phase, detail, requestId) {
   voiceRenderLog();
 }
 
+/**
+ * 按服务端响应里的「实际解析模式」刷新状态栏：配置成 llm 但调用失败回退时，
+ * 这里必须如实显示「关键词回退」和回退原因，不能只显示启动时的配置。
+ */
+function applyActualParserMode(data) {
+  if (!data || !$.voiceNluState) return;
+  const mode = data.parser_mode;
+  if (!mode) return;
+  const reason = data.fallback_reason || '';
+  if (mode === 'llm') {
+    $.voiceNluState.textContent = 'LLM · 实际解析';
+    $.voiceNluState.title = '本次响应实际由语言模型解析' +
+      (data.parser_model ? '：' + data.parser_model : '');
+  } else {
+    $.voiceNluState.textContent = '关键词回退';
+    $.voiceNluState.title = '本次响应实际使用本地关键词解析' +
+      (reason ? '：' + reason : '');
+  }
+  $.voiceNluState.dataset.parserMode = mode;
+  if (reason) $.voiceNluState.dataset.fallbackReason = reason;
+  else delete $.voiceNluState.dataset.fallbackReason;
+}
+
 async function refreshAgentStatus() {
   if (!$.voiceNluState) return;
   try {
@@ -5045,6 +5394,14 @@ async function refreshMicPermission() {
     $.voiceMicPermission.textContent = text;
     $.voiceMicPermission.title = title || text;
   };
+  // 非安全上下文下 permissions.query('microphone') 恒返回 denied，
+  // 直接显示“已拒绝”会误导成用户点了拒绝，这里先判安全上下文。
+  if (!window.isSecureContext) {
+    set('需 HTTPS',
+        '当前页面不是安全上下文（HTTP 且非 localhost），浏览器禁用麦克风。' +
+        '请改用下方「板端麦克风」或文字输入。');
+    return;
+  }
   if (!navigator.permissions || !navigator.permissions.query) {
     set('由浏览器询问', '当前浏览器不支持 Permissions API，录音时会直接请求权限');
     return;
@@ -5141,8 +5498,9 @@ function voiceStopRecognition(abort) {
 async function voiceTestMicrophone(forRecognition) {
   if (VOICE.testingMic) return false;
   if (!window.isSecureContext) {
-    voiceSetStage('需要 HTTPS', 'warn',
-                  '当前页面不是安全上下文。请在本机使用 localhost，或通过 HTTPS 访问后再测试麦克风。');
+    voiceSetStage('需板端麦克风', 'warn',
+                  '当前页面是 HTTP 非安全上下文，浏览器麦克风在 VPS 上不可用。' +
+                  '请改用下方「板端麦克风」：按板子 BOOT 键（LCD 显示 Voice: rec 5s）后对着板载麦克风说话；或直接用文字输入。');
     return false;
   }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -5219,9 +5577,10 @@ async function voiceStartRecognition() {
     return;
   }
   if (!window.isSecureContext) {
-    voiceSetStage('需要 HTTPS', 'warn',
-                  '当前页面不是安全上下文。请在本机使用 localhost，或通过 HTTPS 访问后再录音。');
-    voiceLog('识别不可用', '页面不是 secure context');
+    voiceSetStage('需板端麦克风', 'warn',
+                  '当前页面是 HTTP 非安全上下文，浏览器麦克风在 VPS 上不可用。' +
+                  '请改用下方「板端麦克风」：按板子 BOOT 键（LCD 显示 Voice: rec 5s）后对着板载麦克风说话；或直接用文字输入。');
+    voiceLog('识别不可用', '页面不是 secure context，请用板端麦克风');
     return;
   }
   if (VOICE.listening) {
@@ -5535,6 +5894,7 @@ async function voiceSubmit(text, options) {
     }
     if (!data) throw new Error('Agent 响应不是合法 JSON');
     VOICE.agentResponseMs = voiceElapsedMs();
+    applyActualParserMode(data);
 
     if (data.session_id) {
       VOICE.sessionId = data.session_id;
@@ -5573,7 +5933,10 @@ async function voiceSubmit(text, options) {
     }
     voiceAddBubble('assistant', reply);
     voiceLog('任务响应', status + (data.elapsed_ms !== undefined
-      ? ' · 服务端 ' + data.elapsed_ms + ' ms' : ''), requestId);
+      ? ' · 服务端 ' + data.elapsed_ms + ' ms' : '') +
+      (data.parser_mode ? ' · 解析 ' + data.parser_mode +
+        (data.fallback_reason ? '（' + data.fallback_reason + '）' : '') : ''),
+      requestId);
     voiceSetLatency();
     if ($.voiceAutoSpeak && $.voiceAutoSpeak.checked) voiceSpeak(reply);
   } catch (e) {
@@ -5602,13 +5965,15 @@ function initVoiceAssistant() {
       ? 'Web Speech（浏览器）' : '不支持，使用文字';
   }
   if ($.voiceSupport) {
+    const sttText = !SpeechRecognitionCtor ? '当前浏览器不支持'
+      : (window.isSecureContext ? '可用（zh-CN）' : '需 HTTPS（当前页面不可用）');
     $.voiceSupport.textContent =
-      '语音识别：' + (SpeechRecognitionCtor ? '可用（zh-CN）' : '当前浏览器不支持') +
+      '语音识别：' + sttText +
       '；语音播报：' + (ttsSupported ? '可用' : '当前浏览器不支持') +
       '。首次录音时浏览器会请求麦克风权限。' +
       (window.isSecureContext
         ? ' 当前页面满足安全上下文要求。'
-        : ' 当前页面不是安全上下文；请使用 localhost 或 HTTPS。') +
+        : ' 当前页面不是安全上下文；浏览器麦克风不可用，请用下方「板端麦克风」或文字输入。') +
       ' 当前来源：' + window.location.origin + '。';
   }
   if (!ttsSupported && $.voiceAutoSpeak) $.voiceAutoSpeak.checked = false;
@@ -5639,7 +6004,7 @@ function initVoiceAssistant() {
       const payload = new Blob(
         [JSON.stringify({ request_id: VOICE.requestId })],
         { type: 'application/json' });
-      const queued = navigator.sendBeacon('/api/v1/agent/cancel', payload);
+      const queued = navigator.sendBeacon(resUrl('/api/v1/agent/cancel'), payload);
       if (!queued) void voiceCancelOnServer(VOICE.requestId);
     } else if (VOICE.requestId) {
       void voiceCancelOnServer(VOICE.requestId);
@@ -5673,7 +6038,13 @@ const BOARD_VOICE = {
   primed: false,
   polling: false,
   timer: null,
+  // 已到终态、但前面还有等待识别的记录挡着游标时先记下，避免重复处理
+  finalized: {},
+  pendingNotified: {},
 };
+// VPS 容器不装 vosk：录音先落库为 asr_unavailable，等本机 worker 回写后才终态。
+// 这两个状态只代表「排队识别中」，不能当失败立刻报错。
+const BOARD_VOICE_PENDING = { asr_unavailable: 1, error: 1 };
 
 try {
   BOARD_VOICE.lastId = Number(
@@ -5714,7 +6085,7 @@ function boardVoiceRenderNote(note) {
     $.boardVoiceAudio.textContent = '';
     if (note.audio_url) {
       const a = document.createElement('a');
-      a.href = note.audio_url;
+      a.href = resUrl(note.audio_url);
       a.target = '_blank';
       a.rel = 'noopener';
       a.textContent = '▶ 回放';
@@ -5743,9 +6114,12 @@ async function refreshBoardVoiceStatus() {
     if ($.boardVoiceHint) $.boardVoiceHint.textContent = data.detail || '';
     if (data.last_note) {
       boardVoiceRenderNote(data.last_note);
-      // 首次打开 / 服务端库被重建：把游标对齐到最新一条，不回放历史
+      // 首次打开 / 服务端库被重建：把游标对齐到最新一条，不回放历史；
+      // 最新一条还在等 worker 识别时停在它前面，让轮询等到终态再填输入框
       if (!BOARD_VOICE.lastId || data.last_note.note_id < BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = data.last_note.note_id;
+        BOARD_VOICE.lastId = BOARD_VOICE_PENDING[data.last_note.status]
+          ? Math.max(0, data.last_note.note_id - 1)
+          : data.last_note.note_id;
         boardVoiceSaveCursor();
       }
     }
@@ -5824,12 +6198,36 @@ async function boardVoiceTick() {
       return;
     }
     for (const note of notes) {
-      if (note.note_id > BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = note.note_id;
+      if (note.note_id <= BOARD_VOICE.lastId) continue;
+      if (BOARD_VOICE_PENDING[note.status]) {
+        // 还没轮到本机 worker：只提示一次，游标停在它前面，下一轮再取
+        if (!BOARD_VOICE.pendingNotified[note.note_id]) {
+          BOARD_VOICE.pendingNotified[note.note_id] = true;
+          boardVoiceRenderNote(note);
+          voiceLog('板端录音已上传', '等待本机 worker 识别', note.request_id);
+          voiceSetStage('等待识别', 'warn',
+            '录音已上传到服务端，正在等待本机 worker 识别（约 20 秒内）；' +
+            '一直等待请确认电脑上的 run_worker.bat 在运行。');
+          boardVoiceSetLine('等待本机 worker 识别…');
+        }
+        continue;
+      }
+      if (!BOARD_VOICE.finalized[note.note_id]) {
+        BOARD_VOICE.finalized[note.note_id] = true;
+        delete BOARD_VOICE.pendingNotified[note.note_id];
         boardVoiceHandleNote(note);
       }
     }
-    boardVoiceSaveCursor();
+    // 只有游标之后连续都到终态才推进，避免跳过前面还在等待的录音
+    let nextId = BOARD_VOICE.lastId;
+    while (BOARD_VOICE.finalized[nextId + 1]) {
+      nextId += 1;
+      delete BOARD_VOICE.finalized[nextId];
+    }
+    if (nextId > BOARD_VOICE.lastId) {
+      BOARD_VOICE.lastId = nextId;
+      boardVoiceSaveCursor();
+    }
   } catch (e) {
     /* 状态卡片负责报错；轮询本身不弹窗 */
   } finally {
@@ -5862,14 +6260,23 @@ async function boardVoiceUpload(file) {
       throw new Error((data && data.error) || ('接口返回 ' + res.status));
     }
     if (data.note) {
-      boardVoiceHandleNote(data.note);
-      if (data.note.note_id > BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = data.note.note_id;
-        boardVoiceSaveCursor();
+      if (BOARD_VOICE_PENDING[data.note.status]) {
+        BOARD_VOICE.pendingNotified[data.note.note_id] = true;
+        boardVoiceRenderNote(data.note);
+        voiceLog('板端录音已上传', '等待本机 worker 识别', data.note.request_id);
+        boardVoiceSetLine('上传完成，等待本机 worker 识别（约 20 秒内）…');
+      } else {
+        boardVoiceHandleNote(data.note);
+        if (data.note.note_id > BOARD_VOICE.lastId) {
+          BOARD_VOICE.lastId = data.note.note_id;
+          boardVoiceSaveCursor();
+        }
       }
     }
-    boardVoiceSetLine('上传完成：' + (data.status || '') +
-      (data.text ? ' → ' + data.text : ' (无文字)'));
+    if (!data.note || !BOARD_VOICE_PENDING[data.note.status]) {
+      boardVoiceSetLine('上传完成：' + (data.status || '') +
+        (data.text ? ' → ' + data.text : ' (无文字)'));
+    }
   } catch (e) {
     boardVoiceSetLine('上传失败：' + e.message);
   }
@@ -5893,7 +6300,9 @@ function initBoardVoice() {
     const data = await refreshBoardVoiceStatus();
     if (data && data.last_note) {
       if (!BOARD_VOICE.lastId || data.last_note.note_id < BOARD_VOICE.lastId) {
-        BOARD_VOICE.lastId = data.last_note.note_id;
+        BOARD_VOICE.lastId = BOARD_VOICE_PENDING[data.last_note.status]
+          ? Math.max(0, data.last_note.note_id - 1)
+          : data.last_note.note_id;
         boardVoiceSaveCursor();
       }
     }
@@ -5907,9 +6316,511 @@ function initBoardVoice() {
 initBoardVoice();
 
 /* ------------------------------------------------------------------ *
+ *  离线与补传（第 14 周）
+ *
+ *  回答三个问题：① 板子现在算在线、离线还是未知，凭什么（故障注入 /
+ *  板端自述 / 服务端观测，三种依据不混用，「没有消息」不当作在线）；
+ *  ② 断网期间攒了什么、恢复后补传了什么（消息流水带原观测时间 / 接收时间 /
+ *  补传延迟 / 实时或补传）；③ 原始数据保留期与控制指令有效期各是多少
+ *  （分开列，不混成一个「过期时间」）。
+ *  数据来自 /api/v1/sync/status 等下钻接口，不进 800 ms 常驻请求。
+ *  渲染一律 createElement + textContent：basis / detail / reason 里有自由文本。
+ * ------------------------------------------------------------------ */
+const syncState = { device: '', busy: false, policyKey: '' };
+
+function syncVal(v) {
+  return (v === null || v === undefined) ? '—（未报）' : String(v);
+}
+
+function syncTextLines(box, lines) {
+  if (!box) return;
+  box.innerHTML = '';
+  for (const line of lines) {
+    const p = document.createElement('p');
+    p.className = 'src-note';
+    p.textContent = line;
+    box.appendChild(p);
+  }
+}
+
+function renderSyncCounts(st) {
+  const box = el('syncCounts');
+  if (!box) return;
+  box.innerHTML = '';
+  const link = st.link || {};
+  const ob = st.outbox || {};
+  const inj = st.injection;
+  const chips = [
+    ['链路', (link.state_cn || '—') + ' · ' + (link.source_cn || '—')],
+    ['待发', ob.reported ? syncVal(ob.pending) : '未上报'],
+    ['已补传', ob.reported ? syncVal(ob.flushed) : '未上报'],
+    ['丢弃', ob.reported ? syncVal(ob.dropped) : '未上报'],
+    ['被拒', ob.reported ? syncVal(ob.rejected) : '未上报'],
+    ['队列上限', ob.reported ? syncVal(ob.queue_limit) : '未上报'],
+    ['占用', ob.reported ? syncVal(ob.bytes_used) : '未上报'],
+    ['注入', inj ? (inj.mode_cn || inj.mode) : '无'],
+  ];
+  for (const [k, v] of chips) {
+    const chip = document.createElement('span');
+    chip.className = 'src-count';
+    const b = document.createElement('b');
+    b.textContent = k;
+    chip.appendChild(b);
+    chip.appendChild(document.createTextNode(' ' + v));
+    box.appendChild(chip);
+  }
+}
+
+function renderSyncNotices(notices) {
+  const items = (notices || []).map((n) => ctxItem({
+    kind: 'pending',
+    itemId: n.mode,
+    title: n.label || n.mode,
+    chip: '仅展示 · 不拦请求',
+    chipCls: 'stale',
+    text: n.note || '—',
+    meta: 'source=' + (n.source || 'injected') + ' · display_only=' +
+          String(!!n.display_only) + ' · affects_gate=' + String(!!n.affects_gate) +
+          ' · 生效至 ' + (n.expires_at_str || '—') +
+          (n.expires_in_s !== null && n.expires_in_s !== undefined
+            ? '（剩 ' + Math.round(n.expires_in_s) + ' s）' : ''),
+  }));
+  fillCtxList('syncNotices', items, '—（没有仅展示类注入提示）');
+}
+
+function renderSyncLink(link) {
+  const box = el('syncLink');
+  if (!box) return;
+  const l = link || {};
+  box.dataset.state = l.state || '';
+  box.dataset.source = l.source || '';
+  const ev = l.last_evidence_at_str
+    ? (l.last_evidence_at_str + '（' + (l.last_evidence_table || '—') + '，' +
+       (l.last_evidence_age_s !== null && l.last_evidence_age_s !== undefined
+         ? l.last_evidence_age_s + ' s 前' : '') + '）')
+    : ('窗口 ' + (l.window_s != null ? l.window_s : '—') + ' s 内没有任何证据');
+  syncTextLines(box, [
+    '判断：' + (l.state_cn || '—') + '（state=' + (l.state || '—') + '） · 依据来源：' +
+      (l.source_cn || '—') + '（source=' + (l.source || '—') + '）',
+    '凭什么：' + (l.basis || '—'),
+    '最近证据：' + ev,
+    '判断窗口：' + (l.window_s != null ? l.window_s : '—') + ' s' +
+      (l.injected ? ' · 注入模式 ' + (l.injected_mode || '—') : ' · 非注入'),
+  ]);
+}
+
+function renderSyncOutbox(ob) {
+  const box = el('syncOutbox');
+  if (!box) return;
+  const o = ob || {};
+  box.dataset.reported = o.reported ? 'true' : 'false';
+  if (!o.reported) {
+    syncTextLines(box, ['未上报：' + (o.note || '板端尚未上报同步状态') +
+      '（pending 等字段均为 null，不显示为 0）']);
+    return;
+  }
+  const lim = o.queue_limit;
+  const used = o.bytes_used;
+  const fill = (lim && used !== null && used !== undefined)
+    ? '（占上限 ' + Math.round(used / lim * 100) + '%）' : '';
+  syncTextLines(box, [
+    '报告 #' + (o.report_id != null ? o.report_id : '—') + ' · 事件 ' +
+      (o.event_cn || '—') + '（' + (o.event || '—') + '） · 上报于 ' +
+      (o.reported_at_str || '—'),
+    '待发 pending ' + syncVal(o.pending) + ' / 队列上限 ' + syncVal(o.queue_limit) +
+      ' · 已补传 flushed ' + syncVal(o.flushed) + ' · 丢弃 dropped ' +
+      syncVal(o.dropped) + ' · 被拒 rejected ' + syncVal(o.rejected),
+    '占用字节 ' + syncVal(o.bytes_used) + fill + ' · 最旧 ' + (o.oldest_str || '—') +
+      ' · 最新 ' + (o.newest_str || '—'),
+    (o.note || '') + (o.detail ? ' · 板端备注：' + o.detail : ''),
+  ]);
+}
+
+function renderSyncMessages(list) {
+  const tb = el('syncMessagesBody');
+  const cnt = el('syncMsgCount');
+  if (cnt) cnt.textContent = '· ' + list.length + ' 条';
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.textContent = '—（还没有消息：板端上网后上传 / 拍照 / 观测 / 事件 / 语音都会出现在这里）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const m of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.state = m.state || '';
+    tr.dataset.kind = m.kind || '';
+    if (m.msg_id) tr.dataset.msgId = m.msg_id;
+    const cells = [
+      m.received_at_str || '—',
+      (m.kind_cn || m.kind || '—') + ' · ' + (m.ref || '—'),
+      m.msg_id ? ('msg_id ' + m.msg_id) : (m.request_id ? 'rid ' + m.request_id : '—'),
+      (m.origin_at_str || '—') + '（' + (m.time_basis_cn || '—') + '）',
+      (m.backfill_s === null || m.backfill_s === undefined)
+        ? '—（未对时，不计）'
+        : (Number(m.backfill_s).toFixed(1) + ' s' + (m.backfilled ? ' · 超阈值' : '')),
+      m.state_cn || '—',
+      m.detail || '—',
+    ];
+    cells.forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+function renderSyncPolicy(p) {
+  const tb = el('syncPolicyBody');
+  if (!tb || !p) return;
+  tb.innerHTML = '';
+  const add = (cat, item, val, note) => {
+    const tr = document.createElement('tr');
+    [cat, item, val, note].forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  };
+  for (const r of (p.raw_retention || [])) {
+    add('原始数据保留', r.label || r.kind, r.retention_cn || '—', r.note || '');
+  }
+  const ctl = p.control_ttl || {};
+  const rng = ctl.task_timeout_range_s || [];
+  add('控制指令有效期', '采集任务默认超时',
+      (ctl.task_default_timeout_s != null ? ctl.task_default_timeout_s + ' s' : '—'),
+      '可设范围 ' + (rng.length === 2 ? rng[0] + '–' + rng[1] + ' s' : '—'));
+  add('控制指令有效期', '闭环事件默认有效期',
+      (ctl.event_default_ttl_s != null ? ctl.event_default_ttl_s + ' s' : '—'),
+      ctl.note || '');
+  const info = el('syncPolicyInfo');
+  if (info) {
+    info.textContent = '· 策略版本 ' + p.version + ' · 补传阈值 ' + p.backfill_flag_s +
+      ' s · 时钟容差 ' + p.clock_skew_tol_s + ' s · 在线窗口 ' + p.online_window_s + ' s';
+  }
+  // 注入模式下拉框：固定顺序；只在模式清单变化时重建，避免每轮刷新重置用户的选择
+  const sel = el('syncInjectMode');
+  const li = p.link_injection || {};
+  const cn = li.mode_cn || {};
+  const key = Object.keys(cn).join(',');
+  if (sel && syncState.policyKey !== key) {
+    const prev = sel.value;
+    sel.innerHTML = '';
+    for (const mode of SYNC_INJECT_MODE_ORDER) {
+      if (!(mode in cn)) continue;
+      const op = document.createElement('option');
+      op.value = mode;
+      const gate = (li.gate_modes || []).indexOf(mode) >= 0;
+      op.textContent = (cn[mode] || mode) + (gate ? ' [真闸门]' : ' [仅展示]');
+      sel.appendChild(op);
+    }
+    if (prev) sel.value = prev;
+    syncState.policyKey = key;
+  }
+  const note = el('syncInjectNote');
+  if (note) {
+    note.textContent = (li.note || '') + ' 默认 ' + li.default_duration_s +
+      ' s，最长 ' + li.max_duration_s + ' s。';
+  }
+}
+
+function renderSyncInjections(list) {
+  const tb = el('syncInjectionsBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 8;
+    td.textContent = '—（还没有注入记录）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const x of list) {
+    const tr = document.createElement('tr');
+    tr.dataset.mode = x.mode || '';
+    tr.dataset.active = x.active ? 'true' : 'false';
+    let statusTxt;
+    if (x.active) {
+      statusTxt = '生效中' + (x.expires_in_s !== null && x.expires_in_s !== undefined
+        ? '（剩 ' + Math.round(x.expires_in_s) + ' s）' : '');
+    } else if (x.clear_reason) {
+      statusTxt = '已结束（' + (SYNC_CLEAR_REASON_CN[x.clear_reason] || x.clear_reason) + '）';
+    } else {
+      statusTxt = '已到期';
+    }
+    const cells = [
+      '#' + x.id,
+      x.mode_cn || x.mode || '—',
+      x.kind_cn || '—',
+      x.created_at_str || '—',
+      x.expires_at_str || '—',
+      statusTxt,
+      x.reason || '—',
+      x.created_by || '—',
+    ];
+    cells.forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+function renderSync(st) {
+  const link = st.link || {};
+  const badge = el('syncBadge');
+  if (badge) {
+    if (link.state === 'offline') {
+      badge.className = 'badge err';
+      badge.textContent = (link.state_cn || '离线') + ' · ' + (link.source_cn || '—');
+    } else if (link.state === 'online') {
+      badge.className = 'badge ok';
+      badge.textContent = (link.state_cn || '在线') + ' · ' + (link.source_cn || '—');
+    } else {
+      badge.className = 'badge off';
+      badge.textContent = '未知 · ' + (link.source_cn || '无依据');
+    }
+  }
+  const info = el('syncInfo');
+  if (info) {
+    info.textContent = '· 设备 ' + (st.device_id || '—') + ' · 生成于 ' +
+      (st.generated_at_str || '—') + ' · 策略 ' +
+      ((st.policy && st.policy.version) || '—');
+  }
+  renderSyncCounts(st);
+  renderSyncNotices(st.notices || []);
+  renderSyncLink(link);
+  renderSyncOutbox(st.outbox);
+  renderSyncMessages(st.messages || []);
+  renderSyncPolicy(st.policy);
+
+  const inj = st.injection;
+  const ib = el('syncInjectBadge');
+  if (ib) {
+    if (!inj) {
+      ib.className = 'badge off';
+      ib.textContent = '无注入';
+    } else if (inj.affects_gate) {
+      ib.className = 'badge warn';
+      ib.textContent = '真闸门注入中：' + (inj.mode_cn || inj.mode);
+    } else {
+      ib.className = 'badge warn';
+      ib.textContent = '仅展示注入中：' + (inj.mode_cn || inj.mode);
+    }
+  }
+  const box = el('syncInjection');
+  if (box) {
+    if (!inj) {
+      box.dataset.mode = '';
+      syncTextLines(box, ['当前没有生效中的注入（链路判断不受注入影响）。']);
+    } else {
+      box.dataset.mode = inj.mode || '';
+      syncTextLines(box, [
+        '生效中：' + (inj.mode_cn || inj.mode) + '（' + inj.mode + '） · ' +
+          (inj.kind_cn || '—') + ' · affects_gate=' + String(!!inj.affects_gate) +
+          ' · display_only=' + String(!!inj.display_only),
+        '生效于 ' + (inj.created_at_str || '—') + ' · 到期 ' +
+          (inj.expires_at_str || '—') +
+          (inj.expires_in_s !== null && inj.expires_in_s !== undefined
+            ? '（剩 ' + Math.round(inj.expires_in_s) + ' s）' : '') +
+          ' · 操作人 ' + (inj.created_by || '—') +
+          (inj.reason ? ' · 原因：' + inj.reason : ''),
+        inj.note || '',
+      ]);
+    }
+  }
+  renderSyncInjections(st.injections || []);
+}
+
+async function refreshSync() {
+  const badge = el('syncBadge');
+  const info = el('syncInfo');
+  if (!state.current) {
+    syncState.device = '';
+    if (badge) { badge.className = 'badge off'; badge.textContent = '未选择设备'; }
+    if (info) info.textContent = '';
+    return;
+  }
+  if (syncState.busy) return;
+  syncState.busy = true;
+  try {
+    const st = await apiGet('/api/v1/sync/status?device_id=' +
+      encodeURIComponent(state.current) + '&limit=' + SYNC_MSG_LIMIT);
+    syncState.device = state.current;
+    renderSync(st);
+  } catch (e) {
+    if (badge) { badge.className = 'badge err'; badge.textContent = '不可用'; }
+    if (info) info.textContent = '· 同步状态查询失败：' + e.message;
+  } finally {
+    syncState.busy = false;
+  }
+}
+
+function setSyncInjectMsg(text) {
+  const m = el('syncInjectMsg');
+  if (m) m.textContent = text;
+}
+
+async function syncInjectSubmit() {
+  if (!state.current) { setSyncInjectMsg('请先选择设备'); return; }
+  const sel = el('syncInjectMode');
+  const mode = sel ? sel.value : '';
+  const durEl = el('syncInjectDur');
+  const dur = durEl ? Number(durEl.value) : 120;
+  const reasonEl = el('syncInjectReason');
+  const body = { device_id: state.current, mode: mode, duration_s: dur };
+  if (reasonEl && reasonEl.value.trim()) body.reason = reasonEl.value.trim();
+  try {
+    const res = await apiPost('/api/v1/sync/inject', body);
+    const inj = res.injection || {};
+    setSyncInjectMsg('已登记注入 ' + (inj.mode_cn || mode) + '：' +
+      (inj.kind_cn || '—') + '，到期 ' + (inj.expires_at_str || '—'));
+    renderStatus('已登记故障注入：' + (inj.mode_cn || mode), 'info');
+    await refreshSync();
+  } catch (e) {
+    setSyncInjectMsg('注入失败：' + e.message);
+    renderStatus('⚠ 注入失败：' + e.message, 'error');
+  }
+}
+
+async function syncInjectClear() {
+  if (!state.current) return;
+  try {
+    const res = await apiDelete('/api/v1/sync/inject/' +
+      encodeURIComponent(state.current));
+    setSyncInjectMsg(res.cleared
+      ? ('已清除 ' + res.cleared + ' 条生效中的注入')
+      : '当前没有生效中的注入');
+    await refreshSync();
+  } catch (e) {
+    setSyncInjectMsg('清除失败：' + e.message);
+  }
+}
+
+function syncTraceSummary(m) {
+  const t = m._table;
+  const v = (x) => (x === null || x === undefined || x === '' ? '—' : String(x));
+  if (t === 'uploads') {
+    return '批次 #' + m.id + ' · ' + v(m.source) + ' × ' + v(m.sample_count) + ' 点' +
+      (m.request_id ? ' · 任务 ' + m.request_id : '') + ' · ' + v(m.trigger);
+  }
+  if (t === 'photos') {
+    return '照片 #' + m.id + ' · ' + v(m.bytes) + ' B' +
+      (m.request_id ? ' · 任务 ' + m.request_id : '') + ' · ' + v(m.origin);
+  }
+  if (t === 'observations') {
+    return '观测 #' + m.id + ' · ' + v(m.source) + ' · ' +
+      v(m.outcome || (m.ok ? 'ok' : 'fail')) + ' · ' + v(m.detail);
+  }
+  if (t === 'events') {
+    return '事件 ' + v(m.request_id) + ' · ' + v(m.kind) + ' · ' + v(m.status);
+  }
+  if (t === 'voice_notes') {
+    return '语音 #' + m.id + ' · ' + v(m.status) + ' · ' + v(m.duration_ms) + ' ms';
+  }
+  if (t === 'tasks') {
+    return '任务 ' + v(m.request_id) + ' · ' + v(m.kind) + ' · ' + v(m.status) +
+      (m.upload_id != null ? ' · 批次 #' + m.upload_id : '');
+  }
+  if (t === 'sync_reports') {
+    return '同步报告 #' + m.id + ' · ' + v(m.event) +
+      (m.link_state ? ' · ' + m.link_state : '') + ' · pending ' + v(m.pending);
+  }
+  if (t === 'vision_results') {
+    return '视觉结果（照片 #' + v(m.photo_id) + '） · ' + v(m.label) + ' · ' +
+      v(m.decision) + ' · ' + v(m.model_version);
+  }
+  return Object.keys(m).filter((k) => k !== '_table').slice(0, 4).join(' ');
+}
+
+function renderSyncTrace(matches, q, count) {
+  const tb = el('syncTraceBody');
+  const msg = el('syncTraceMsg');
+  if (msg) msg.textContent = '命中 ' + count + ' 条（q=' + q + '）';
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!matches.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '—（没有表命中 ' + q + '：确认 msg_id / request_id / 行号是否完整）';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const m of matches) {
+    const tr = document.createElement('tr');
+    tr.dataset.table = m._table || '';
+    const recvStr = m.received_at_str || m.created_at_str || '—';
+    const devStr = m.ts_ms_str || m.device_ts_ms_str || '—';
+    const ident = m.msg_id
+      ? ('msg_id ' + m.msg_id + (m.request_id ? ' / rid ' + m.request_id : ''))
+      : (m.request_id ? ('rid ' + m.request_id) : '—');
+    const cells = [
+      m._table || '—',
+      (m.id != null ? ('#' + m.id) : (m.photo_id != null ? ('#' + m.photo_id) : '—')),
+      ident,
+      devStr,
+      recvStr,
+      syncTraceSummary(m),
+    ];
+    cells.forEach((txt) => {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+async function syncTraceSearch() {
+  const inp = el('syncTraceInput');
+  const msg = el('syncTraceMsg');
+  const q = inp ? inp.value.trim() : '';
+  if (!q) {
+    if (msg) msg.textContent = '请输入 msg_id / request_id / 行号';
+    return;
+  }
+  try {
+    const res = await apiGet('/api/v1/trace?q=' + encodeURIComponent(q));
+    renderSyncTrace(res.matches || [], res.q || q, res.count || 0);
+  } catch (e) {
+    if (msg) msg.textContent = '追溯失败：' + e.message;
+  }
+}
+
+if (el('syncInjectBtn')) {
+  el('syncInjectBtn').addEventListener('click', () => { void syncInjectSubmit(); });
+}
+if (el('syncInjectClearBtn')) {
+  el('syncInjectClearBtn').addEventListener('click', () => { void syncInjectClear(); });
+}
+if (el('syncTraceBtn')) {
+  el('syncTraceBtn').addEventListener('click', () => { void syncTraceSearch(); });
+}
+if (el('syncTraceInput')) {
+  el('syncTraceInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void syncTraceSearch();
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ *
  *  功能分区（同一页面内切换，避免十几张卡片竖着堆成一长条）
  *
- *  11 个分区按钮 ↔ 11 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
+ *  12 个分区按钮 ↔ 12 个 .tab-panel：按钮 data-tab="x" 对应面板 id="panel-x"。
  *  所有卡片/控件的元素 id 都没改，隐藏只是给面板加/去 .active；DOM 一直在，
  *  所以 800 ms 主轮询照常把数据写进"看不见"的卡片，切过去看到的就是最新的。
  *
@@ -5921,7 +6832,7 @@ initBoardVoice();
  * ------------------------------------------------------------------ */
 
 const TABS = ['data', 'history', 'voice', 'task', 'control', 'camera', 'vision', 'event',
-              'sources', 'context', 'reminders'];
+              'sources', 'context', 'reminders', 'sync'];
 const TAB_KEY = 'imu_web_tab';    // localStorage：记住上次停留的分区，下次打开还停在那页
 let activeTab = 'data';
 
@@ -5976,11 +6887,13 @@ function refreshTab(id) {
   } else if (id === 'event') {
     refreshEvents(true);       // 闭环事件卡片 + 流水表
   } else if (id === 'sources') {
-    refreshSources();          // 六源四态 + 板端观测流水（第 10 周）
+    refreshSources();          // 七源五态 + 板端观测流水（第 10 周）
   } else if (id === 'context') {
     refreshContext();          // 三层对照 + 已知事实 / 待确认 / 冲突（第 11 周）
   } else if (id === 'reminders') {
     refreshReminders({ syncForm: true });   // 偏好 / 反馈 / 版本 / 前后对照（第 12 周）
+  } else if (id === 'sync') {
+    refreshSync();             // 链路依据 / 队列水位 / 消息流水 / 策略 / 注入（第 14 周）
   }
 }
 

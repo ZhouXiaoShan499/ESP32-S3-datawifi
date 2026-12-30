@@ -174,7 +174,7 @@ def mark_device_task_cancelled(main, task_request_id: str):
             "UPDATE tasks SET status='failed', completed_at=?,"
             " error='cancelled by user'"
             " WHERE request_id=? AND status NOT IN"
-            " ('completed','failed','timeout')",
+            " ('completed','failed','timeout','cancelled')",
             (time.time(), task_request_id),
         )
         conn.commit()

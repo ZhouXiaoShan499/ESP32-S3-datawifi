@@ -246,6 +246,41 @@ def main_run():
     print("[PASS] 纠正：写人工纠正 + 该类型静默，静默窗内不再提醒；缺 corrected_label 400")
     checks += 1
 
+    # 5b) 同一事件重放不重复提醒：同一张照片同一类型即使上一条已终态且过了冷却，
+    #     重跑推理/重放也不会再登记；换一张新照片才算新事件，仍按正常冷却放行。
+    rollback(0)
+    clear_reminders()
+    pid_evt = photo()
+    ev_r = ask(photo_id=pid_evt)
+    assert ev_r is not None and ev_r["photo_id"] == pid_evt, ev_r
+    fb("confirm", ev_r["request_id"])
+    backdate_event(ev_r["request_id"], 500)     # 已终态且远超冷却 120 s
+    before_events = sql("SELECT COUNT(*) AS n, MAX(rowid) AS max_rowid FROM events"
+                        " WHERE device_id=?", (DEV,))[0]
+    before_fb = sql("SELECT COUNT(*) AS n FROM vision_feedback vf"
+                    " JOIN photos p ON p.id=vf.photo_id WHERE p.device_id=?",
+                    (DEV,))[0]
+    assert ask(photo_id=pid_evt) is None, "同一照片同一事件重放不该再提醒"
+    after_events = sql("SELECT COUNT(*) AS n, MAX(rowid) AS max_rowid FROM events"
+                       " WHERE device_id=?", (DEV,))[0]
+    cnt = sql("SELECT COUNT(*) AS n FROM events WHERE device_id=? AND photo_id=?",
+              (DEV, pid_evt))[0]["n"]
+    assert cnt == 1, cnt
+    assert after_events == before_events, \
+        "同一照片重放不得新增事件/提醒：%s -> %s" % (before_events, after_events)
+    assert sql("SELECT COUNT(*) AS n FROM vision_feedback vf"
+               " JOIN photos p ON p.id=vf.photo_id WHERE p.device_id=?",
+               (DEV,))[0] == before_fb, "重放不得新增反馈记录"
+    assert not sql("SELECT 1 FROM events WHERE device_id=? AND photo_id=?"
+                   " AND status IN ('pending','ack')", (DEV, pid_evt)), \
+        "重放不得留下新的未收口提醒"
+    ev_new = ask()
+    assert ev_new is not None and ev_new["photo_id"] != pid_evt, \
+        "换一张新照片是新事件，冷却已过应正常提醒"
+    print("[PASS] 同一事件幂等：同照片同类型重放不再提醒（即使已终态且过冷却），"
+          "事件总数/最大 id/反馈数均不变，新照片仍可新建")
+    checks += 1
+
     # 6) ignore：冷却翻倍（有上限），提醒收口 cancelled
     rollback(0)
     clear_reminders()
@@ -284,7 +319,7 @@ def main_run():
 
     # 8) 短期上下文更新：反馈进第 11 周已知事实（R7），稍后期间不再追问那条询问
     body, _ = ctx()
-    assert body["rule_version"] == "ctx-2", body["rule_version"]
+    assert body["rule_version"] == "ctx-3", body["rule_version"]
     assert "R7" in body["rules"], body["rules"]
     assert body["reminders"]["snoozed"] is True, body["reminders"]
     facts = {f["fact_id"]: f for f in body["known_facts"]}
@@ -365,7 +400,7 @@ def main_run():
         assert set(m["feedback"]) == set(main.REMINDER_ACTIONS), m
         assert m["reminders"] >= m["repeat_reminders"], m
         assert "by_status" in m["recapture_tasks"], m
-    assert len(cmp["by_source"]) == 6, cmp["by_source"]
+    assert len(cmp["by_source"]) == len(main.SOURCE_ORDER), cmp["by_source"]
     live = next(x for x in cmp["by_source"] if x["source"] == "live")
     assert live["after_evidence"] is None and live["delta"] is None, live
     cam = next(x for x in cmp["by_source"] if x["source"] == "camera")

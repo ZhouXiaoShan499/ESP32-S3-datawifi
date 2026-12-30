@@ -5,6 +5,14 @@ REM       any non-interactive caller. Use it manually after flashing if needed.
 REM The ESP-IDF install path differs per machine (same probe as build_idf.bat):
 REM IDF_PATH first, then the known locations newest-first.
 cd /d "%~dp0"
+
+REM Clear MSYSTEM before calling ESP-IDF's export.bat -- Git Bash / MSYS2 exports
+REM it, and export.bat starts with a guard that aborts when the variable is set.
+REM Symptom: FLASH_EXIT=9009 plus "idf.py is not recognized".
+REM Same workaround as build_idf.bat; the quoted form is required.
+set "MSYSTEM="
+set "MSYSTEM_PREFIX="
+set "MINGW_PREFIX="
 set "COM_PORT=%~1"
 set "FLASH_LOG=%TEMP%\flash_log.txt"
 if "%COM_PORT%"=="" set "COM_PORT=COM5"

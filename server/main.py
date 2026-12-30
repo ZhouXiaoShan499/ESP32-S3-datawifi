@@ -106,6 +106,9 @@ except ImportError:                      # 以 server.main 包布局导入时
 # ---------------------------------------------------------------------------
 HOST = os.environ.get("SENSOR_HOST", "0.0.0.0")
 PORT = int(os.environ.get("SENSOR_PORT", "8000"))
+# 第 15/17/18 周：版本冻结标识（/api/v1/versions 与 release_candidate 文档共用）。
+SERVER_VERSION = "v1.0.0-rc1"
+FW_EXPECTED_VERSION = "week18-rc1"
 
 # 可选上传鉴权：为空则不做校验（仅局域网联调）；非空则要求 Bearer Token
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "").strip()
@@ -162,7 +165,7 @@ TASK_DEFAULT_COUNT = 100
 TASK_DEFAULT_TIMEOUT_S = 60
 TASK_MIN_RATE_HZ, TASK_MAX_RATE_HZ = 10, 200
 TASK_MIN_TIMEOUT_S, TASK_MAX_TIMEOUT_S = 5, 600
-TASK_TERMINAL_STATES = ("completed", "failed", "timeout")
+TASK_TERMINAL_STATES = ("completed", "failed", "timeout", "cancelled")
 TASK_STATUS_CN = {
     "submitted": "已提交",
     "dispatched": "已下发",
@@ -170,6 +173,7 @@ TASK_STATUS_CN = {
     "completed": "完成",
     "failed": "失败",
     "timeout": "超时",
+    "cancelled": "已取消",
 }
 # 任务类型 kind（Web 三个按钮共用同一套任务链路与状态机）：
 #   capture = 按需采集一批数据（「采集一次最新数据」），靠带 request_id 的上传收尾；
@@ -295,6 +299,156 @@ DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # （main.c:4042 / 4191 / 4505），但上报给服务端的 ts_ms 本身无法自卫 ——
 # 所以这条判据只服务端兜得住：看起来不像真实毫秒时间的 ts_ms 一律不参与新鲜度比较。
 EPOCH_SANE_MS = 1_600_000_000_000   # 2020-09-13；低于它视为「板端时钟未同步」
+# 第 10 周补传口径：板端时钟可信且不超前于服务端接收时刻（允许少量时钟偏差）时，
+# 状态新鲜度/数据年龄/上下文时间窗都按**原观测时刻**（ts_ms）解释，补传的旧数据
+# 回看当时而不是被当成刚发生；未对时或明显超前（时钟不可信）时回退 received_at。
+CLOCK_SKEW_TOL_S = float(os.environ.get("SENSOR_CLOCK_SKEW_TOL_S", "5"))
+
+
+def _observation_clock(ts_ms, received_at):
+    """一条证据的 (观测时刻, 时间依据)：'device' 用原观测时刻 / 'server' 用接收时刻。"""
+    recv = float(received_at) if received_at is not None else None
+    if ts_ms is None or recv is None:
+        return recv, "server"
+    try:
+        ts = float(ts_ms)
+    except (TypeError, ValueError):
+        return recv, "server"
+    t = ts / 1000.0
+    if ts_ms < EPOCH_SANE_MS or t > recv + CLOCK_SKEW_TOL_S:
+        return recv, "server"
+    return min(t, recv), "device"
+
+
+def _observation_time(ts_ms, received_at):
+    """一条证据用于新鲜度/窗口比较的时刻（SQL 侧对应 _obs_time_sql）。"""
+    return _observation_clock(ts_ms, received_at)[0]
+
+
+def _obs_time_sql(ts_col="ts_ms", recv_col="received_at"):
+    """与 _observation_clock 等价的 SQL 表达式（聚合 MAX/ORDER BY 共用）。"""
+    return (
+        "CASE WHEN {ts} IS NOT NULL AND {ts} >= {sane}"
+        " AND ({ts} / 1000.0) <= {recv} + {tol}"
+        " THEN MIN({ts} / 1000.0, {recv}) ELSE {recv} END"
+    ).format(ts=ts_col, recv=recv_col, sane=int(EPOCH_SANE_MS),
+             tol=CLOCK_SKEW_TOL_S)
+
+
+# ---------------------------------------------------------------------------
+# 第 14 周：离线与补传（outbox / msg_id 幂等 / 补传元数据 / 同步状态 / 故障注入）
+#
+# 核心口径（与第 10 周的观察时钟一致）：
+#   * 板端把「还没发出去的东西」放进自己的待发队列（outbox），断网也不丢；
+#   * 每条消息带 msg_id，重试/补传时服务端按 (device_id, msg_id) 幂等去重，
+#     板端不知道上次到底有没有写成功也没关系 —— 重发同一 msg_id 即可；
+#   * 补传不伪装成「刚刚发生」：ts_ms 可信时 origin_at = 原观测时间，
+#     received_at 仍是到达服务端的时间，backfill_s = received_at - origin_at，
+#     超过 BACKFILL_FLAG_S 就标 backfilled=true（界面显示「补传」）；
+#   * 「在线/离线」必须标明依据：server_observed（服务端最近收到过证据）、
+#     device_reported（板端同步报告自述）、injected（故障注入模拟）三者不混淆；
+#   * 故障注入分两类：
+#       - 真闸门（offline / reject503 / rate429）：命中期间真的拒绝板端请求
+#         （503/429 + X-Injected-Fault 头），响应体带 source=injected；
+#       - 仅展示（queue_full_hint / switching_notice）：「队列满提示」「4G 切换
+#         提示」只登记给页面看，不拦任何请求、不改链路，也绝不宣称真的切了 4G
+#         （本项目没有 4G 模块，这是硬边界）。
+#   * 原始数据保留期 与 控制指令有效期 是两件事：/sync/policy 分开列出，不混成
+#     一个「过期时间」。
+# ---------------------------------------------------------------------------
+SYNC_POLICY_VERSION = "sync-v1"
+# 补传判定阈值（秒）：原观测时间与接收时间相差超过它即视为补传。
+BACKFILL_FLAG_S = float(os.environ.get("SENSOR_BACKFILL_FLAG_S", "15"))
+# 多久没有收到设备任何证据、且板端也没自述在线，就不再声称「在线」。
+SYNC_ONLINE_WINDOW_S = float(os.environ.get("SENSOR_SYNC_ONLINE_WINDOW_S", "180"))
+SYNC_DEFAULT_LIMIT = 20
+SYNC_MAX_LIMIT = 100
+SYNC_REPORT_RETENTION_S = 7 * 86400.0      # 同步报告是运行日志，留 7 天足够排查
+SYNC_REPORT_MAX_ROWS = 500                 # 单设备最多保留条数（兜底，防刷）
+SYNC_REPORT_EVENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+SYNC_MAX_DETAIL_LEN = 300
+
+SYNC_INJECTION_MODES = ("offline", "reject503", "rate429",
+                        "queue_full_hint", "switching_notice")
+# 真闸门：命中期间板端请求真的被拒（503/429 + X-Injected-Fault）。
+SYNC_INJECTION_GATE_MODES = ("offline", "reject503", "rate429")
+# 仅展示：只登记给页面看，不拦任何请求。
+SYNC_INJECTION_HINT_MODES = ("queue_full_hint", "switching_notice")
+SYNC_INJECTION_MODE_CN = {
+    "offline": "模拟断网（板端侧无网络）",
+    "reject503": "服务端不可用（503）",
+    "rate429": "服务端限流（429）",
+    "queue_full_hint": "待发队列已满提示（仅展示，不拦请求）",
+    "switching_notice": "网络切换提示（仅展示，不真的切换 4G）",
+}
+SYNC_INJECTION_HINT_NOTE = {
+    "queue_full_hint": "仅展示注入：页面据此提示「队列满时会丢最旧消息」，不代表板端队列现在真的满了",
+    "switching_notice": "仅展示注入：本设备没有 4G 模块，不会发生真实网络切换；这条只用于展示提示样式",
+}
+SYNC_INJECTION_DEFAULT_DURATION_S = 120.0
+SYNC_INJECTION_MAX_DURATION_S = 3600.0
+
+# 同步消息流水里的「消息种类」中文名（uploads/photos/observations/events/voice）。
+SYNC_MESSAGE_KIND_CN = {
+    "upload": "采样批次",
+    "photo": "照片",
+    "observation": "板端观测",
+    "event": "闭环事件",
+    "voice": "语音留言",
+}
+SYNC_REPORT_EVENT_CN = {
+    "hello": "固件上线",
+    "periodic": "周期同步报告",
+    "offline": "进入离线",
+    "online": "恢复在线",
+    "flush": "补传完成",
+    "queue_full": "队列已满",
+    "drop": "丢弃最旧消息",
+    "tx_error": "发送失败",
+    "tx_rejected": "被服务端拒绝",
+    "upload": "实时上传后同步",
+}
+SYNC_MSG_ID_RULE = "expect 6-64 chars of [A-Za-z0-9_-]"
+
+
+def _parse_msg_id(raw):
+    """校验可选幂等键 msg_id：返回 (ok, value|error)。空/缺省 = None（向后兼容）。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return True, None
+    if not isinstance(raw, str):
+        return False, f"invalid 'msg_id' ({SYNC_MSG_ID_RULE})"
+    value = raw.strip()
+    if not REQUEST_ID_RE.match(value):
+        return False, f"invalid 'msg_id' ({SYNC_MSG_ID_RULE})"
+    return True, value
+
+
+def _backfill_meta(ts_ms, received_at, late_for_task=False):
+    """补传元数据：原观测时间 / 时间依据 / 接收时间 / 补传延迟 / 是否补传 / 是否迟到。
+
+    与 _observation_clock 同一口径：ts_ms 可信且不超前时按原观测时间，
+    否则按接收时刻（time_basis='server'，此时 backfill_s 无意义 = None）。
+    backfill_s 只在 time_basis='device' 时给出；大于 BACKFILL_FLAG_S 才标补传。
+    late_for_task：第 15 周口径 —— 数据虽已入库，但所属任务在到达前已是终态
+    （timeout/cancelled/failed），只作历史留档、不回改任务状态。
+    """
+    origin_at, basis = _observation_clock(ts_ms, received_at)
+    recv = float(received_at) if received_at is not None else None
+    delay = None
+    if basis == "device" and origin_at is not None and recv is not None:
+        delay = round(max(0.0, recv - origin_at), 1)
+    return {
+        "origin_at": origin_at,
+        "origin_at_str": _fmt_time(origin_at),
+        "time_basis": basis,
+        "time_basis_cn": ("按原观测时间" if basis == "device"
+                          else "按服务端接收时刻"),
+        "received_at": recv,
+        "received_at_str": _fmt_time(recv),
+        "backfill_s": delay,
+        "backfilled": bool(delay is not None and delay > BACKFILL_FLAG_S),
+        "late_for_task": bool(late_for_task),
+    }
 
 # 摄像头实时直播（板端长按 Button A 开启）：
 #   板端循环 POST /api/v1/live（body 即 JPEG 字节）→ 服务端只在内存里保留每台设备的
@@ -427,32 +581,40 @@ def _vision_inquiry_kind(label, decision):
 
 
 # ---------------------------------------------------------------------------
-# 第 10 周：多源状态区分 —— 未尝试 / 失败 / 成功 / 陈旧
+# 第 10 周：多源状态区分 —— 未尝试 / 失败 / 无解 / 成功 / 陈旧
 #
 # 为什么 /devices 的聚合数不够用：uploads=0 既可能是「板子还没开始采」，也可能是
 # 「IMU 初始化失败」，还可能是「采过、但已经三小时没上报」。三种情况在页面上长得
 # 一模一样，排障只能靠猜。这里给每个源单独算一个状态 + 数据年龄 + 归因明细。
 #
-# 四态判据（互斥，由「最近一次证据」决定，见 _source_state）：
-#   never  未尝试 —— 没有任何成功或失败证据
+# 五态判据（互斥，由「最近一次证据」决定，见 _source_state）：
+#   never  未尝试 —— 没有任何成功、失败或无解证据
 #   failed 失败   —— 最近一次证据是失败（失败任务 / 识别失败 / 板端观测 ok=0）
+#   no_fix 无解   —— 尝试过、链路正常，但本次没拿到结果（第 13 周新增）
 #   ok     成功   —— 最近一次证据是成功，且年龄 <= 该源的陈旧阈值
 #   stale  陈旧   —— 最近一次证据是成功，但年龄 > 阈值
 #
+# 「无解」为什么不能并进别的态：并进 failed 会让人去修一个没坏的能力；并进 stale
+# 是明明刚拿到新观测却说数据旧；并进 never 是明明试过却说没试。三句都是错话。
+# 典型来源是「网络在线但位置未更新」—— AP 连着（链路判决没问题），但这个 AP 没
+# 登记过区域，于是位置这一源只能诚实地说「本次无解」。界面上用橙色，不许用红色。
+#
 # 「陈旧」刻意不等于「失败」：主动暂停周期上报、板子断电、WiFi 掉线都会让数据变
 # 陈旧，但最后一次采集本身是成功的。混成一个红灯就会把正常暂停误报成故障。
-# 首页 "/" 的三态（FRESH/STALE/NO_DATA）是同一思路的早期版本，这里把它扩成四态
+# 首页 "/" 的三态（FRESH/STALE/NO_DATA）是同一思路的早期版本，这里把它扩成五态
 # 并推广到全部源；两处判据保持独立，不改动老页面。
 # ---------------------------------------------------------------------------
 SOURCE_STATE_NEVER = "never"
 SOURCE_STATE_FAILED = "failed"
+SOURCE_STATE_NO_FIX = "no_fix"
 SOURCE_STATE_OK = "ok"
 SOURCE_STATE_STALE = "stale"
-SOURCE_STATES = (SOURCE_STATE_NEVER, SOURCE_STATE_FAILED,
+SOURCE_STATES = (SOURCE_STATE_NEVER, SOURCE_STATE_FAILED, SOURCE_STATE_NO_FIX,
                  SOURCE_STATE_OK, SOURCE_STATE_STALE)
 SOURCE_STATE_CN = {
     SOURCE_STATE_NEVER: "未尝试",
     SOURCE_STATE_FAILED: "失败",
+    SOURCE_STATE_NO_FIX: "无解",
     SOURCE_STATE_OK: "成功",
     SOURCE_STATE_STALE: "陈旧",
 }
@@ -463,15 +625,21 @@ SOURCE_STATE_CN = {
 #   evidence=observations               → 观测源，本身不产数据批次，只由板端上报健康
 # 阈值按源的天然节拍定：IMU 每秒一批（90s 没动静就不正常）；照片/语音是按需的
 # （一天没拍很正常，不该报陈旧）；直播 5s 无帧即停；网络/时钟每 60s 观测一次。
+# position 是本项目第一个「真会无解」的源：它派生自 network 观测的 BSSID 查表，
+# 网络通着也可能查不到区域（该 AP 未登记）。阈值 300s 与它的上报节拍无关 ——
+# 位置不需要秒级刷新，5 分钟没新结论才算陈旧。
 SOURCE_SPECS = {
-    "imu":     {"cn": "惯性数据", "evidence": "uploads",      "stale_after_s": 90.0},
-    "camera":  {"cn": "环境照片", "evidence": "photos",       "stale_after_s": 86400.0},
-    "live":    {"cn": "实时画面", "evidence": "memory",       "stale_after_s": LIVE_TIMEOUT_S},
-    "voice":   {"cn": "语音留言", "evidence": "voice_notes",  "stale_after_s": 86400.0},
-    "network": {"cn": "网络连接", "evidence": "observations", "stale_after_s": 180.0},
-    "clock":   {"cn": "时钟同步", "evidence": "observations", "stale_after_s": 180.0},
+    "imu":      {"cn": "惯性数据", "evidence": "uploads",      "stale_after_s": 90.0},
+    "camera":   {"cn": "环境照片", "evidence": "photos",       "stale_after_s": 86400.0},
+    "live":     {"cn": "实时画面", "evidence": "memory",       "stale_after_s": LIVE_TIMEOUT_S},
+    "voice":    {"cn": "语音留言", "evidence": "voice_notes",  "stale_after_s": 86400.0},
+    "network":  {"cn": "网络连接", "evidence": "observations", "stale_after_s": 180.0},
+    "clock":    {"cn": "时钟同步", "evidence": "observations", "stale_after_s": 180.0},
+    "position": {"cn": "位置",     "evidence": "observations", "stale_after_s": 300.0,
+                 # 可选：无解保鲜期，缺省等于 stale_after_s（见 _source_state）。
+                 "no_fix_hold_s": 300.0},
 }
-SOURCE_ORDER = ("imu", "camera", "live", "voice", "network", "clock")
+SOURCE_ORDER = ("imu", "camera", "live", "voice", "network", "clock", "position")
 
 # 阈值可用 SENSOR_SOURCE_STALE_S="imu=30,clock=600" 覆盖（逗号分隔 k=v）。
 # 只接受注册表里已有的源和正数：写错的键静默忽略，不让一个笔误把整张表打回默认。
@@ -494,17 +662,48 @@ OBS_MAX_DETAIL_LEN = 200
 OBS_MAX_METRICS_LEN = 1024
 OBS_SOURCES = SOURCE_ORDER          # 数据源也允许上报健康（如摄像头初始化失败）
 
+# 观测的三种结果。为什么要单独一列而不是复用 ok：
+#   ok      = 1  成功拿到结果
+#   fail    = 0  尝试了、但失败（能力坏了 / 调用报错）→ 判 failed
+#   no_fix  = 0  尝试了、能力也正常，但本次没有结果（AP 未登记位置）→ 判 no_fix
+# 后两者在库里 ok 都是 0，只看布尔列永远分不开 —— 这正是「网络在线但位置未更新」
+# 这个需求的核心缺口。老固件不写 outcome 时按 ok 推导（1→ok / 0→fail）。
+OBS_OUTCOMES = ("ok", "fail", "no_fix")
 
-def _source_state(last_ok_at, last_fail_at, stale_after_s, now):
-    """四态判据的唯一实现（/sources 与观测回执共用，避免两处各写一套）。
 
-    失败与成功同一时刻时判失败（>=）：宁可多报一次故障，也不要把刚发生的失败
-    被一条同秒的成功证据盖掉。
+def _source_state(last_ok_at, last_fail_at, stale_after_s, now,
+                  last_no_fix_at=None, no_fix_hold_s=None):
+    """五态判据的唯一实现（/sources 与观测回执共用，避免两处各写一套）。
+
+    顺序写死，保证互斥：
+      无任何证据                                   → never
+      最近一次尝试是失败（fail 不早于 ok / no_fix）  → failed
+      no_fix 晚于最近成功，且仍在保鲜期内            → no_fix
+      从未成功过（但有尝试）                         → stale
+      距最近成功 > 阈值                              → stale
+      其余                                          → ok
+
+    两个刻意的细节：
+      * 失败与成功同一时刻时判失败（>=）：宁可多报一次故障，也不要把刚发生的失败
+        被一条同秒的成功证据盖掉。失败与 no_fix 同刻同理 —— 一次真实的失败不该
+        被同秒的「无解」稀释成橙色工况。
+      * no_fix 有保鲜期（no_fix_hold_s，缺省等于该源 TTL）：5 分钟前的一次无解
+        不能永远挂在界面上冒充「现在也没解」，超时后降级为 stale，并在归因里写明
+        「最后一次尝试无解（X 前），此后没有新尝试」。
     """
-    if last_ok_at is None and last_fail_at is None:
+    if last_ok_at is None and last_fail_at is None and last_no_fix_at is None:
         return SOURCE_STATE_NEVER
-    if last_fail_at is not None and (last_ok_at is None or last_fail_at >= last_ok_at):
+    if (last_fail_at is not None
+            and (last_ok_at is None or last_fail_at >= last_ok_at)
+            and (last_no_fix_at is None or last_fail_at >= last_no_fix_at)):
         return SOURCE_STATE_FAILED
+    if (last_no_fix_at is not None
+            and no_fix_hold_s is not None
+            and (last_ok_at is None or last_no_fix_at >= last_ok_at)
+            and (now - last_no_fix_at) <= no_fix_hold_s):
+        return SOURCE_STATE_NO_FIX
+    if last_ok_at is None:
+        return SOURCE_STATE_STALE
     if (now - last_ok_at) > stale_after_s:
         return SOURCE_STATE_STALE
     return SOURCE_STATE_OK
@@ -528,8 +727,10 @@ def _source_state(last_ok_at, last_fail_at, stale_after_s, now):
 # 60 s），关联靠**各源自己的有效时间窗**而不是时间戳对齐。窗口内的证据算「当前」，
 # 窗口外的只作历史参考并标 within_window=false —— 这样「照片是 3 分钟前拍的、
 # 网络观测是 10 秒前报的」也能放进同一份上下文，不必等它们凑到同一秒。
-CONTEXT_RULE_VERSION = "ctx-2"      # 规则口径变更时递增；旧冲突记录靠它保持可解释
+CONTEXT_RULE_VERSION = "ctx-3"      # 规则口径变更时递增；旧冲突记录靠它保持可解释
                                     # ctx-1 → ctx-2：第 12 周加入 R7（用户纠错优先）
+                                    # ctx-2 → ctx-3：R9 模型推断单列、R10 待确认回答短期
+                                    #                留档、R3 补传按原观测时间解释
 CONTEXT_LAYER_RAW = "raw"
 CONTEXT_LAYER_DERIVED = "derived"
 CONTEXT_LAYER_DECISION = "decision"
@@ -545,16 +746,27 @@ CONTEXT_CONFLICT_DEDUP_S = float(
     os.environ.get("SENSOR_CONTEXT_CONFLICT_DEDUP_S", "300"))
 CONTEXT_CONFLICT_RETENTION_S = float(
     os.environ.get("SENSOR_CONTEXT_CONFLICT_RETENTION_S", "604800"))
+# 第 11 周：页面对待确认项的回答只作短期澄清事实，过期后重新列为待确认。
+CONTEXT_ANSWER_TTL_S = float(
+    os.environ.get("SENSOR_CONTEXT_ANSWER_TTL_S", "600"))
+CONTEXT_ANSWER_MAX_LEN = 500
 
 # 有限规则集：每条事实/冲突都标 rule_id，页面与文档据此解释「凭什么这么说」。
 CONTEXT_RULES = {
     "R1": "源新鲜度：距最近一次成功证据超过该源 stale_after_s 即判陈旧",
     "R2": "证据先后：成功与失败取较晚者定状态，同一时刻判失败",
-    "R3": "时钟可信：ts_ms 达到 EPOCH_SANE_MS 才当 epoch 用，否则只用服务端接收时刻",
+    "R3": ("时钟可信：ts_ms 达到 EPOCH_SANE_MS 且不超前时按原观测时间解释"
+           "（补传回看当时），否则只用服务端接收时刻"),
     "R4": "缺失不等于失败：没有任何证据判未尝试，只进待确认，不算故障",
     "R5": "冲突显式化：两条证据互相矛盾时列进 conflicts，不静默取一条",
     "R6": "可解释优先：主动暂停导致的陈旧进 explained，不算冲突",
     "R7": "用户纠错优先：人纠正或选稍后之后，抑制窗内不再重复提醒，配置变更逐版留档",
+    "R8": ("无解不等于故障：尝试过、链路与能力正常但本次没拿到结果判 no_fix，"
+           "超保鲜期降级陈旧，不算失败、进待确认而不进冲突"),
+    "R9": ("模型推断不是观测：vision_results 单列为 model_inference 证据，"
+           "只作参考，不改源状态、不替代观测；遮挡/不可用不解释为危险"),
+    "R10": ("待确认回答短期有效：页面回答只留澄清事实（TTL 后重新列为待确认），"
+            "不改变底层源状态"),
 }
 CONTEXT_CONFLICT_CN = {
     "C1": "板端报摄像头失败，但窗口内有新照片",
@@ -658,7 +870,8 @@ _initialized = False
 
 # _table_columns() 的白名单（见该函数 docstring）。
 _SQL_TABLES = ("uploads", "samples", "tasks", "device_control", "photos", "events",
-               "voice_notes", "vision_results", "vision_feedback")
+               "voice_notes", "vision_results", "vision_feedback", "observations",
+               "sync_reports", "link_injections", "task_receipts")
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +1089,32 @@ def _migrate_photos_meta(conn):
     )
 
 
+def _migrate_observations_columns(conn):
+    """老库补 observations.outcome / origin（第 13 周，五态 + 可反查）。
+
+    outcome：历史行只有 ok 布尔列，没有「失败」与「无解」的区别 —— 那时它们本来
+    也分不出来。回填按最保守的语义做：ok=1 → 'ok'，ok=0 → 'fail'。也就是历史里
+    的每一次失败仍算失败，不会因为升级服务端就突然多出一堆橙色「无解」。
+
+    origin：区分「板端上报的事实」与「服务端算出来的结论」。位置是查表派生的，
+    如果混进 observations 时不打标，第 11 周的可解释链就变成系统自己给自己作证。
+    历史行一律记为 device —— 它们确实都来自板端。
+
+    本列不做 NOT NULL：SQLite 不能给已存在的表加带默认值的非空列，
+    读取侧用 COALESCE 兜住。
+    """
+    cols = _table_columns(conn, "observations")
+    if "outcome" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN outcome TEXT")
+        conn.execute(
+            "UPDATE observations SET outcome=CASE WHEN ok=1 THEN 'ok' ELSE 'fail' END"
+            " WHERE outcome IS NULL"
+        )
+    if "origin" not in cols:
+        conn.execute(
+            "ALTER TABLE observations ADD COLUMN origin TEXT DEFAULT 'device'")
+
+
 def _migrate_photos_purged(conn):
     """老库补 photos.purged_at：自动清理从「删行」改为「失效墓碑」。
 
@@ -886,6 +1125,103 @@ def _migrate_photos_purged(conn):
     if "purged_at" not in cols:
         conn.execute("ALTER TABLE photos ADD COLUMN purged_at REAL")
     conn.execute("DROP INDEX IF EXISTS idx_photos_request_uq")
+
+
+def _migrate_sync_columns(conn):
+    """第 14 周：给 uploads / photos / observations 补 msg_id + (device_id, msg_id) 唯一索引。
+
+    老库的历史行 msg_id 为 NULL（不参与唯一性，部分唯一索引 WHERE msg_id IS NOT NULL），
+    所以不需要像 request_id 那样先查重复 —— 新列一加全是 NULL，必然能建索引。
+    新库建表时已带 msg_id 列，这里补列是幂等的（只在缺列时 ALTER）。
+    sync_reports 的 msg_id 唯一索引也在迁移里建（老库不存在这张表由 executescript 建）。
+    """
+    for table in ("uploads", "photos", "observations"):
+        cols = _table_columns(conn, table)
+        if "msg_id" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN msg_id TEXT")
+        conn.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_msg_uq"
+            f" ON {table} (device_id, msg_id) WHERE msg_id IS NOT NULL"
+        )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_reports_msg_uq"
+        " ON sync_reports (device_id, msg_id) WHERE msg_id IS NOT NULL"
+    )
+
+
+def _migrate_week15_columns(conn):
+    """第 15 周：迟到任务标记 / 语音 msg_id 与原观测时间 / 同步报告固件版本 / 回执审计。
+
+    late_for_task：数据入库时所属任务已是终态（timeout/cancelled/failed）——
+    只作历史留档，不回改任务状态。默认 0，历史行保持 0。
+    voice_notes.msg_id：与 uploads/photos/observations 同一套 (device_id, msg_id)
+    幂等；ts_ms 是板端录音时刻、received_at 是服务端入库时刻，语音新鲜度按原观测
+    时间口径（_obs_time_sql）计算。历史行 received_at 回填为 created_at。
+    sync_reports.spool_available / fw_version / fw_build：板端 outbox 是否可用与
+    固件版本自报（验收版本冻结用）。
+    task_receipts：只追加的任务回执审计（applied/ack/fail/cancel 与 410 拒绝原因）。
+    """
+    for table in ("uploads", "photos", "observations"):
+        cols = _table_columns(conn, table)
+        if "late_for_task" not in cols:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN late_for_task INTEGER NOT NULL DEFAULT 0"
+            )
+    cols = _table_columns(conn, "voice_notes")
+    if "msg_id" not in cols:
+        conn.execute("ALTER TABLE voice_notes ADD COLUMN msg_id TEXT")
+    if "ts_ms" not in cols:
+        conn.execute("ALTER TABLE voice_notes ADD COLUMN ts_ms INTEGER")
+    if "received_at" not in cols:
+        conn.execute("ALTER TABLE voice_notes ADD COLUMN received_at REAL")
+    conn.execute(
+        "UPDATE voice_notes SET received_at=created_at WHERE received_at IS NULL"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_notes_msg_uq"
+        " ON voice_notes (device_id, msg_id) WHERE msg_id IS NOT NULL"
+    )
+    cols = _table_columns(conn, "sync_reports")
+    if "spool_available" not in cols:
+        conn.execute("ALTER TABLE sync_reports ADD COLUMN spool_available INTEGER")
+    if "fw_version" not in cols:
+        conn.execute("ALTER TABLE sync_reports ADD COLUMN fw_version TEXT")
+    if "fw_build" not in cols:
+        conn.execute("ALTER TABLE sync_reports ADD COLUMN fw_build TEXT")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS task_receipts ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " request_id TEXT,"
+        " device_id TEXT,"
+        " action TEXT NOT NULL,"
+        " ok INTEGER NOT NULL,"
+        " status_code INTEGER,"
+        " code TEXT,"
+        " detail TEXT,"
+        " applied_at_ms INTEGER,"
+        " received_at REAL NOT NULL,"
+        " ip TEXT,"
+        " source TEXT NOT NULL DEFAULT 'device'"
+        ")"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_receipts_request"
+        " ON task_receipts (request_id, received_at)"
+    )
+
+
+def _audit_task_receipt(conn, request_id, device_id, action, ok, status_code,
+                        code, detail=None, applied_at_ms=None, received_at=None,
+                        ip=None, source="device"):
+    """追加一条任务回执审计（调用方负责 commit）。"""
+    conn.execute(
+        "INSERT INTO task_receipts (request_id, device_id, action, ok, status_code,"
+        " code, detail, applied_at_ms, received_at, ip, source)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (request_id, device_id, action, 1 if ok else 0, status_code, code,
+         detail, applied_at_ms, time.time() if received_at is None else received_at,
+         ip, source),
+    )
 
 
 def init_db():
@@ -910,6 +1246,7 @@ def init_db():
                     sample_count  INTEGER NOT NULL,
                     ip            TEXT,
                     request_id    TEXT,               -- 按需采集任务 id（manual 批次才有）
+                    msg_id        TEXT,               -- 第 14 周：outbox 幂等键（断网补传重发去重）
                     trigger       TEXT NOT NULL DEFAULT 'periodic',  -- periodic / manual
                     payload       TEXT NOT NULL       -- 原始 JSON，便于追溯原始记录
                 );
@@ -976,6 +1313,7 @@ def init_db():
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id   TEXT NOT NULL,
                     request_id  TEXT,             -- 来自 kind=camera 任务（手动拍照才有）
+                    msg_id      TEXT,             -- 第 14 周：outbox 幂等键
                     ts_ms       INTEGER,          -- 板端拍摄时刻(epoch ms)
                     received_at REAL NOT NULL,    -- 服务端入库时间(epoch s)
                     bytes       INTEGER NOT NULL,
@@ -1109,17 +1447,31 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS observations (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id   TEXT NOT NULL,
-                    source      TEXT NOT NULL,      -- imu/camera/live/voice/network/clock
-                    ok          INTEGER NOT NULL,   -- 1=成功 0=失败
+                    source      TEXT NOT NULL,      -- imu/camera/live/voice/network/clock/position
+                    ok          INTEGER NOT NULL,   -- 1=成功 0=失败或无解
+                    outcome     TEXT,               -- ok/fail/no_fix（老库回填，第 13 周）
+                    origin      TEXT DEFAULT 'device',  -- device / server_derived
                     detail      TEXT,               -- 一句话原因或度量
                     metrics     TEXT,               -- JSON：rssi_dbm/ip/epoch_ms/whoami…
                     ts_ms       INTEGER,            -- 板端观测时刻（未对时时不可信）
                     received_at REAL NOT NULL,      -- 服务端入库时刻（新鲜度只认这个）
-                    ip          TEXT
+                    ip          TEXT,
+                    msg_id      TEXT                -- 第 14 周：outbox 幂等键
                 );
                 -- 判据要按「同设备同源最近一条」查，保留策略也按这个索引删。
                 CREATE INDEX IF NOT EXISTS idx_obs_device_source
                     ON observations (device_id, source, received_at);
+                -- 位置源 P1：AP 的 BSSID → 区域名（人工登记，没有可导入的坐标库）。
+                -- 只存区域名，不存经纬度：室内定位目标是房间级，界面不画地图。
+                -- network 观测带 metrics.bssid 时服务端查本表，派生一条 position 观测
+                -- （origin=server_derived）：命中 → outcome=ok，未登记 → outcome=no_fix。
+                CREATE TABLE IF NOT EXISTS ap_locations (
+                    bssid      TEXT PRIMARY KEY,   -- 小写冒号分隔，入库前归一化
+                    label      TEXT NOT NULL,      -- 「3F-A 区」「会议室」
+                    note       TEXT,
+                    updated_at REAL NOT NULL,
+                    updated_by TEXT
+                );
                 -- 冲突样例留档（第 11 周）：一行 = 一次「两条证据互相矛盾」的检出。
                 -- 为什么要落库而不是只算给页面看：交付要求「冲突样例记录」，
                 -- 而冲突往往是偶发的（板端刚重连、照片刚入库），刷新一次就没了。
@@ -1139,6 +1491,19 @@ def init_db():
                 -- 去重按「同设备同规则同类型最近一条」查，与视觉询问冷却同一形状。
                 CREATE INDEX IF NOT EXISTS idx_ctx_conflict_device
                     ON context_conflicts (device_id, rule_id, kind, detected_at);
+
+                -- 第 11 周：待确认项的用户澄清回答（短期有效，过 TTL 重新列为待确认）。
+                -- 只留澄清事实，不改底层源状态；pending_id 沿用 src#/conflict#/events#。
+                CREATE TABLE IF NOT EXISTS context_answers (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id    TEXT NOT NULL,
+                    pending_id   TEXT NOT NULL,
+                    answer       TEXT NOT NULL,
+                    by           TEXT,
+                    answered_at  REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ctx_answer_device
+                    ON context_answers (device_id, pending_id, answered_at);
 
                 -- 第 12 周：主动提醒的显式偏好。当前生效配置一台设备一行；
                 -- 每次变更都往 reminder_pref_versions 追加一版，回退也是写新版本，
@@ -1204,6 +1569,51 @@ def init_db():
                     ON photo_deletions (deleted_at);
                 CREATE INDEX IF NOT EXISTS idx_photo_deletions_photo
                     ON photo_deletions (photo_id);
+
+                -- 第 14 周：板端同步报告（outbox 队列水位 / 链路自述 / 补传计数）。
+                -- 为什么单独一张表而不是塞 observations：observations 是「某源现在好
+                -- 不好」的源状态证据；同步报告是「这条链路和待发队列现在怎么样」的
+                -- 运行事实，两者保留期、判据、消费方都不同。
+                -- source: device=板端上报；injected/server_derived 预留。msg_id 幂等：
+                -- 报告本身也走 outbox，断网后补报不会在流水里刷出重复行。
+                CREATE TABLE IF NOT EXISTS sync_reports (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id    TEXT NOT NULL,
+                    event        TEXT NOT NULL,   -- hello/periodic/offline/online/flush/queue_full/drop/...
+                    link_state   TEXT,            -- online / offline（板端自述，可空）
+                    pending      INTEGER,         -- 待发送条数
+                    flushed      INTEGER,         -- 累计已发出条数（板端口径）
+                    dropped      INTEGER,         -- 因队列满/超龄丢弃的条数
+                    rejected     INTEGER,         -- 4xx 被服务端拒绝（不再重试）的条数
+                    queue_limit  INTEGER,         -- 队列容量上限（条）
+                    bytes_used   INTEGER,         -- 队列当前占用字节
+                    oldest_ts_ms INTEGER,         -- 队列中最旧一条的原观测时刻
+                    newest_ts_ms INTEGER,         -- 队列中最新一条的原观测时刻
+                    detail       TEXT,
+                    ts_ms        INTEGER,         -- 板端生成报告时刻
+                    msg_id       TEXT,
+                    source       TEXT NOT NULL DEFAULT 'device',
+                    received_at  REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sync_reports_device
+                    ON sync_reports (device_id, received_at);
+                -- 第 14 周：链路故障注入台账。真闸门（offline/reject503/rate429）
+                -- 命中期间真的拒绝板端请求；仅展示（queue_full_hint/switching_notice）
+                -- 只登记给页面看。expires_at 到点自动失效（惰性判定，无后台线程）。
+                CREATE TABLE IF NOT EXISTS link_injections (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id    TEXT NOT NULL,
+                    mode         TEXT NOT NULL,
+                    reason       TEXT,
+                    duration_s   REAL,
+                    expires_at   REAL,            -- NULL=不过期（需手动清除）
+                    created_by   TEXT,
+                    created_at   REAL NOT NULL,
+                    cleared_at   REAL,            -- 非空=已手工/替代清除
+                    clear_reason TEXT             -- manual / superseded
+                );
+                CREATE INDEX IF NOT EXISTS idx_link_inj_device
+                    ON link_injections (device_id, id);
                 """
             )
             _migrate_uploads_columns(conn)
@@ -1212,6 +1622,9 @@ def init_db():
             _migrate_photos_meta(conn)
             _migrate_photos_purged(conn)
             _migrate_photos_index(conn)
+            _migrate_observations_columns(conn)
+            _migrate_sync_columns(conn)
+            _migrate_week15_columns(conn)
             # 第 7 周权限/审计：采集会话 + 只追加流水；首次启动回填历史 camera 任务。
             capture_svc.ensure_schema(conn)
             capture_svc.backfill(conn)
@@ -1323,6 +1736,10 @@ def validate_payload(payload):
     else:
         trigger = "manual" if request_id else "periodic"
 
+    ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not ok:
+        return False, msg_id
+
     return True, {
         "device_id": device_id,
         "source": source,
@@ -1331,6 +1748,7 @@ def validate_payload(payload):
         "samples": cleaned,
         "request_id": request_id,
         "trigger": trigger,
+        "msg_id": msg_id,
     }
 
 
@@ -1399,9 +1817,14 @@ def validate_photo_payload(payload):
         return False, "invalid 'note'"
     note = (note or "").strip()[:PHOTO_MAX_NOTE_LEN] or None
 
+    ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not ok:
+        return False, msg_id
+
     return True, {
         "device_id": device_id,
         "request_id": request_id,
+        "msg_id": msg_id,
         "ts_ms": ts_ms,
         "width": dims["width"],
         "height": dims["height"],
@@ -1597,6 +2020,7 @@ def store_upload(data, ip=None):
     本次没有写任何行（板端重试 / 重复点击不会重复写样本）。
     """
     request_id = data.get("request_id")
+    msg_id = data.get("msg_id")
     trigger = data.get("trigger") or ("manual" if request_id else "periodic")
     conn = _connect()
     try:
@@ -1605,6 +2029,9 @@ def store_upload(data, ip=None):
         # 后一个 INSERT 撞上 uploads 的 request_id 部分唯一索引 → IntegrityError
         # → 500，而契约要求幂等返回 200/201。
         conn.execute("BEGIN IMMEDIATE")
+        # 先把过期未终态任务惰性判 timeout：否则「任务其实已过有效期、但还没人
+        # 查过它」时，迟到上传会把它错误地置成 completed（第 15 周）。
+        _expire_stale_tasks(conn, data["device_id"])
         if request_id:
             row = conn.execute(
                 "SELECT id FROM uploads WHERE request_id=?", (request_id,)
@@ -1612,6 +2039,27 @@ def store_upload(data, ip=None):
             if row is not None:
                 conn.rollback()      # 未写任何行，回滚只是保险
                 return row["id"], True
+        if msg_id:
+            # 第 14 周：outbox 重试/补传按 (device_id, msg_id) 幂等 —— 板端断网时
+            # 不知道上次是否写成功，重发同一 msg_id 不会重复入库样本。
+            row = conn.execute(
+                "SELECT id FROM uploads WHERE device_id=? AND msg_id=?",
+                (data["device_id"], msg_id),
+            ).fetchone()
+            if row is not None:
+                conn.rollback()
+                return row["id"], True
+
+        # 第 15 周：任务已是终态（timeout/cancelled/failed）时仍接收数据作历史，
+        # 标 late_for_task=1，但不回改任务状态（已完成/已取消/已超时的结论不被迟到
+        # 数据翻案；由 /tasks/{id}/cancel 与超时判定负责终态语义）。
+        late = False
+        if request_id:
+            trow = conn.execute(
+                "SELECT status FROM tasks WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if trow is not None and trow["status"] in TASK_TERMINAL_STATES:
+                late = True
 
         samples = data["samples"]
         payload_json = json.dumps(
@@ -1621,6 +2069,7 @@ def store_upload(data, ip=None):
                 "unit": data["unit"],
                 "ts_ms": data["ts_ms"],
                 "request_id": request_id,
+                "msg_id": msg_id,
                 "trigger": trigger,
                 "samples": samples,
             },
@@ -1628,8 +2077,8 @@ def store_upload(data, ip=None):
         )
         cur = conn.execute(
             "INSERT INTO uploads (device_id, source, unit, ts_ms, received_at,"
-            " sample_count, ip, payload, request_id, trigger)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " sample_count, ip, payload, request_id, msg_id, trigger, late_for_task)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data["device_id"],
                 data["source"],
@@ -1640,7 +2089,9 @@ def store_upload(data, ip=None):
                 ip,
                 payload_json,
                 request_id,
+                msg_id,
                 trigger,
+                1 if late else 0,
             ),
         )
         upload_id = cur.lastrowid
@@ -1653,24 +2104,32 @@ def store_upload(data, ip=None):
                 for s in samples
             ],
         )
-        if request_id:
+        if request_id and not late:
             # 任务收尾与数据入库放在同一事务：要么都成功，要么都不写，
             # 不会出现「任务已完成但没有数据」或反之。
             conn.execute(
                 "UPDATE tasks SET status='completed', completed_at=?,"
-                " upload_id=?, error=NULL WHERE request_id=?",
+                " upload_id=?, error=NULL WHERE request_id=?"
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (time.time(), upload_id, request_id),
             )
         conn.commit()
         return upload_id, False
     except sqlite3.IntegrityError:
         # 兜底（BEGIN IMMEDIATE 已经把窗口堵住，这里是双保险）：唯一索引拒绝说明
-        # 另一路并发请求刚写了同一个 request_id —— 按幂等契约回它已落库的 id，
-        # 而不是把 500 丢给正在重试的板端。
+        # 另一路并发请求刚写了同一个 request_id / msg_id —— 按幂等契约回它已落库
+        # 的 id，而不是把 500 丢给正在重试的板端。
         conn.rollback()
         if request_id:
             row = conn.execute(
                 "SELECT id FROM uploads WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if row is not None:
+                return row["id"], True
+        if msg_id:
+            row = conn.execute(
+                "SELECT id FROM uploads WHERE device_id=? AND msg_id=?",
+                (data["device_id"], msg_id),
             ).fetchone()
             if row is not None:
                 return row["id"], True
@@ -1715,6 +2174,9 @@ def _photo_view(row, capture=None):
                               if photo.get("purged_at") else None)
     photo["origin"] = photo.get("origin") or PHOTO_ORIGIN_DEVICE
     photo["origin_cn"] = PHOTO_ORIGIN_CN.get(photo["origin"], photo["origin"])
+    # 第 14 周：补传元数据（原拍摄时间 / 接收时间 / 补传延迟 / 是否补传 / 是否迟到）。
+    photo.update(_backfill_meta(photo.get("ts_ms"), photo.get("received_at"),
+                                late_for_task=bool(photo.get("late_for_task"))))
     digest = photo.get("sha256")
     photo["sha256"] = digest
     photo["sha256_short"] = (digest[:12] + "…") if digest else None
@@ -2149,12 +2611,15 @@ def _store_photo_row(data):
     半张 JPEG 被当成完整照片。
     """
     request_id = data.get("request_id")
+    msg_id = data.get("msg_id")
     conn = _connect()
     abs_path = None
     try:
         # 同 store_upload：把「查重 → 写行 → 落盘」放进同一把写锁，避免并发的
         # 同 request_id 上传各自通过 SELECT 后撞唯一索引（→ 500 + 可能多一张图）。
         conn.execute("BEGIN IMMEDIATE")
+        # 同 store_upload：迟到照片到达前先把已过期任务判 timeout，再决定 late。
+        _expire_stale_tasks(conn, data["device_id"])
         if request_id:
             row = conn.execute(
                 "SELECT id FROM photos WHERE request_id=? AND purged_at IS NULL"
@@ -2164,6 +2629,16 @@ def _store_photo_row(data):
             if row is not None:
                 conn.rollback()      # 未写任何行，回滚只是保险
                 return row["id"], True
+        if msg_id:
+            # 第 14 周：outbox 重试/补传按 (device_id, msg_id) 幂等，不重复落盘。
+            row = conn.execute(
+                "SELECT id FROM photos WHERE device_id=? AND msg_id=?"
+                " ORDER BY id LIMIT 1",
+                (data["device_id"], msg_id),
+            ).fetchone()
+            if row is not None:
+                conn.rollback()
+                return row["id"], True
 
         received_at = time.time()
         digest = hashlib.sha256(data["jpeg"]).hexdigest()
@@ -2171,23 +2646,30 @@ def _store_photo_row(data):
         # 板端不需要理解「origin / retention_days」这些展示层概念。
         # 没有任务号 = 设备直传（调试上传），来源记为 device，保留期跟随全局策略。
         origin, retention_days = PHOTO_ORIGIN_DEVICE, None
+        late = False
         if request_id:
             trow = conn.execute(
-                "SELECT origin, retention_days FROM tasks WHERE request_id=?",
+                "SELECT origin, retention_days, status FROM tasks WHERE request_id=?",
                 (request_id,),
             ).fetchone()
             if trow is not None:
                 origin = trow["origin"] or PHOTO_ORIGIN_WEB
                 retention_days = trow["retention_days"]
+                # 第 15 周：任务已是终态时照片仍入库作历史，标 late_for_task=1，
+                # 不回改任务状态；回执顶层带 late:true。
+                if trow["status"] in TASK_TERMINAL_STATES:
+                    late = True
         expires_at = (received_at + float(retention_days) * 86400.0
                       if retention_days else None)
         cur = conn.execute(
-            "INSERT INTO photos (device_id, request_id, ts_ms, received_at, bytes,"
-            " width, height, ip, path, note, origin, sha256, expires_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO photos (device_id, request_id, msg_id, ts_ms, received_at,"
+            " bytes, width, height, ip, path, note, origin, sha256, expires_at,"
+            " late_for_task)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data["device_id"],
                 request_id,
+                msg_id,
                 data["ts_ms"],
                 received_at,
                 len(data["jpeg"]),
@@ -2199,6 +2681,7 @@ def _store_photo_row(data):
                 origin,
                 digest,
                 expires_at,
+                1 if late else 0,
             ),
         )
         photo_id = cur.lastrowid
@@ -2211,20 +2694,21 @@ def _store_photo_row(data):
         os.replace(tmp_path, abs_path)
         conn.execute("UPDATE photos SET path=? WHERE id=?", (rel_path, photo_id))
 
-        if request_id:
+        if request_id and not late:
             # 任务收尾与图片入库同一事务：要么都成功，要么都不写，
             # 不会出现「任务已完成但没有照片」或反之（与 store_upload 相同）。
             conn.execute(
                 "UPDATE tasks SET status='completed', completed_at=?, error=NULL"
-                " WHERE request_id=?",
+                " WHERE request_id=?"
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (received_at, request_id),
             )
         # 第 7 周：先把 photo_id 写进 capture_sessions，再 commit；
         # 这样随后 store_photo() 里的视觉推理 mark_quality() 才能按 photo_id 找到会话。
         clock_synced = bool(data["ts_ms"] and data["ts_ms"] >= EPOCH_SANE_MS)
         capture_svc.mark_photo_uploaded(
-            conn, request_id, data["device_id"], photo_id, data["ts_ms"],
-            clock_synced, now=received_at, ip=data.get("ip"))
+            conn, None if late else request_id, data["device_id"], photo_id,
+            data["ts_ms"], clock_synced, now=received_at, ip=data.get("ip"))
         conn.commit()
         return photo_id, False
     except sqlite3.IntegrityError:
@@ -2243,6 +2727,14 @@ def _store_photo_row(data):
                 "SELECT id FROM photos WHERE request_id=? AND purged_at IS NULL"
                 " ORDER BY id LIMIT 1",
                 (request_id,),
+            ).fetchone()
+            if row is not None:
+                return row["id"], True
+        if msg_id:
+            row = conn.execute(
+                "SELECT id FROM photos WHERE device_id=? AND msg_id=?"
+                " ORDER BY id LIMIT 1",
+                (data["device_id"], msg_id),
             ).fetchone()
             if row is not None:
                 return row["id"], True
@@ -2377,14 +2869,14 @@ def _expire_stale_tasks(conn, device_id=None):
     now = time.time()
     sql = ("UPDATE tasks SET status='timeout', completed_at=?,"
            " error=COALESCE(error, 'expired before device upload')"
-           " WHERE status NOT IN ('completed','failed','timeout') AND expires_at < ?")
+           " WHERE status NOT IN ('completed','failed','timeout','cancelled') AND expires_at < ?")
     args = [now, now]
     if device_id:
         sql += " AND device_id = ?"
         args.append(device_id)
     expired = conn.execute(
         "SELECT request_id FROM tasks"
-        " WHERE status NOT IN ('completed','failed','timeout') AND expires_at < ?"
+        " WHERE status NOT IN ('completed','failed','timeout','cancelled') AND expires_at < ?"
         + (" AND device_id=?" if device_id else ""),
         ([now] + ([device_id] if device_id else [])),
     ).fetchall()
@@ -2411,6 +2903,13 @@ def _expire_stale_events(conn, device_id=None):
     return conn.execute(sql, args).rowcount
 
 
+def _event_late_flag(device_ts_ms, created_at):
+    """板端触发时刻可信且补传到达时已超过事件 TTL → 记 late_for_task。"""
+    bf = _backfill_meta(device_ts_ms, created_at)
+    return bool(bf["backfilled"] and bf["origin_at"] is not None
+                and bf["origin_at"] + EVENT_DEFAULT_TTL_S < created_at)
+
+
 def _event_view(row):
     """events 行 → 对外结构（附中文状态、剩余 TTL 与各时刻字符串）。"""
     ev = dict(row)
@@ -2421,6 +2920,11 @@ def _event_view(row):
     for key in ("created_at", "responded_at", "closed_at", "expires_at"):
         ev[f"{key}_str"] = _fmt_time(ev.get(key))
     ev["ttl_left_s"] = round(ev["expires_at"] - time.time(), 1)
+    # 第 14/15 周：事件也带统一补传元数据（原触发时刻 device_ts_ms vs 接收 created_at）。
+    # late_for_task：补传到达时原触发时刻已超过事件有效期（TTL），只作历史提醒。
+    ev.update(_backfill_meta(
+        ev.get("device_ts_ms"), ev.get("created_at"),
+        late_for_task=_event_late_flag(ev.get("device_ts_ms"), ev.get("created_at"))))
     # 第 9 周：视觉询问与板端按键事件共用这张表，页面靠这两个字段区分话术与按钮
     ev["kind_cn"] = EVENT_KIND_CN.get(ev.get("kind"), ev.get("kind"))
     ev["is_vision"] = str(ev.get("kind") or "").startswith(VISION_INQUIRY_PREFIX)
@@ -2517,13 +3021,35 @@ def validate_observation(payload):
         return False, (f"unknown 'source' {source!r} "
                        f"(expect one of {', '.join(OBS_SOURCES)})")
 
+    # outcome 是「失败」与「无解」的唯一区分点（第 13 周）。缺省由 ok 推导，
+    # 这样老固件、老脚本一行不改也能继续工作 —— 新语义只在需要时才显式给。
+    raw_outcome = payload.get("outcome")
+    outcome = None
+    if raw_outcome is not None:
+        if not isinstance(raw_outcome, str):
+            return False, "'outcome' must be a string"
+        outcome = raw_outcome.strip().lower()
+        if outcome not in OBS_OUTCOMES:
+            return False, (f"unknown 'outcome' {outcome!r} "
+                           f"(expect one of {', '.join(OBS_OUTCOMES)})")
+
     raw_ok = payload.get("ok")
-    if isinstance(raw_ok, bool):
+    if raw_ok is None and outcome in ("fail", "no_fix"):
+        # 只写 outcome 时 ok 隐含为 0：板端脚本不必同时写两个相关字段。
+        ok = False
+    elif isinstance(raw_ok, bool):
         ok = raw_ok
     elif isinstance(raw_ok, int) and raw_ok in (0, 1):
         ok = bool(raw_ok)
     else:
         return False, "'ok' must be a boolean or 0/1"
+
+    if outcome is None:
+        outcome = "ok" if ok else "fail"
+    elif ok != (outcome == "ok"):
+        # ok=true + outcome=no_fix、ok=false + outcome=ok 都自相矛盾：直接拒掉，
+        # 不让一句口误在库里留下一个永远解释不通的状态。
+        return False, (f"'ok'={str(ok).lower()} contradicts 'outcome'={outcome!r}")
 
     detail = payload.get("detail")
     if detail is not None and not isinstance(detail, str):
@@ -2551,13 +3077,118 @@ def validate_observation(payload):
             return False, "'ts_ms' must be an integer epoch millisecond"
         ts_ms = int(ts_ms)
 
+    mid_ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not mid_ok:
+        return False, msg_id
+
     return True, {
         "device_id": device_id,
         "source": source,
         "ok": ok,
+        "outcome": outcome,
         "detail": detail,
         "metrics": metrics_json,
         "ts_ms": ts_ms,
+        "msg_id": msg_id,
+    }
+
+
+def validate_sync_report(payload):
+    """校验板端同步报告（第 14 周），返回 (ok, data|error)。
+
+    计数列都允许缺省（None）：老固件/半升级的板端只报 event 也能收；
+    给了就必须是非负整数 —— 负的 pending/dropped 会让页面画出负条。
+    """
+    if not isinstance(payload, dict):
+        return False, "payload must be a JSON object"
+
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return False, "missing or empty 'device_id'"
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN:
+        return False, f"'device_id' too long (max {MAX_DEVICE_ID_LEN})"
+    if not _device_id_ok(device_id):
+        return False, ("invalid 'device_id' (only letters, digits, '.', '-' and '_'"
+                       " are accepted)")
+
+    event = payload.get("event")
+    if not isinstance(event, str) or not SYNC_REPORT_EVENT_RE.match(event.strip()):
+        return False, "invalid or missing 'event' (expect 1-32 chars of [a-z0-9_])"
+    event = event.strip()
+
+    link_state = payload.get("link_state")
+    if link_state is not None:
+        if not isinstance(link_state, str) or link_state.strip() not in ("online", "offline"):
+            return False, "invalid 'link_state' (expect 'online' or 'offline')"
+        link_state = link_state.strip()
+
+    counts = {}
+    for name in ("pending", "flushed", "dropped", "rejected",
+                 "queue_limit", "bytes_used", "oldest_ts_ms", "newest_ts_ms"):
+        raw = payload.get(name)
+        if raw is None or raw == "":
+            counts[name] = None
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            return False, f"invalid '{name}' (expect a non-negative integer)"
+        counts[name] = raw
+
+    detail = payload.get("detail")
+    if detail is not None and not isinstance(detail, str):
+        return False, "'detail' must be a string"
+    if isinstance(detail, str):
+        detail = detail.strip()[:SYNC_MAX_DETAIL_LEN] or None
+
+    ts_ms = payload.get("ts_ms")
+    if ts_ms is not None:
+        if not isinstance(ts_ms, int) and not (
+            isinstance(ts_ms, float) and ts_ms.is_integer()
+        ):
+            return False, "'ts_ms' must be an integer epoch millisecond"
+        ts_ms = int(ts_ms)
+
+    ok, msg_id = _parse_msg_id(payload.get("msg_id"))
+    if not ok:
+        return False, msg_id
+    # 同一 msg_id 可能同时用来标记「outbox 非周期消息」；sync/report 的幂等
+    # 只按 sync_reports 自己那张表的一对 (device_id, msg_id) 判断，不跨表。
+
+    # 第 15 周：板端待发队列是否可用（存储挂载失败时不可用）与固件版本自报。
+    spool_available = payload.get("spool_available")
+    if spool_available is not None:
+        if isinstance(spool_available, bool):
+            spool_available = 1 if spool_available else 0
+        elif not (isinstance(spool_available, int) and spool_available in (0, 1)):
+            return False, "invalid 'spool_available' (expect a boolean or 0/1)"
+    fw_fields = {}
+    for name in ("fw_version", "fw_build"):
+        raw = payload.get(name)
+        if raw is None or raw == "":
+            fw_fields[name] = None
+            continue
+        if not isinstance(raw, str):
+            return False, f"'{name}' must be a string"
+        fw_fields[name] = raw.strip()[:64] or None
+
+    return True, {
+        "device_id": device_id,
+        "event": event,
+        "link_state": link_state,
+        "pending": counts["pending"],
+        "flushed": counts["flushed"],
+        "dropped": counts["dropped"],
+        "rejected": counts["rejected"],
+        "queue_limit": counts["queue_limit"],
+        "bytes_used": counts["bytes_used"],
+        "oldest_ts_ms": counts["oldest_ts_ms"],
+        "newest_ts_ms": counts["newest_ts_ms"],
+        "detail": detail,
+        "ts_ms": ts_ms,
+        "msg_id": msg_id,
+        "spool_available": spool_available,
+        "fw_version": fw_fields["fw_version"],
+        "fw_build": fw_fields["fw_build"],
     }
 
 
@@ -2675,15 +3306,9 @@ def _check_task_match(request_id, data):
                          "error": f"unknown request_id: {request_id}"},
             )
         task = dict(row)
-        if (task.get("status") == "failed" and
-                task.get("error") == "cancelled by user"):
-            conn.rollback()
-            return JSONResponse(
-                status_code=409,
-                content={"code": "TASK_CANCELLED", "ok": False,
-                         "error": "task was cancelled by user",
-                         "request_id": request_id},
-            )
+        # 第 15 周：终态任务（timeout/cancelled/failed）的迟到上传不再 409 拒绝，
+        # 照常校验归属后由 store_upload 作为历史数据入库并标 late_for_task=1，
+        # 但不回改任务状态。
         # 控制任务（pause/resume）不产生观测数据，因此永远不应该收到带它 request_id
         # 的上传。板端若真这么干了，属于板端 bug，直接拒绝且不动任务状态。
         if task.get("kind") in TASK_CONTROL_KINDS:
@@ -2728,7 +3353,7 @@ def _check_task_match(request_id, data):
             now = time.time()
             conn.execute(
                 "UPDATE tasks SET status='failed', completed_at=?, error=?"
-                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
+                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (now, message, request_id),
             )
             capture_svc.mark_failed(conn, request_id, message, now)
@@ -2766,16 +3391,8 @@ def _check_photo_task_match(request_id, data):
             )
         task = dict(row)
         kind = task.get("kind") or TASK_KIND_CAPTURE
-        if (task.get("status") == "failed" and
-                task.get("error") == "cancelled by user"):
-            capture_svc.mark_failed(conn, request_id, "cancelled by user")
-            conn.commit()
-            return JSONResponse(
-                status_code=409,
-                content={"code": "TASK_CANCELLED", "ok": False,
-                         "error": "task was cancelled by user",
-                         "request_id": request_id},
-            )
+        # 第 15 周：已取消/已超时任务的迟到照片照常校验归属后作为历史入库
+        # （late_for_task=1），不再 409 拒绝，也不改任务状态。
         if kind != TASK_KIND_CAMERA:
             conn.rollback()
             return JSONResponse(
@@ -2796,7 +3413,7 @@ def _check_photo_task_match(request_id, data):
             now = time.time()
             conn.execute(
                 "UPDATE tasks SET status='failed', completed_at=?, error=?"
-                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
+                " WHERE request_id=? AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (now, message, request_id),
             )
             capture_svc.mark_failed(conn, request_id, message, now)
@@ -2842,6 +3459,9 @@ async def upload(request: Request):
         )
 
     request_id = result.get("request_id")
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
     if request_id:
         # 带任务号的上传先校验归属；不匹配则把任务置 failed 并返回 4xx（板端不重试）
         mismatch = await run_in_threadpool(_check_task_match, request_id, result)
@@ -2863,7 +3483,15 @@ async def upload(request: Request):
             content={"code": "DB_ERROR", "ok": False,
                      "error": f"store failed: {e}"},
         )
-    # 同一 request_id 重复上传 → 200 + idempotent=True（没有重复写样本）
+    conn = _connect()
+    try:
+        lrow = conn.execute(
+            "SELECT late_for_task FROM uploads WHERE id=?", (upload_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    late = bool(lrow["late_for_task"]) if lrow is not None else False
+    # 同一 request_id / msg_id 重复上传 → 200 + idempotent=True（没有重复写样本）
     return JSONResponse(
         status_code=200 if idempotent else 201,
         content={
@@ -2875,9 +3503,11 @@ async def upload(request: Request):
             "unit": result["unit"],
             "ts_ms": result["ts_ms"],
             "request_id": request_id,
+            "msg_id": result.get("msg_id"),
             "trigger": result["trigger"],
             "idempotent": idempotent,
             "clock_synced": clock_synced,
+            "late": late,
         },
     )
 
@@ -2910,6 +3540,7 @@ async def upload_photo(request: Request):
     params = {
         "device_id": qp.get("device_id"),
         "request_id": qp.get("request_id"),
+        "msg_id": qp.get("msg_id"),
         "ts_ms": qp.get("ts_ms"),
         "width": qp.get("w"),
         "height": qp.get("h"),
@@ -2925,6 +3556,9 @@ async def upload_photo(request: Request):
         )
 
     request_id = result.get("request_id")
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
     if request_id:
         # 带任务号的照片先校验归属；不匹配则把任务置 failed 并返回 4xx（板端不重试）
         mismatch = await run_in_threadpool(_check_photo_task_match, request_id, result)
@@ -2949,11 +3583,14 @@ async def upload_photo(request: Request):
         conn.close()
 
     clock_synced = bool(result["ts_ms"] and result["ts_ms"] >= EPOCH_SANE_MS)
+    late = bool(row["late_for_task"]) if row is not None and "late_for_task" in row.keys() else False
     # 第 7 周：照片收口同时更新采集会话（权限/时间/板端拍摄时刻），并幂等处理重放。
+    # 第 15 周：迟到照片已在 store_photo 里按历史留档处理，这里不能再拿它的
+    # request_id 去补一条「completed」采集会话，否则取消/超时任务在审计里会假完成。
     conn = _connect()
     try:
         capture_svc.mark_photo_uploaded(
-            conn, request_id, result["device_id"], photo_id,
+            conn, None if late else request_id, result["device_id"], photo_id,
             result["ts_ms"], clock_synced, ip=result.get("ip"))
         conn.commit()
     finally:
@@ -2973,11 +3610,13 @@ async def upload_photo(request: Request):
             "clock_synced": clock_synced,
             "device_id": result["device_id"],
             "request_id": request_id,
+            "msg_id": result.get("msg_id"),
             # 顶层 bytes 取**库里那一行**的值，而不是本次请求体的长度：幂等重放时
             # 板端若重传了长度不同的字节，store_photo 会忽略新字节、只回老 photo_id，
             # 此时用 len(result["jpeg"]) 会让顶层 bytes / photo.bytes 互相矛盾。
             "bytes": row["bytes"] if row else len(result["jpeg"]),
             "idempotent": idempotent,
+            "late": late,
             "photo": _photo_view(row),
         },
     )
@@ -2988,7 +3627,9 @@ def list_photos(request: Request):
     """照片列表（新的在前）。
 
     ?device_id=（可选，按设备过滤）· ?limit=（可选，默认 20，范围 1-200）
-    返回 photos 元数据数组（含 url，Web 画廊直接用它做 <img src>）。
+    · ?offset=（可选，默认 0，>=0，用于向前翻页）
+    返回 photos 元数据数组（含 url，Web 画廊直接用它做 <img src>）；
+    has_more 表示 offset 之后是否还有更早的行（含已清理墓碑）。
     """
     qp = request.query_params
     device_id = (qp.get("device_id") or "").strip()
@@ -3005,6 +3646,20 @@ def list_photos(request: Request):
             status_code=400,
             content={"code": "INVALID", "ok": False,
                      "error": f"invalid 'limit' (expect 1-{PHOTO_MAX_LIMIT})"},
+        )
+    raw_offset = qp.get("offset")
+    try:
+        offset = int(raw_offset) if raw_offset not in (None, "") else 0
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False, "error": "invalid 'offset'"},
+        )
+    if offset < 0:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID", "ok": False,
+                     "error": "invalid 'offset' (expect >= 0)"},
         )
 
     conn = _connect()
@@ -3026,8 +3681,8 @@ def list_photos(request: Request):
             + (" AND device_id=?" if device_id else ""), dev_args
         ).fetchone()[0]
         rows = conn.execute(
-            "SELECT * FROM photos" + dev_where + " ORDER BY id DESC LIMIT ?",
-            dev_args + [limit],
+            "SELECT * FROM photos" + dev_where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            dev_args + [limit, offset],
         ).fetchall()
         caps = capture_svc.sessions_by_photo_ids(
             conn, [r["id"] for r in rows])
@@ -3037,6 +3692,8 @@ def list_photos(request: Request):
         status_code=200,
         content={"code": "OK", "ok": True, "count": len(rows), "total": total,
                  "purged_total": purged_total,
+                 "offset": offset,
+                 "has_more": offset + len(rows) < total + purged_total,
                  "device_id": device_id or None,
                  "retention": photo_retention_policy(),
                  "photos": [_photo_view(r, caps.get(int(r["id"]))) for r in rows]},
@@ -3513,9 +4170,13 @@ PHOTO_ID_INT_RE = re.compile(r"^\d{1,12}$")
 
 
 def vision_policy():
-    """对外暴露的视觉策略（阈值 + 版本），页面和 /summary 共用一份口径。"""
+    """对外暴露的视觉策略（阈值 + 版本 + 运行位置），页面和 /summary 共用一份口径。"""
     if vision_engine is None:
-        return {"available": False, "reason": "vision 模块导入失败"}
+        return {"available": False, "reason": "vision 模块导入失败",
+                "runtime_location": "near_edge_host_pc",
+                "runtime_location_cn": "近端边缘主机（电脑）",
+                "target_device_inference": False,
+                "acceptance_note": "近端边缘验证，目标设备验收待补"}
     st = vision_engine.status()
     return {
         "available": bool(st.get("ready")),
@@ -3526,6 +4187,13 @@ def vision_policy():
         "thresholds": st.get("thresholds"),
         "backend": st.get("backend"),
         "reason": st.get("error") or st.get("reason"),
+        "runtime_location": st.get("runtime_location", "near_edge_host_pc"),
+        "runtime_location_cn": st.get("runtime_location_cn",
+                                      "近端边缘主机（电脑）"),
+        "target_device_inference": bool(
+            st.get("target_device_inference", False)),
+        "acceptance_note": st.get("acceptance_note",
+                                  "近端边缘验证，目标设备验收待补"),
     }
 
 
@@ -3564,8 +4232,9 @@ def _vision_view(row, feedback=None):
 def _inquiries_by_photo(conn, photo_ids):
     """批量取每张照片最新一条主动询问，返回 {photo_id: 事件视图}。
 
-    与人工反馈同样一次查回来，避免列表页 N+1。同一张照片可能因冷却期已过被问过
-    多次，只留最新那条 —— 页面要回答的是「现在还有没有人在等答案」。
+    与人工反馈同样一次查回来，避免列表页 N+1。同一张照片同一类型只登记一次
+    （_ask_vision_inquiry 幂等），只有模型结论变成另一类型时才可能有多条，
+    这里只留最新那条 —— 页面要回答的是「现在还有没有人在等答案」。
     """
     if not photo_ids:
         return {}
@@ -3636,6 +4305,10 @@ def _vision_inquiry_text(result, kind):
 def _ask_vision_inquiry(photo_id, device_id, result, device_ts_ms=None):
     """判出不可用/未知/把握不足时主动登记一条询问；返回事件视图，被抑制则 None。
 
+    同一照片同一类型只问一次（同一事件重放不重复提醒）：重跑推理 / 重传同一张
+    照片命中同 (device_id, photo_id, kind) 时直接抑制，即使上一条已终态且过了
+    冷却也不再新建。
+
     五道抑制闸门（_reminder_gate，顺序固定）：设备关了提醒 / 用户选了稍后 /
     用户纠正过这个类型 / 同类型已有未终态询问 / 距上一条不足冷却秒数。
     先做惰性过期再判，否则一条早已 expired 的旧询问会被当成「还开着」，
@@ -3657,6 +4330,17 @@ def _ask_vision_inquiry(photo_id, device_id, result, device_ts_ms=None):
     conn = _connect()
     try:
         _expire_stale_events(conn, device_id)
+        same = conn.execute(
+            "SELECT request_id FROM events"
+            " WHERE device_id=? AND photo_id=? AND kind=?"
+            " ORDER BY created_at DESC LIMIT 1",
+            (device_id, int(photo_id), kind),
+        ).fetchone()
+        if same is not None:
+            conn.commit()
+            print(f"[sensor-server] vision: 询问被抑制（same_event）"
+                  f" device={device_id} photo={photo_id} kind={kind}")
+            return None
         prev = conn.execute(
             "SELECT status, created_at FROM events"
             " WHERE device_id=? AND kind=? ORDER BY created_at DESC LIMIT 1",
@@ -4039,7 +4723,7 @@ def create_camera_task(device_id, principal, *, timeout_s=None, source=None,
 
         existing = conn.execute(
             "SELECT * FROM tasks WHERE device_id=? AND source=? AND kind=?"
-            " AND status NOT IN ('completed','failed','timeout')"
+            " AND status NOT IN ('completed','failed','timeout','cancelled')"
             " ORDER BY created_at ASC LIMIT 1",
             (result["device_id"], result["source"], result["kind"]),
         ).fetchone()
@@ -4317,6 +5001,23 @@ def vision_summary(request: Request):
             % (",".join("?" * len(VISION_INQUIRY_KINDS)),
                " AND device_id=?" if device_id else ""),
             list(VISION_INQUIRY_KINDS) + ([device_id] if device_id else [])).fetchall()
+        # 第 9 周补：协同的量化证据 —— 三条通道（web / device / agent）各回答了多少、
+        # 人平均多久回。responded_by 由 /events/respond（web、device）与
+        # /reminders/feedback（agent）写入；ack（稍后）也算一次回应，但不收口。
+        inq_scope = (" AND device_id=?" if device_id else "")
+        inq_args = list(VISION_INQUIRY_KINDS) + ([device_id] if device_id else [])
+        inq_ch_rows = conn.execute(
+            "SELECT COALESCE(responded_by,'unknown') AS ch, COUNT(*) AS n"
+            " FROM events WHERE kind IN (%s)%s AND responded_by IS NOT NULL"
+            " GROUP BY ch"
+            % (",".join("?" * len(VISION_INQUIRY_KINDS)), inq_scope),
+            inq_args).fetchall()
+        inq_resp = conn.execute(
+            "SELECT COUNT(*) AS n, AVG(responded_at - created_at) AS avg_s"
+            " FROM events WHERE kind IN (%s)%s"
+            " AND responded_at IS NOT NULL AND responded_at >= created_at"
+            % (",".join("?" * len(VISION_INQUIRY_KINDS)), inq_scope),
+            inq_args).fetchone()
     finally:
         conn.close()
 
@@ -4346,6 +5047,14 @@ def vision_summary(request: Request):
         confusion[pred][truth] = confusion[pred].get(truth, 0) + 1
 
     inq_by_status = {r["status"]: r["n"] for r in inq_rows}
+    inq_total = sum(inq_by_status.values())
+    # 固定把三条通道列出来（没用到就是 0），页面不必自己补键；
+    # 将来多出别的来源（例如 by=api）再动态加键，不丢数据。
+    inq_by_channel = {"web": 0, "device": 0, "agent": 0}
+    for r in inq_ch_rows:
+        inq_by_channel[r["ch"]] = r["n"]
+    inq_responded = int(inq_resp["n"] or 0)
+    inq_avg_s = inq_resp["avg_s"]
     return JSONResponse(status_code=200, content={
         "code": "OK", "ok": True, "device_id": device_id or None,
         "policy": vision_policy(),
@@ -4361,12 +5070,17 @@ def vision_summary(request: Request):
         },
         "confusion": confusion,
         "inquiries": {
-            "total": sum(inq_by_status.values()),
+            "total": inq_total,
             "by_status": {s: inq_by_status.get(s, 0) for s in EVENT_STATUSES},
             "pending": inq_by_status.get(EVENT_STATUS_PENDING, 0),
             "confirmed": inq_by_status.get(EVENT_STATUS_COMPLETED, 0),
             "ignored": inq_by_status.get(EVENT_STATUS_CANCELLED, 0),
             "unanswered": inq_by_status.get(EVENT_STATUS_EXPIRED, 0),
+            # 「协同」的三个量化口：谁回的、回得多快、回了多少
+            "by_channel": inq_by_channel,
+            "responded": inq_responded,
+            "responded_rate": round(inq_responded / inq_total, 4) if inq_total else None,
+            "avg_response_s": round(inq_avg_s, 1) if inq_avg_s is not None else None,
             "enabled": VISION_INQUIRY_ENABLED,
             "cooldown_s": VISION_INQUIRY_COOLDOWN_S,
         },
@@ -4734,7 +5448,7 @@ async def create_task(request: Request):
         _expire_stale_tasks(conn, result["device_id"])
         existing = conn.execute(
             "SELECT * FROM tasks WHERE device_id=? AND source=? AND kind=?"
-            " AND status NOT IN ('completed','failed','timeout')"
+            " AND status NOT IN ('completed','failed','timeout','cancelled')"
             " ORDER BY created_at ASC LIMIT 1",
             (result["device_id"], result["source"], kind),
         ).fetchone()
@@ -4757,7 +5471,7 @@ async def create_task(request: Request):
                 "UPDATE tasks SET status='failed', completed_at=?,"
                 " error='superseded by newer control task'"
                 " WHERE device_id=? AND source=? AND kind=?"
-                " AND status NOT IN ('completed','failed','timeout')",
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
                 (now, result["device_id"], result["source"], other),
             )
             superseded = cur.rowcount
@@ -4821,6 +5535,9 @@ def next_task(request: Request):
             status_code=400,
             content={"code": "INVALID", "ok": False, "error": "missing 'device_id'"},
         )
+    gate = _sync_gate(device_id)
+    if gate is not None:
+        return gate
 
     conn = _connect()
     try:
@@ -4946,6 +5663,65 @@ def get_task(request_id: str):
                                  "capture": capture})
 
 
+@app.post("/api/v1/tasks/{request_id}/cancel")
+def cancel_task(request_id: str, request: Request):
+    """用户取消任务（第 15 周）：非终态 → cancelled 终态，幂等。
+
+    * 已 cancelled：200 + idempotent=true（不改时间戳）；
+    * 其他终态（completed/failed/timeout）：409 CONFLICT，不可回退；
+    * /api/v1/tasks/next 查询本身排除终态，取消后板端不会再领到该任务；
+    * 取消后若板端迟到上传/回执到达：数据作为历史入库并标 late_for_task=1，
+      任务状态保持 cancelled（见 store_upload / applied_task）。
+    """
+    conn = _connect()
+    try:
+        _expire_stale_tasks(conn)
+        now = time.time()
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE request_id=?", (request_id,)
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return JSONResponse(
+                status_code=404,
+                content={"code": "NOT_FOUND", "ok": False,
+                         "error": f"unknown request_id: {request_id}"},
+            )
+        status = row["status"]
+        if status == "cancelled":
+            conn.commit()
+            return JSONResponse(status_code=200, content={
+                "code": "OK", "ok": True, "cancelled": True,
+                "idempotent": True, "task": _task_view(row)})
+        if status in TASK_TERMINAL_STATES:
+            conn.commit()
+            return JSONResponse(status_code=409, content={
+                "code": "CONFLICT", "ok": False,
+                "error": f"task is already {status} and cannot be cancelled",
+                "task": _task_view(row)})
+        cur = conn.execute(
+            "UPDATE tasks SET status='cancelled', completed_at=?,"
+            " error='cancelled by user' WHERE request_id=?"
+            " AND status NOT IN ('completed','failed','timeout','cancelled')",
+            (now, request_id),
+        )
+        if cur.rowcount == 1:
+            capture_svc.mark_failed(conn, request_id, "cancelled by user", now)
+            _audit_task_receipt(
+                conn, request_id, row["device_id"], "cancel", True, 200, "OK",
+                detail="cancelled by user", received_at=now,
+                ip=request.client.host if request.client else None, source="web")
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE request_id=?", (request_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "cancelled": row["status"] == "cancelled",
+        "idempotent": cur.rowcount != 1, "task": _task_view(row)})
+
+
 @app.get("/api/v1/captures")
 def list_captures(request: Request):
     """采集权限/审计列表（第 7 周）：一次采集一行，含权限、时间和状态。"""
@@ -5026,10 +5802,18 @@ def ack_task(request_id: str, request: Request):
         )
         if cur.rowcount == 1:
             capture_svc.mark_acked(conn, request_id, now)
-        conn.commit()
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
         ).fetchone()
+        if row is not None:
+            # 旧回执保护（第 15 周）：已终态/已 ack 的任务不被迟到 ack 改写，只记审计。
+            _audit_task_receipt(
+                conn, request_id, row["device_id"], "ack",
+                cur.rowcount == 1, 200 if cur.rowcount == 1 else 409,
+                "OK" if cur.rowcount == 1 else "CONFLICT",
+                detail=f"task status {row['status']}", received_at=now,
+                ip=request.client.host if request.client else None)
+        conn.commit()
     finally:
         conn.close()
 
@@ -5079,15 +5863,24 @@ async def fail_task(request_id: str, request: Request):
         now = time.time()
         cur = conn.execute(
             "UPDATE tasks SET status='failed', completed_at=?, error=?"
-            " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
+            " WHERE request_id=? AND status NOT IN ('completed','failed','timeout','cancelled')",
             (now, reason, request_id),
         )
         if cur.rowcount == 1:
             capture_svc.mark_failed(conn, request_id, reason, now)
-        conn.commit()
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
         ).fetchone()
+        if row is not None:
+            # 终态不被迟到 fail 覆盖（第 15 周）：WHERE 已排除终态，这里记审计。
+            _audit_task_receipt(
+                conn, request_id, row["device_id"], "fail",
+                cur.rowcount == 1, 200 if cur.rowcount == 1 else 409,
+                "OK" if cur.rowcount == 1 else "CONFLICT",
+                detail=reason if cur.rowcount == 1 else f"task status {row['status']}",
+                received_at=now,
+                ip=request.client.host if request.client else None)
+        conn.commit()
     finally:
         conn.close()
 
@@ -5134,16 +5927,27 @@ async def applied_task(request_id: str, request: Request):
     if too_large is not None:
         return too_large
     reported_until_ms = None
+    applied_at_ms = None
     try:
         body = json.loads(body_raw.decode("utf-8"))
         if isinstance(body, dict):
             raw = body.get("paused_until_ms")
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
                 reported_until_ms = float(raw)
+            raw_at = body.get("applied_at_ms")
+            if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool):
+                applied_at_ms = int(raw_at)
     except Exception:
         reported_until_ms = None
+        applied_at_ms = None
 
     now = time.time()
+    # 板端自报「生效时刻」只有可信时钟才采信：像真实 epoch 且不超前于服务端接收时刻。
+    trusted_applied_ms = None
+    if (applied_at_ms is not None and applied_at_ms >= EPOCH_SANE_MS
+            and (applied_at_ms / 1000.0) <= now + CLOCK_SKEW_TOL_S):
+        trusted_applied_ms = int(applied_at_ms)
+    ip = request.client.host if request.client else None
     conn = _connect()
     try:
         _expire_stale_tasks(conn)
@@ -5170,11 +5974,82 @@ async def applied_task(request_id: str, request: Request):
                          "task": _task_view(row)},
             )
 
-        cur = conn.execute(
-            "UPDATE tasks SET status='completed', completed_at=?"
-            " WHERE request_id=? AND status NOT IN ('completed','failed','timeout')",
-            (now, request_id),
-        )
+        # 第 15 周：已取消任务收到 applied → 410 TASK_CANCELLED，只记审计，
+        # 绝不改任务状态、绝不写 device_control（取消后的迟到回执不能把暂停/恢复
+        # 翻过来）。
+        if task["status"] == "cancelled":
+            _audit_task_receipt(
+                conn, request_id, task["device_id"], "applied", False, 410,
+                "TASK_CANCELLED", detail="applied after cancel; audit only",
+                applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
+            conn.commit()
+            return JSONResponse(
+                status_code=410,
+                content={
+                    "code": "TASK_CANCELLED", "ok": False,
+                    "error": "task was cancelled; applied receipt recorded for audit only",
+                    "audit": True, "late_receipt": False,
+                    "applied_at_ms": trusted_applied_ms,
+                    "task": _task_view(row),
+                },
+            )
+
+        # 已过期（惰性超时已置 timeout 或已过 expires_at）：只有板端可信时钟自报的
+        # applied_at_ms ≤ expires_at 才作为「迟到但确实在有效期内生效」接受并记
+        # late_receipt；否则 410 TASK_EXPIRED，仅审计，不碰 device_control。
+        expires_ms = float(task["expires_at"]) * 1000.0
+        expired_now = task["status"] == "timeout" or now > float(task["expires_at"])
+        late_receipt = False
+        if expired_now:
+            if trusted_applied_ms is not None and trusted_applied_ms <= expires_ms:
+                late_receipt = True
+            else:
+                _audit_task_receipt(
+                    conn, request_id, task["device_id"], "applied", False, 410,
+                    "TASK_EXPIRED",
+                    detail=("applied after expiry; audit only"
+                            if trusted_applied_ms is None
+                            else "applied_at_ms beyond expires_at; audit only"),
+                    applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
+                conn.commit()
+                return JSONResponse(
+                    status_code=410,
+                    content={
+                        "code": "TASK_EXPIRED", "ok": False,
+                        "error": ("task expired before applied receipt"
+                                  " (or applied_at_ms exceeds expires_at)"),
+                        "audit": True, "late_receipt": False,
+                        "applied_at_ms": trusted_applied_ms,
+                        "task": _task_view(row),
+                    },
+                )
+
+        if task["status"] == "failed":
+            _audit_task_receipt(
+                conn, request_id, task["device_id"], "applied", False, 409,
+                "CONFLICT", detail="task already failed",
+                applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
+            conn.commit()
+            return JSONResponse(
+                status_code=409,
+                content={"code": "CONFLICT", "ok": False,
+                         "error": "task is already failed",
+                         "task": _task_view(row)},
+            )
+
+        if task["status"] == "timeout" and late_receipt:
+            cur = conn.execute(
+                "UPDATE tasks SET status='completed', completed_at=?, error=NULL"
+                " WHERE request_id=? AND status='timeout'",
+                (now, request_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE tasks SET status='completed', completed_at=?"
+                " WHERE request_id=?"
+                " AND status NOT IN ('completed','failed','timeout','cancelled')",
+                (now, request_id),
+            )
         updated = cur.rowcount == 1
 
         prev = conn.execute(
@@ -5188,10 +6063,8 @@ async def applied_task(request_id: str, request: Request):
                   and prev is not None
                   and prev["request_id"] == request_id)
 
-        # 迟到的 applied 仍然要写控制状态：例如任务在板端已生效后，回执因网络
-        # 重试而在 expires_at 之后才到（任务已被判 timeout）。此时板端确实暂停了，
-        # 若不记录，页面就会显示「上报中」而实际静默 120 s —— 与真相源矛盾。
-        # 但比它更新的控制任务已存在时不再覆盖（避免旧回执翻掉新决定）。
+        # 比它更新的控制任务已存在时不再覆盖（避免旧回执翻掉新决定）。
+        # 取消/超时被拒的回执在上面已经返回，走不到这里。
         newer = conn.execute(
             "SELECT request_id FROM tasks WHERE device_id=? AND source=? AND kind IN"
             " ('pause','resume') AND created_at > ? LIMIT 1",
@@ -5230,6 +6103,13 @@ async def applied_task(request_id: str, request: Request):
         # 里到点的行置回未暂停）也是一次 UPDATE，若在它之前提交，这次归零会随
         # conn.close() 一起被回滚，等于白做。
         control = _control_view(conn, task["device_id"], task["source"])
+        _audit_task_receipt(
+            conn, request_id, task["device_id"], "applied", True, 200, "OK",
+            detail=("late receipt accepted (applied_at_ms <= expires_at)"
+                    if late_receipt else
+                    ("replay" if replay else
+                     ("stale: newer control task exists" if stale else "applied"))),
+            applied_at_ms=trusted_applied_ms, received_at=now, ip=ip)
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
         ).fetchone()
@@ -5241,6 +6121,8 @@ async def applied_task(request_id: str, request: Request):
         status_code=200,
         content={"code": "OK", "ok": True, "applied": True, "updated": updated,
                  "stale": stale, "replay": replay, "kind": kind,
+                 "late_receipt": late_receipt,
+                 "applied_at_ms": trusted_applied_ms,
                  "control": control, "task": _task_view(row)},
     )
 
@@ -5309,6 +6191,10 @@ async def trigger_event(request: Request):
             status_code=400,
             content={"code": "INVALID", "ok": False, "error": result},
         )
+
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
 
     ip = request.client.host if request.client else None
     now = time.time()
@@ -5717,32 +6603,63 @@ def _observation_view(row):
             metrics = json.loads(d["metrics"])
         except (ValueError, TypeError):
             metrics = None
+    usable = bool(ts is not None and ts >= EPOCH_SANE_MS)
+    observed_at, time_basis = _observation_clock(ts, d["received_at"])
+    bf = _backfill_meta(ts, d["received_at"],
+                        late_for_task=bool(d.get("late_for_task")))
     return {
         "id": d["id"],
         "device_id": d["device_id"],
         "source": d["source"],
         "source_cn": SOURCE_SPECS.get(d["source"], {}).get("cn", d["source"]),
         "ok": bool(d["ok"]),
+        # 老行没有 outcome（升级前的库在迁移时已回填；内存里的旧对象没有就推导）。
+        "outcome": (d.get("outcome")
+                    or ("ok" if d["ok"] else "fail")),
+        # device = 板端上报的事实；server_derived = 服务端算出来的结论（如位置查表）。
+        "origin": (d.get("origin") or "device"),
         "detail": d.get("detail"),
         "metrics": metrics,
         "ts_ms": ts,
         "ts_ms_str": _fmt_epoch_ms(ts) if ts is not None else None,
         # 与 photos 同口径：板端未对时时 ts_ms 是 1970 起的开机秒数，不能当时刻用。
-        "clock_synced": bool(ts is not None and ts >= EPOCH_SANE_MS),
+        "clock_synced": usable,
+        # 新鲜度/年龄按「观测时刻」算：板端时刻可信时按原观测时间（补传回看当时），
+        # 否则回退服务端接收时刻。received_at 仍原样保留供审计。
+        "observed_at": observed_at,
+        "observed_at_str": _fmt_time(observed_at),
+        "time_basis": time_basis,
+        "time_basis_cn": ("按原观测时间" if time_basis == "device"
+                          else "按服务端接收时刻"),
+        # 第 14 周：补传元数据（backfill_s / backfilled / origin_at*/received_at*）。
+        "origin_at": bf["origin_at"],
+        "origin_at_str": bf["origin_at_str"],
+        "backfill_s": bf["backfill_s"],
+        "backfilled": bf["backfilled"],
+        "late_for_task": bf["late_for_task"],
+        "msg_id": d.get("msg_id"),
         "received_at": d["received_at"],
         "received_at_str": _fmt_time(d["received_at"]),
         "ip": d.get("ip"),
     }
 
 
-def _obs_latest(conn, device_id, source, ok=None):
-    """某设备某源最近一条观测（ok=None 不限成败）。走 idx_obs_device_source。"""
+def _obs_latest(conn, device_id, source, ok=None, exclude_outcome=None):
+    """某设备某源最近一条观测（ok=None 不限成败）。走 idx_obs_device_source。
+
+    exclude_outcome 用于「取失败原因」：no_fix 行的 ok 也是 0，若不排除，
+    「最近一次失败」会把一条无解观测抓来当归因，用户会看到自相矛盾的文案。
+    """
     sql = "SELECT * FROM observations WHERE device_id=? AND source=?"
     args = [device_id, source]
     if ok is not None:
         sql += " AND ok=?"
         args.append(1 if ok else 0)
-    sql += " ORDER BY received_at DESC, id DESC LIMIT 1"
+    if exclude_outcome is not None:
+        sql += " AND COALESCE(outcome,'')<>?"
+        args.append(exclude_outcome)
+    # 最近一条按「观测时刻」排：补传的旧数据不能把当前最新状态顶掉。
+    sql += f" ORDER BY {_obs_time_sql()} DESC, id DESC LIMIT 1"
     return conn.execute(sql, args).fetchone()
 
 
@@ -5807,8 +6724,13 @@ def _fmt_age(seconds):
     return f"{int(s // 86400)} 天 {int(s % 86400 // 3600)} 小时"
 
 
-def _source_note(src, state, age_s, stale_after_s, reason, paused):
-    """一句话归因 —— 四态本身只是标签，这里解释「为什么是这个态」。"""
+def _source_note(src, state, age_s, stale_after_s, reason, paused,
+                 no_fix_age_s=None, no_fix_hold_s=None):
+    """一句话归因 —— 五态本身只是标签，这里解释「为什么是这个态」。
+
+    界面上要的是三段式：什么态 / 凭什么 / 该怎么办。前两段由 state + age 给，
+    第三段全靠这里 —— 所以每一句都要说到「要不要人去修」。
+    """
     if state == SOURCE_STATE_NEVER:
         if src == "live":
             return ("还没有帧。直播证据只在内存保留最新一帧，"
@@ -5818,7 +6740,25 @@ def _source_note(src, state, age_s, stale_after_s, reason, paused):
         return "还没有任何成功或失败证据：板端没上报过，也没报过失败。"
     if state == SOURCE_STATE_FAILED:
         return f"最近一次证据是失败：{reason or '板端未给出原因'}。"
+    if state == SOURCE_STATE_NO_FIX:
+        # 这一句是整个五态存在的理由：能力没坏、链路也通，只是这次没有结果。
+        # 必须写「不是设备故障」—— 否则第一反应是去重启板子，问题却不在那儿。
+        head = ("网络在线、定位能力正常" if src == "position"
+                else "链路在线、该源能力正常")
+        hold = f"{no_fix_hold_s:g}s" if no_fix_hold_s is not None else "阈值"
+        return (f"{head}，本次没拿到结果：{reason or '原因未知'}。"
+                f"这是工况、不是设备故障，不需要修设备；"
+                f"若 {hold} 内无新尝试会自动降级为「陈旧」。")
     if state == SOURCE_STATE_STALE:
+        # 无解已过保鲜期：说清「最后一次尝试是什么时候、为什么没更新」，
+        # 而不是含糊地只报一个「陈旧」。
+        if no_fix_age_s is not None and (age_s is None or no_fix_age_s < age_s):
+            head = (f"最后一次尝试无解（{_fmt_age(no_fix_age_s)}前），"
+                    f"此后没有新尝试。")
+            if age_s is None:
+                return head + "从未成功过，需要重新尝试或检查现场。"
+            return head + (f"上次成功在 {_fmt_age(age_s)}前；"
+                           f"可能是暂停/断电/掉线，不是新发生的故障。")
         head = f"上次成功在 {_fmt_age(age_s)}前，超过 {stale_after_s:g}s 阈值。"
         if src == "imu" and paused:
             return head + "周期上报正被主动暂停，陈旧是预期行为，不是故障。"
@@ -5827,29 +6767,33 @@ def _source_note(src, state, age_s, stale_after_s, reason, paused):
 
 
 def _device_sources(conn, device_id, now=None):
-    """一台设备 × 六个源的四态明细（列表，顺序 = SOURCE_ORDER）。
+    """一台设备 × 七个源的明细（列表，顺序 = SOURCE_ORDER）。
 
     每个源的成功/失败证据来自两处，取**较晚**的那条定状态：
       ① 数据证据：uploads / photos / voice_notes 入库，或 capture/camera 任务失败
-      ② 板端观测：observations 里该源的 ok=1 / ok=0
+      ② 板端观测：observations 里该源的 ok=1 / ok=0 / outcome=no_fix
     这样「照片刚入库、但板端同时报摄像头初始化失败」不会被数据盖掉，
     反过来「板端说网络好了、但三小时没数据」也不会被观测盖掉。
     """
     now = time.time() if now is None else now
     paused = device_id in _paused_devices(conn)
+    obs_t = _obs_time_sql()
+    # 语音新鲜度同样按观测时间：板端录音时刻 ts_ms 可信时按它，否则回退接收时刻
+    # （历史直插行没有 received_at 时再退回 created_at，不把老数据误判成「未尝试」）。
+    voice_obs_t = _obs_time_sql("ts_ms", "COALESCE(received_at, created_at)")
 
     up = conn.execute(
-        "SELECT COUNT(*) AS n, MAX(received_at) AS t"
+        f"SELECT COUNT(*) AS n, MAX({obs_t}) AS t"
         " FROM uploads WHERE device_id=?", (device_id,)).fetchone()
     ph = conn.execute(
-        "SELECT COUNT(*) AS n, MAX(received_at) AS t,"
+        f"SELECT COUNT(*) AS n, MAX({obs_t}) AS t,"
         " SUM(CASE WHEN purged_at IS NOT NULL THEN 1 ELSE 0 END) AS purged"
         " FROM photos WHERE device_id=?", (device_id,)).fetchone()
     vo = conn.execute(
         "SELECT SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) AS ok_n,"
-        " MAX(CASE WHEN status='ok' THEN created_at END) AS ok_t,"
+        f" MAX(CASE WHEN status='ok' THEN {voice_obs_t} END) AS ok_t,"
         " SUM(CASE WHEN status<>'ok' THEN 1 ELSE 0 END) AS fail_n,"
-        " MAX(CASE WHEN status<>'ok' THEN created_at END) AS fail_t"
+        f" MAX(CASE WHEN status<>'ok' THEN {voice_obs_t} END) AS fail_t"
         " FROM voice_notes WHERE device_id=?", (device_id,)).fetchone()
     imu_n, imu_at, imu_reason = _task_fail_summary(conn, device_id, "capture")
     cam_n, cam_at, cam_reason = _task_fail_summary(conn, device_id, "camera")
@@ -5859,7 +6803,7 @@ def _device_sources(conn, device_id, now=None):
         r = conn.execute(
             "SELECT status, error FROM voice_notes"
             " WHERE device_id=? AND status<>'ok'"
-            " ORDER BY created_at DESC LIMIT 1", (device_id,)).fetchone()
+            f" ORDER BY {voice_obs_t} DESC, id DESC LIMIT 1", (device_id,)).fetchone()
         if r is not None:
             # status 是失败的**类别**（no_speech / asr_unavailable），error 是细节。
             # 两个都留：只给 error 会丢掉「到底是没说话还是识别器不可用」这个归因。
@@ -5871,12 +6815,19 @@ def _device_sources(conn, device_id, now=None):
         live_at = float(entry["received_at"]) if entry else None
         live_seq = entry["seq"] if entry else None
 
+    # 五态聚合：no_fix 行的 ok 也是 0，所以失败口径必须显式排除它，
+    # 否则「一次无解」会同时被算成一次失败并把 fail_t 顶到最新，
+    # 判据立刻从橙色工况跳成红色故障 —— 这是最容易写错的一处。
     obs_agg = {r["source"]: r for r in conn.execute(
         "SELECT source, COUNT(*) AS n,"
         " SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END) AS ok_n,"
-        " SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS fail_n,"
-        " MAX(CASE WHEN ok=1 THEN received_at END) AS ok_t,"
-        " MAX(CASE WHEN ok=0 THEN received_at END) AS fail_t"
+        f" MAX(CASE WHEN ok=1 THEN {obs_t} END) AS ok_t,"
+        " SUM(CASE WHEN ok=0 AND COALESCE(outcome,'')<>'no_fix'"
+        "     THEN 1 ELSE 0 END) AS fail_n,"
+        " MAX(CASE WHEN ok=0 AND COALESCE(outcome,'')<>'no_fix'"
+        f"     THEN {obs_t} END) AS fail_t,"
+        " SUM(CASE WHEN outcome='no_fix' THEN 1 ELSE 0 END) AS no_fix_n,"
+        f" MAX(CASE WHEN outcome='no_fix' THEN {obs_t} END) AS no_fix_t"
         " FROM observations WHERE device_id=? GROUP BY source",
         (device_id,)).fetchall()}
 
@@ -5899,6 +6850,10 @@ def _device_sources(conn, device_id, now=None):
                     "reason": None, "extra": {}},
         "clock": {"ok_at": None, "ok_n": 0, "fail_at": None, "fail_n": 0,
                   "reason": None, "extra": {}},
+        # 位置不产数据批次，全部证据来自板端/服务端派生观测（BSSID 查表结果）。
+        # 它也是唯一一个「网络明明通着、却经常没有结果」的源，no_fix 在这里出现。
+        "position": {"ok_at": None, "ok_n": 0, "fail_at": None, "fail_n": 0,
+                     "reason": None, "extra": {}},
     }
 
     out = []
@@ -5907,18 +6862,33 @@ def _device_sources(conn, device_id, now=None):
         d = data[src]
         ok_at, fail_at = d["ok_at"], d["fail_at"]
         ok_n, fail_n, reason = d["ok_n"], d["fail_n"], d["reason"]
+        no_fix_at, no_fix_n, no_fix_reason = None, 0, None
         oa = obs_agg.get(src)
         if oa is not None:
             ok_at = _max_ts(ok_at, oa["ok_t"])
             ok_n += oa["ok_n"] or 0
             fail_n += oa["fail_n"] or 0
+            no_fix_n = oa["no_fix_n"] or 0
+            no_fix_at = oa["no_fix_t"]
+            if no_fix_at is not None:
+                # 无解的归因与失败是两套话术，必须分别取：取错就会出现
+                # 「无解：最近一次证据是失败」这种自相矛盾的句子。
+                nf = conn.execute(
+                    "SELECT detail FROM observations WHERE device_id=? AND source=?"
+                    f" AND outcome='no_fix' ORDER BY {obs_t} DESC, id DESC LIMIT 1",
+                    (device_id, src)).fetchone()
+                no_fix_reason = nf["detail"] if nf is not None else None
             if oa["fail_t"] is not None and (fail_at is None or oa["fail_t"] >= fail_at):
                 fail_at = oa["fail_t"]
-                fo = _obs_latest(conn, device_id, src, ok=False)
+                fo = _obs_latest(conn, device_id, src, ok=False,
+                                 exclude_outcome="no_fix")
                 reason = (fo["detail"] if fo is not None else None) or "板端上报失败"
         stale_after = spec["stale_after_s"]
-        state = _source_state(ok_at, fail_at, stale_after, now)
+        no_fix_hold = spec.get("no_fix_hold_s") or stale_after
+        state = _source_state(ok_at, fail_at, stale_after, now,
+                              last_no_fix_at=no_fix_at, no_fix_hold_s=no_fix_hold)
         age_s = round(now - ok_at, 3) if ok_at is not None else None
+        no_fix_age_s = round(now - no_fix_at, 3) if no_fix_at is not None else None
         obs = _obs_latest(conn, device_id, src)
         out.append({
             "source": src,
@@ -5933,14 +6903,175 @@ def _device_sources(conn, device_id, now=None):
             "last_ok_at_str": _fmt_time(ok_at),
             "last_fail_at": fail_at,
             "last_fail_at_str": _fmt_time(fail_at),
+            "last_no_fix_at": no_fix_at,
+            "last_no_fix_at_str": _fmt_time(no_fix_at),
+            "no_fix_age_s": no_fix_age_s,
+            "no_fix_hold_s": no_fix_hold,
             "fail_reason": reason if state == SOURCE_STATE_FAILED else None,
+            "no_fix_reason": no_fix_reason,
             "ok_count": ok_n,
             "fail_count": fail_n,
-            "note": _source_note(src, state, age_s, stale_after, reason, paused),
+            "no_fix_count": no_fix_n,
+            "note": _source_note(
+                src, state, age_s, stale_after,
+                no_fix_reason if state == SOURCE_STATE_NO_FIX else reason,
+                paused, no_fix_age_s=no_fix_age_s, no_fix_hold_s=no_fix_hold),
             "observation": _observation_view(obs) if obs is not None else None,
             "extra": d["extra"],
         })
     return out
+
+
+# ---------------------------------------------------------------------------
+# 位置源 P1：BSSID 查表 → 派生 position 观测（origin=server_derived）
+#
+# 板端只多带一个 metrics.bssid；服务端拿它查 ap_locations：
+#   命中 → position 观测 outcome=ok, detail=区域名
+#   未登记 → position 观测 outcome=no_fix, detail="该 AP 未登记位置"
+#   没有 bssid（未连接 / 老固件）→ 不派生（network 自己会 failed/stale）
+# 派生行必须标 origin=server_derived：/context 的 L1 证据要能区分
+# 「板端上报的事实」和「服务端算出来的结论」，否则可解释链变成系统自证。
+# ---------------------------------------------------------------------------
+BSSID_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+AP_LABEL_MAX_LEN = 64
+AP_NOTE_MAX_LEN = 200
+POSITION_ORIGIN_DERIVED = "server_derived"
+POSITION_NO_FIX_DETAIL = "该 AP 未登记位置"
+
+
+def _normalize_bssid(raw):
+    """把 AA:BB:CC:DD:EE:FF / aa-bb-… / aabbccddeeff 归一成小写冒号分隔。
+
+    非法格式返回 None（调用方决定是 400 还是静默跳过派生）。
+    """
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower().replace("-", ":")
+    if ":" not in s and len(s) == 12:
+        s = ":".join(s[i:i + 2] for i in range(0, 12, 2))
+    if not BSSID_RE.match(s):
+        return None
+    if s == "00:00:00:00:00:00":
+        return None
+    return s
+
+
+def _ap_location_view(row):
+    d = dict(row)
+    d["updated_at_str"] = _fmt_time(d["updated_at"])
+    return d
+
+
+def _derive_position_observation(conn, device_id, bssid, rssi_dbm, now, ip=None):
+    """由一条 network 观测派生一条 position 观测；返回新行 id（bssid 非法返回 None）。"""
+    norm = _normalize_bssid(bssid)
+    if norm is None:
+        return None
+    row = conn.execute("SELECT label FROM ap_locations WHERE bssid=?",
+                       (norm,)).fetchone()
+    label = row["label"] if row is not None else None
+    if label:
+        ok_val, outcome, detail = 1, "ok", label
+    else:
+        ok_val, outcome, detail = 0, "no_fix", POSITION_NO_FIX_DETAIL
+    metrics = {"bssid": norm}
+    if isinstance(rssi_dbm, (int, float)) and not isinstance(rssi_dbm, bool):
+        metrics["rssi_dbm"] = rssi_dbm
+    _prune_observations(conn, device_id, "position", now)
+    cur = conn.execute(
+        "INSERT INTO observations (device_id, source, ok, outcome, origin,"
+        " detail, metrics, ts_ms, received_at, ip)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (device_id, "position", ok_val, outcome, POSITION_ORIGIN_DERIVED,
+         detail, json.dumps(metrics, ensure_ascii=False, sort_keys=True),
+         None, now, ip))
+    return cur.lastrowid
+
+
+def _obs_metrics(row):
+    """observations 行 → metrics dict（非法 JSON 当空字典，不抛）。"""
+    if row is None or not row["metrics"]:
+        return {}
+    try:
+        m = json.loads(row["metrics"])
+    except (ValueError, TypeError):
+        return {}
+    return m if isinstance(m, dict) else {}
+
+
+def _position_current_ap(conn, device_id, now):
+    """当前设备最近一次 network 观测里的 AP 信息：返回 (current|None, hint)。
+
+    current 只在「最近一次 network 观测 ok 且带合法 bssid」时非空：旧固件
+    （没有 bssid 字段）如实说明，不拿老数据冒充当前位置。
+    """
+    if not device_id:
+        return None, "未指定设备"
+    row = _obs_latest(conn, device_id, "network")
+    if row is None:
+        return None, "该设备还没有网络观测（板端每 60 s 上报一次）"
+    if not row["ok"]:
+        return None, "最近一次网络观测未连接（link down），没有可登记的 AP"
+    m = _obs_metrics(row)
+    bssid = _normalize_bssid(m.get("bssid"))
+    if bssid is None:
+        return None, "最近网络观测未携带 bssid（固件尚未烧录位置 P1 版本）"
+    loc = conn.execute("SELECT label FROM ap_locations WHERE bssid=?",
+                       (bssid,)).fetchone()
+    observed_at, time_basis = _observation_clock(row["ts_ms"], row["received_at"])
+    return {
+        "bssid": bssid,
+        "rssi_dbm": m.get("rssi_dbm"),
+        "registered": loc is not None,
+        "label": loc["label"] if loc is not None else None,
+        "observed_at": observed_at,
+        "observed_at_str": _fmt_time(observed_at),
+        "time_basis": time_basis,
+        "received_at": row["received_at"],
+        "received_at_str": _fmt_time(row["received_at"]),
+        "age_s": round(now - observed_at, 3),
+    }, ""
+
+
+def _recompute_position_for_bssid(conn, bssid_norm, now):
+    """登记/删除 AP 后立刻重算：谁最近（180s 内）连在这个 AP 上，就给谁派生一条。
+
+    不等下一次 60 s 周期观测，登记完刷新页面位置卡就变色；超过网络陈旧阈值
+    的老观测不重算，避免拿旧链路给现在的状态背书。
+    """
+    touched = []
+    rows = conn.execute(
+        "SELECT DISTINCT device_id FROM observations"
+        " WHERE source='network' ORDER BY device_id").fetchall()
+    window = SOURCE_SPECS["network"]["stale_after_s"]
+    for r in rows:
+        did = r["device_id"]
+        last = _obs_latest(conn, did, "network")
+        if last is None or not last["ok"]:
+            continue
+        if now - _observation_time(last["ts_ms"], last["received_at"]) > window:
+            continue
+        m = _obs_metrics(last)
+        if _normalize_bssid(m.get("bssid")) != bssid_norm:
+            continue
+        if _derive_position_observation(
+                conn, did, bssid_norm, m.get("rssi_dbm"), now,
+                last["ip"]) is not None:
+            touched.append(did)
+    return touched
+
+
+def _position_register_auth(request):
+    """位置登记写操作的权限：与采集权限同一套 Principal/Role 判据。"""
+    principal = capture_svc.resolve_principal(request)
+    decision = capture_svc.authorize(principal, "position.register")
+    if decision.allowed:
+        return principal, None
+    return None, JSONResponse(
+        status_code=decision.status_code,
+        content={"code": ("FORBIDDEN" if decision.status_code == 403
+                          else "UNAUTHORIZED"),
+                 "ok": False, "error": decision.reason})
 
 
 @app.post("/api/v1/observations")
@@ -5963,20 +7094,78 @@ async def post_observation(request: Request):
         return JSONResponse(status_code=400,
                             content={"code": "INVALID", "ok": False, "error": result})
 
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
+
     ip = request.client.host if request.client else None
     now = time.time()
+    msg_id = result.get("msg_id")
     conn = _connect()
     try:
+        if msg_id:
+            # 第 14 周：outbox 重试/补传按 (device_id, msg_id) 幂等，不重复写观测。
+            dup = conn.execute(
+                "SELECT * FROM observations WHERE device_id=? AND msg_id=?",
+                (result["device_id"], msg_id)).fetchone()
+            if dup is not None:
+                sources = _device_sources(conn, result["device_id"], now)
+                state = next((s for s in sources
+                              if s["source"] == result["source"]), None)
+                pos_state = next((s for s in sources
+                                  if s["source"] == "position"), None)
+                return JSONResponse(status_code=200,
+                                    content={"code": "OK", "ok": True,
+                                             "idempotent": True,
+                                             "observation": _observation_view(dup),
+                                             "source_state": state,
+                                             "position_observation": None,
+                                             "position_state": pos_state})
         _prune_observations(conn, result["device_id"], result["source"], now)
         cur = conn.execute(
-            "INSERT INTO observations (device_id, source, ok, detail, metrics,"
-            " ts_ms, received_at, ip) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO observations (device_id, source, ok, outcome, origin,"
+            " detail, metrics, ts_ms, received_at, ip, msg_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (result["device_id"], result["source"], 1 if result["ok"] else 0,
-             result["detail"], result["metrics"], result["ts_ms"], now, ip))
+             result["outcome"], "device", result["detail"], result["metrics"],
+             result["ts_ms"], now, ip, msg_id))
+        # 位置源 P1：network 连接成功且带了 bssid → 当场查表派生 position 观测。
+        # 未带 bssid（老固件）、未连接，或这条是「补传的旧网络观测且已超网络
+        # 陈旧阈值」时不派生：旧链路不能给当前位置背书（补传按原观测时间解释）。
+        derived_pos = None
+        net_obs_at = _observation_time(result["ts_ms"], now)
+        if (result["source"] == "network" and result["ok"] and result["metrics"]
+                and now - net_obs_at <= SOURCE_SPECS["network"]["stale_after_s"]):
+            try:
+                _m = json.loads(result["metrics"])
+            except (ValueError, TypeError):
+                _m = {}
+            if isinstance(_m, dict) and _m.get("bssid"):
+                pos_id = _derive_position_observation(
+                    conn, result["device_id"], _m.get("bssid"),
+                    _m.get("rssi_dbm"), now, ip)
+                if pos_id is not None:
+                    derived_pos = conn.execute(
+                        "SELECT * FROM observations WHERE id=?", (pos_id,)).fetchone()
         conn.commit()
         row = conn.execute("SELECT * FROM observations WHERE id=?",
                            (cur.lastrowid,)).fetchone()
         sources = _device_sources(conn, result["device_id"], now)
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        dup = (conn.execute(
+            "SELECT * FROM observations WHERE device_id=? AND msg_id=?",
+            (result["device_id"], msg_id)).fetchone() if msg_id else None)
+        if dup is None:
+            return JSONResponse(status_code=500,
+                                content={"code": "DB_ERROR", "ok": False,
+                                         "error": "create observation failed"})
+        return JSONResponse(status_code=200,
+                            content={"code": "OK", "ok": True, "idempotent": True,
+                                     "observation": _observation_view(dup),
+                                     "source_state": None,
+                                     "position_observation": None,
+                                     "position_state": None})
     except sqlite3.Error as e:
         conn.rollback()
         return JSONResponse(status_code=500,
@@ -5986,10 +7175,16 @@ async def post_observation(request: Request):
         conn.close()
 
     state = next((s for s in sources if s["source"] == result["source"]), None)
+    pos_state = next((s for s in sources if s["source"] == "position"), None)
     return JSONResponse(status_code=201,
                         content={"code": "OK", "ok": True,
+                                 "idempotent": False,
                                  "observation": _observation_view(row),
-                                 "source_state": state})
+                                 "source_state": state,
+                                 "position_observation": (
+                                     _observation_view(derived_pos)
+                                     if derived_pos is not None else None),
+                                 "position_state": pos_state})
 
 
 @app.get("/api/v1/sources")
@@ -6079,14 +7274,1031 @@ def list_observations(request: Request):
 
 
 # ---------------------------------------------------------------------------
+# 位置源 P1：AP 位置登记（BSSID → 区域名）
+#   GET    /api/v1/position/ap-locations[?device_id=…]   登记表 + 当前设备所在 AP
+#   POST   /api/v1/position/ap-locations                 登记 / 更新（operator/admin）
+#   DELETE /api/v1/position/ap-locations/{bssid}         注销（之后的观测判 no_fix）
+# 写操作走 capture_service 同一套 open/token 权限；登记只改区域名，不存经纬度。
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/position/ap-locations")
+def list_ap_locations(request: Request):
+    device_id = (request.query_params.get("device_id") or "").strip()
+    if device_id and (len(device_id) > MAX_DEVICE_ID_LEN
+                      or not _device_id_ok(device_id)):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    now = time.time()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM ap_locations ORDER BY updated_at DESC, bssid ASC"
+        ).fetchall()
+        locations = [_ap_location_view(r) for r in rows]
+        current, hint = _position_current_ap(conn, device_id, now)
+        position_state = None
+        if device_id:
+            pos = next((s for s in _device_sources(conn, device_id, now)
+                        if s["source"] == "position"), None)
+            if pos is not None:
+                position_state = {
+                    "state": pos["state"], "state_cn": pos["state_cn"],
+                    "note": pos["note"], "observation": pos["observation"],
+                }
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "device_id": device_id or None,
+        "generated_at": now,
+        "generated_at_str": _fmt_time(now),
+        "count": len(locations),
+        "ap_locations": locations,
+        "current": current,
+        "current_hint": hint,
+        "position_state": position_state,
+    })
+
+
+@app.post("/api/v1/position/ap-locations")
+async def upsert_ap_location(request: Request):
+    principal, denied = _position_register_auth(request)
+    if denied is not None:
+        return denied
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "payload must be a JSON object"})
+    bssid = _normalize_bssid(payload.get("bssid"))
+    if bssid is None:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "invalid 'bssid' (expect AA:BB:CC:DD:EE:FF)"})
+    label = payload.get("label")
+    if not isinstance(label, str) or not label.strip():
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing or empty 'label'"})
+    label = label.strip()
+    if len(label) > AP_LABEL_MAX_LEN:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": f"'label' too long (max {AP_LABEL_MAX_LEN})"})
+    note = payload.get("note")
+    if note is not None and not isinstance(note, str):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "'note' must be a string"})
+    if isinstance(note, str):
+        note = note.strip()[:AP_NOTE_MAX_LEN] or None
+
+    now = time.time()
+    conn = _connect()
+    try:
+        conn.execute(
+            "INSERT INTO ap_locations (bssid, label, note, updated_at, updated_by)"
+            " VALUES (?,?,?,?,?)"
+            " ON CONFLICT(bssid) DO UPDATE SET label=excluded.label,"
+            " note=excluded.note, updated_at=excluded.updated_at,"
+            " updated_by=excluded.updated_by",
+            (bssid, label, note, now, principal.actor))
+        recomputed = _recompute_position_for_bssid(conn, bssid, now)
+        conn.commit()
+        row = conn.execute("SELECT * FROM ap_locations WHERE bssid=?",
+                           (bssid,)).fetchone()
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"save ap location failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "ap_location": _ap_location_view(row),
+        "recomputed_for": recomputed,
+    })
+
+
+@app.delete("/api/v1/position/ap-locations/{bssid}")
+def delete_ap_location(bssid: str, request: Request):
+    _principal, denied = _position_register_auth(request)
+    if denied is not None:
+        return denied
+    bssid = _normalize_bssid(bssid)
+    if bssid is None:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "invalid 'bssid' (expect AA:BB:CC:DD:EE:FF)"})
+    now = time.time()
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM ap_locations WHERE bssid=?",
+                           (bssid,)).fetchone()
+        if row is None:
+            return JSONResponse(status_code=404, content={
+                "code": "NOT_FOUND", "ok": False,
+                "error": f"unknown ap location: {bssid}"})
+        conn.execute("DELETE FROM ap_locations WHERE bssid=?", (bssid,))
+        # 注销后仍连着这个 AP 的设备立刻重算 → position 变 no_fix，不等 60s 周期。
+        recomputed = _recompute_position_for_bssid(conn, bssid, now)
+        conn.commit()
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"delete ap location failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "deleted": bssid,
+        "recomputed_for": recomputed,
+    })
+
+
+# ---------------------------------------------------------------------------
+# 第 14 周：离线与补传 —— 同步面接口
+#   POST   /api/v1/sync/report      板端同步报告（outbox 水位 / 链路自述 / 计数）
+#   GET    /api/v1/sync/status      同步总览（链路依据 + 队列 + 消息流水 + 注入 + 策略）
+#   GET    /api/v1/sync/policy      保留策略 与 控制有效期（分开列）
+#   POST   /api/v1/sync/inject      登记故障注入（真闸门 / 仅展示）
+#   DELETE /api/v1/sync/inject/{device_id}  立即清除该设备的注入
+#   GET    /api/v1/trace?q=…        按 msg_id / request_id / 行号跨表追溯
+#   GET    /api/v1/versions         各周能力版本汇总（验收留档用）
+# ---------------------------------------------------------------------------
+def _sync_operator_auth(request):
+    """同步面写操作（故障注入）的权限：与位置登记/采集权限同一套 Principal/Role。"""
+    principal = capture_svc.resolve_principal(request)
+    decision = capture_svc.authorize(principal, "sync.inject")
+    if decision.allowed:
+        return principal, None
+    return None, JSONResponse(
+        status_code=decision.status_code,
+        content={"code": ("FORBIDDEN" if decision.status_code == 403
+                          else "UNAUTHORIZED"),
+                 "ok": False, "error": decision.reason})
+
+
+def _sync_active_injection(conn, device_id, now):
+    """该设备当前生效的注入（至多一条；新注入会顶掉旧的，见 post_sync_inject）。"""
+    return conn.execute(
+        "SELECT * FROM link_injections WHERE device_id=? AND cleared_at IS NULL"
+        " AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC LIMIT 1",
+        (device_id, now)).fetchone()
+
+
+def _sync_injection_view(row, now=None):
+    """link_injections 行 → 对外结构（标明真闸门 / 仅展示，不混淆）。"""
+    now = time.time() if now is None else now
+    d = dict(row)
+    active = (d.get("cleared_at") is None
+              and (d.get("expires_at") is None or d["expires_at"] > now))
+    mode = d["mode"]
+    d["mode_cn"] = SYNC_INJECTION_MODE_CN.get(mode, mode)
+    is_gate = mode in SYNC_INJECTION_GATE_MODES
+    d["kind"] = "gate" if is_gate else "hint"
+    d["kind_cn"] = "真闸门（会拒绝板端请求）" if is_gate else "仅展示（不拦请求）"
+    d["affects_gate"] = bool(active and is_gate)
+    d["display_only"] = not is_gate
+    d["active"] = bool(active)
+    d["created_at_str"] = _fmt_time(d.get("created_at"))
+    d["expires_at_str"] = (_fmt_time(d["expires_at"])
+                           if d.get("expires_at") else None)
+    d["expires_in_s"] = (round(d["expires_at"] - now, 1)
+                         if active and d.get("expires_at") else None)
+    d["cleared_at_str"] = (_fmt_time(d["cleared_at"])
+                           if d.get("cleared_at") else None)
+    d["note"] = (SYNC_INJECTION_HINT_NOTE.get(mode)
+                 if not is_gate else
+                 "真闸门：命中期间板端请求会被真实拒绝"
+                 "（503/429 + X-Injected-Fault 响应头，响应体 source=injected）")
+    return d
+
+
+def _sync_gate(device_id):
+    """故障注入闸门：命中 offline/reject503/rate429 时返回要直接回给板端的响应。
+
+    仅展示类注入（queue_full_hint / switching_notice）不会走到拒绝分支。
+    这个函数直连 SQLite，在同步处理器里请走 run_in_threadpool。
+    """
+    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return None
+    now = time.time()
+    try:
+        conn = _connect()
+    except sqlite3.Error:
+        return None
+    try:
+        active = _sync_active_injection(conn, device_id, now)
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if active is None or active["mode"] not in SYNC_INJECTION_GATE_MODES:
+        return None
+    mode = active["mode"]
+    status = 429 if mode == "rate429" else 503
+    code = {"offline": "INJECTED_OFFLINE",
+            "reject503": "INJECTED_503",
+            "rate429": "INJECTED_429"}[mode]
+    headers = {"X-Injected-Fault": mode}
+    if mode == "rate429":
+        headers["Retry-After"] = "5"
+    return JSONResponse(
+        status_code=status,
+        headers=headers,
+        content={
+            "code": code,
+            "ok": False,
+            "source": "injected",
+            "injected": mode,
+            "injected_cn": SYNC_INJECTION_MODE_CN[mode],
+            "error": (f"故障注入进行中（{SYNC_INJECTION_MODE_CN[mode]}），"
+                      "本次请求被模拟拒绝；清除注入后重发同一 msg_id 即可补传"),
+            "retry_after_s": 5 if mode == "rate429" else None,
+        },
+    )
+
+
+def _sync_report_view(row):
+    """sync_reports 行 → 对外结构（附中文事件名、补传元数据）。"""
+    d = dict(row)
+    meta = _backfill_meta(d.get("ts_ms"), d.get("received_at"))
+    d["event_cn"] = SYNC_REPORT_EVENT_CN.get(d["event"], d["event"])
+    d["link_state_cn"] = ({"online": "在线", "offline": "离线"}.get(d["link_state"])
+                          if d.get("link_state") else None)
+    d["received_at_str"] = meta["received_at_str"]
+    d["ts_ms_str"] = _fmt_epoch_ms(d["ts_ms"]) if d.get("ts_ms") else None
+    d["ts_basis"] = meta["time_basis"]
+    d["backfill_s"] = meta["backfill_s"]
+    d["backfilled"] = meta["backfilled"]
+    d["oldest_str"] = (_fmt_epoch_ms(d["oldest_ts_ms"])
+                       if d.get("oldest_ts_ms") else None)
+    d["newest_str"] = (_fmt_epoch_ms(d["newest_ts_ms"])
+                       if d.get("newest_ts_ms") else None)
+    sp = d.get("spool_available")
+    d["spool_available"] = None if sp is None else bool(sp)
+    d["spool_available_cn"] = (None if d.get("spool_available") is None else
+                               ("可用" if d.get("spool_available") else
+                                "不可用（未挂载存储，断网时无法暂存）"))
+    return d
+
+
+def _sync_policy():
+    """同步/保留策略总览：原始数据保留期 与 控制指令有效期 分开列，不混为一谈。"""
+    photos = photo_retention_policy()
+    return {
+        "version": SYNC_POLICY_VERSION,
+        "backfill_flag_s": BACKFILL_FLAG_S,
+        "clock_skew_tol_s": CLOCK_SKEW_TOL_S,
+        "epoch_sane_ms": EPOCH_SANE_MS,
+        "online_window_s": SYNC_ONLINE_WINDOW_S,
+        "backfill_note": (
+            "板端时钟可信且不超前时，按原观测时间 ts_ms 解释；接收时间与原观测时间"
+            f"相差超过 {BACKFILL_FLAG_S:g} s 标为「补传」。未对时或时钟明显超前时"
+            "退回服务端接收时刻，并把时间依据写明（不猜）。"),
+        "raw_retention": [
+            {"kind": "uploads", "label": "采样批次与样本", "retention_s": None,
+             "retention_cn": "不自动清理（人工归档）",
+             "note": "交付主数据，无自动删除策略"},
+            {"kind": "photos", "label": "照片（字节 + 元数据）", "retention_s": None,
+             "retention_days": photos["retention_days"],
+             "retention_cn": (f"默认 {PHOTO_RETENTION_DAYS:g} 天后失效；每设备至少保留"
+                              f"最近 {PHOTO_RETENTION_MIN_KEEP} 张，硬上限"
+                              f" {PHOTO_MAX_AGE_DAYS:g} 天"),
+             "note": "失效 = 删 JPEG 字节，元数据与 sha256 留墓碑"},
+            {"kind": "observations", "label": "板端观测", "retention_s": OBS_RETENTION_S,
+             "retention_cn": f"{OBS_RETENTION_S / 3600:g} 小时",
+             "note": "写入时惰性清理"},
+            {"kind": "context_conflicts", "label": "上下文冲突样例",
+             "retention_s": CONTEXT_CONFLICT_RETENTION_S,
+             "retention_cn": f"{CONTEXT_CONFLICT_RETENTION_S / 86400:g} 天",
+             "note": "按设备清理"},
+            {"kind": "voice_notes", "label": "语音留言", "retention_s": None,
+             "retention_cn": "不自动清理（人工归档）", "note": "音频与元数据未设自动清理"},
+            {"kind": "sync_reports", "label": "同步报告",
+             "retention_s": SYNC_REPORT_RETENTION_S,
+             "retention_cn": (f"{SYNC_REPORT_RETENTION_S / 86400:g} 天"
+                              f"（每设备最多 {SYNC_REPORT_MAX_ROWS} 条）"),
+             "note": "运行日志，滚动清理"},
+        ],
+        "control_ttl": {
+            "task_default_timeout_s": TASK_DEFAULT_TIMEOUT_S,
+            "task_timeout_range_s": [TASK_MIN_TIMEOUT_S, TASK_MAX_TIMEOUT_S],
+            "event_default_ttl_s": EVENT_DEFAULT_TTL_S,
+            "note": ("任务/事件的有效期回答「这条控制指令还能不能执行」：过期任务判"
+                     " timeout、过期事件判 expired。它与原始数据保留期是两件事，"
+                     "不能混成一个「过期时间」。"),
+        },
+        "link_injection": {
+            "gate_modes": list(SYNC_INJECTION_GATE_MODES),
+            "hint_modes": list(SYNC_INJECTION_HINT_MODES),
+            "mode_cn": dict(SYNC_INJECTION_MODE_CN),
+            "hint_note": dict(SYNC_INJECTION_HINT_NOTE),
+            "default_duration_s": SYNC_INJECTION_DEFAULT_DURATION_S,
+            "max_duration_s": SYNC_INJECTION_MAX_DURATION_S,
+            "note": ("offline/reject503/rate429 是真闸门：命中期间真拒绝板端请求"
+                     "（503/429 + X-Injected-Fault 头）；queue_full_hint/switching_notice "
+                     "只登记给页面展示、不拦请求。本设备没有 4G 模块，切换提示不冒充真实切换。"),
+        },
+    }
+
+
+def _sync_msg_item(kind, ref, msg_id, request_id, detail, meta):
+    """同步流水的一条消息：原观测时间、接收时间、补传延迟与状态都在。"""
+    return {
+        "kind": kind,
+        "kind_cn": SYNC_MESSAGE_KIND_CN.get(kind, kind),
+        "ref": f"{kind}#{ref}",
+        "id": ref,
+        "msg_id": msg_id,
+        "request_id": request_id,
+        "detail": detail,
+        "state": "backfilled" if meta["backfilled"] else "received",
+        "state_cn": "补传" if meta["backfilled"] else "实时",
+        **meta,
+    }
+
+
+def _sync_messages(conn, device_id, limit):
+    """「服务端到底收到了什么、什么时候收到的、原本是什么时候的」—— 消息流水。
+
+    五类入库消息合在一起按接收时间倒序取最近 limit 条：
+    uploads / photos / observations / events / voice_notes。
+    每条都带补传元数据（origin_at / received_at / backfill_s / backfilled）。
+    """
+    picked = []
+    rows = conn.execute(
+        "SELECT id, request_id, msg_id, source, ts_ms, received_at, sample_count,"
+        " late_for_task FROM uploads WHERE device_id=?"
+        " ORDER BY received_at DESC, id DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        picked.append(_sync_msg_item(
+            "upload", r["id"], r["msg_id"], r["request_id"],
+            f"{r['source']} × {r['sample_count']} 点",
+            _backfill_meta(r["ts_ms"], r["received_at"],
+                           late_for_task=bool(r["late_for_task"]))))
+    rows = conn.execute(
+        "SELECT id, request_id, msg_id, origin, ts_ms, received_at, bytes, purged_at,"
+        " late_for_task FROM photos WHERE device_id=?"
+        " ORDER BY received_at DESC, id DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        detail = f"{r['bytes']} B" + ("（已过期，字节已清理）" if r["purged_at"] else "")
+        picked.append(_sync_msg_item(
+            "photo", r["id"], r["msg_id"], r["request_id"], detail,
+            _backfill_meta(r["ts_ms"], r["received_at"],
+                           late_for_task=bool(r["late_for_task"]))))
+    rows = conn.execute(
+        "SELECT id, msg_id, source, outcome, ok, ts_ms, received_at"
+        " FROM observations WHERE device_id=?"
+        " ORDER BY received_at DESC, id DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        oc = r["outcome"] or ("ok" if r["ok"] else "fail")
+        picked.append(_sync_msg_item(
+            "observation", r["id"], r["msg_id"], None,
+            f"{r['source']} · {oc}",
+            _backfill_meta(r["ts_ms"], r["received_at"])))
+    rows = conn.execute(
+        "SELECT request_id, kind, status, device_ts_ms, created_at FROM events"
+        " WHERE device_id=? ORDER BY created_at DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        picked.append(_sync_msg_item(
+            "event", r["request_id"], None, r["request_id"],
+            f"{r['kind']} · {r['status']}",
+            _backfill_meta(r["device_ts_ms"], r["created_at"],
+                           late_for_task=_event_late_flag(r["device_ts_ms"],
+                                                          r["created_at"]))))
+    rows = conn.execute(
+        "SELECT id, request_id, msg_id, duration_ms, status, ts_ms, received_at"
+        " FROM voice_notes WHERE device_id=?"
+        " ORDER BY COALESCE(received_at, created_at) DESC, id DESC LIMIT ?",
+        (device_id, limit)).fetchall()
+    for r in rows:
+        picked.append(_sync_msg_item(
+            "voice", r["id"], r["msg_id"], r["request_id"],
+            f"{r['duration_ms']} ms · {r['status']}",
+            _backfill_meta(r["ts_ms"],
+                           r["received_at"] if r["received_at"] is not None
+                           else r["created_at"])))
+    picked.sort(key=lambda m: (m["received_at"] or 0, str(m["ref"])), reverse=True)
+    return picked[:limit]
+
+
+def _sync_link_view(conn, device_id, now, active_inj):
+    """在线/离线判断 + 依据。三种依据绝不混用：injected / device_reported / server_observed。"""
+    window = SYNC_ONLINE_WINDOW_S
+    last_seen, last_table = None, None
+    for table, col in (("uploads", "received_at"), ("photos", "received_at"),
+                       ("observations", "received_at"),
+                       ("voice_notes", "COALESCE(received_at, created_at)"),
+                       ("sync_reports", "received_at")):
+        row = conn.execute(
+            f"SELECT MAX({col}) AS t FROM {table} WHERE device_id=?",
+            (device_id,)).fetchone()
+        if row is not None and row["t"] is not None:
+            if last_seen is None or row["t"] > last_seen:
+                last_seen, last_table = row["t"], table
+    base = {
+        "last_evidence_at": last_seen,
+        "last_evidence_at_str": _fmt_time(last_seen) if last_seen else None,
+        "last_evidence_table": last_table,
+        "last_evidence_age_s": round(now - last_seen, 1) if last_seen else None,
+        "window_s": window,
+        "injected": False,
+        "injected_mode": None,
+    }
+    # 1) 真闸门注入优先：模拟断网时，服务端这侧就是「拒绝服务」
+    if active_inj is not None and active_inj["mode"] in SYNC_INJECTION_GATE_MODES:
+        mode = active_inj["mode"]
+        return {**base,
+                "state": "offline", "state_cn": "离线（注入）",
+                "source": "injected", "source_cn": "故障注入模拟",
+                "injected": True, "injected_mode": mode,
+                "basis": (f"故障注入 {mode}（{SYNC_INJECTION_MODE_CN[mode]}）期间"
+                          "板端请求被模拟拒绝 —— 这是注入出来的离线，不是现场观测")}
+    # 2) 板端同步报告自述（窗口内有效）
+    link_report = conn.execute(
+        "SELECT * FROM sync_reports WHERE device_id=? AND link_state IS NOT NULL"
+        " ORDER BY id DESC LIMIT 1", (device_id,)).fetchone()
+    if link_report is not None and 0 <= (now - link_report["received_at"]) <= window:
+        state = link_report["link_state"]
+        return {**base,
+                "state": state,
+                "state_cn": "在线（板端自述）" if state == "online" else "离线（板端自述）",
+                "source": "device_reported", "source_cn": "板端同步报告",
+                "basis": (f"板端同步报告 #{link_report['id']}"
+                          f"（{_fmt_time(link_report['received_at'])}）自述"
+                          f" {state}；{window:g} s 内有效")}
+    # 3) 服务端最近确实收到过该设备的证据
+    if last_seen is not None and 0 <= (now - last_seen) <= window:
+        return {**base,
+                "state": "online", "state_cn": "在线（服务端观测）",
+                "source": "server_observed", "source_cn": "服务端收到数据",
+                "basis": (f"{round(now - last_seen, 1):g} s 前刚收到 {last_table}"
+                          f" 的证据（窗口 {window:g} s）")}
+    # 4) 没有任何依据：不把「没消息」当在线
+    return {**base,
+            "state": "unknown", "state_cn": "未知",
+            "source": "none", "source_cn": "无依据",
+            "basis": (f"最近 {window:g} s 内既没收到设备数据，也没有板端同步报告 ——"
+                      "「没有消息」不能当作在线")}
+
+
+def _sync_outbox_view(report):
+    """板端队列水位（来自最近一条同步报告）。没有报告 ≠ 队列为空。"""
+    if report is None:
+        return {
+            "reported": False, "report_id": None, "event": None, "event_cn": None,
+            "pending": None, "flushed": None, "dropped": None, "rejected": None,
+            "queue_limit": None, "bytes_used": None,
+            "oldest_ts_ms": None, "newest_ts_ms": None,
+            "oldest_str": None, "newest_str": None,
+            "spool_available": None, "fw_version": None, "fw_build": None,
+            "reported_at": None, "reported_at_str": None,
+            "note": "板端尚未上报同步状态（固件未升级或尚未联网）；未知不等于 0",
+        }
+    r = _sync_report_view(report)
+    note = "板端自报的队列水位；dropped/rejected 是板端计数，服务端无法独立复核"
+    if r.get("spool_available") is False:
+        note += "；板端自报待发队列不可用（未挂载存储），断网期间消息无法暂存"
+    return {
+        "reported": True,
+        "report_id": r["id"], "event": r["event"], "event_cn": r["event_cn"],
+        "pending": r["pending"], "flushed": r["flushed"],
+        "dropped": r["dropped"], "rejected": r["rejected"],
+        "queue_limit": r["queue_limit"], "bytes_used": r["bytes_used"],
+        "oldest_ts_ms": r["oldest_ts_ms"], "newest_ts_ms": r["newest_ts_ms"],
+        "oldest_str": r["oldest_str"], "newest_str": r["newest_str"],
+        "spool_available": r.get("spool_available"),
+        "spool_available_cn": r.get("spool_available_cn"),
+        "fw_version": r.get("fw_version"), "fw_build": r.get("fw_build"),
+        "detail": r.get("detail"),
+        "reported_at": r["received_at"], "reported_at_str": r["received_at_str"],
+        "note": note,
+    }
+
+
+@app.post("/api/v1/sync/report")
+async def post_sync_report(request: Request):
+    """板端同步报告（outbox 水位 / 链路自述 / 计数）；带 msg_id 时幂等。"""
+    if not _device_auth_ok(request):
+        return _unauthorized()
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    ok, result = validate_sync_report(payload)
+    if not ok:
+        return JSONResponse(status_code=400,
+                            content={"code": "INVALID", "ok": False, "error": result})
+    gate = await run_in_threadpool(_sync_gate, result["device_id"])
+    if gate is not None:
+        return gate
+
+    now = time.time()
+    msg_id = result.get("msg_id")
+    conn = _connect()
+    try:
+        if msg_id:
+            existing = conn.execute(
+                "SELECT * FROM sync_reports WHERE device_id=? AND msg_id=?",
+                (result["device_id"], msg_id)).fetchone()
+            if existing is not None:
+                return JSONResponse(status_code=200, content={
+                    "code": "OK", "ok": True, "idempotent": True,
+                    "report": _sync_report_view(existing)})
+        cur = conn.execute(
+            "INSERT INTO sync_reports (device_id, event, link_state, pending, flushed,"
+            " dropped, rejected, queue_limit, bytes_used, oldest_ts_ms, newest_ts_ms,"
+            " detail, ts_ms, msg_id, source, received_at, spool_available,"
+            " fw_version, fw_build)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (result["device_id"], result["event"], result["link_state"],
+             result["pending"], result["flushed"], result["dropped"],
+             result["rejected"], result["queue_limit"], result["bytes_used"],
+             result["oldest_ts_ms"], result["newest_ts_ms"], result["detail"],
+             result["ts_ms"], msg_id, "device", now, result["spool_available"],
+             result["fw_version"], result["fw_build"]))
+        if SYNC_REPORT_RETENTION_S > 0:
+            conn.execute(
+                "DELETE FROM sync_reports WHERE device_id=? AND received_at<?",
+                (result["device_id"], now - SYNC_REPORT_RETENTION_S))
+        conn.execute(
+            "DELETE FROM sync_reports WHERE device_id=? AND id NOT IN ("
+            " SELECT id FROM sync_reports WHERE device_id=?"
+            " ORDER BY id DESC LIMIT ?)",
+            (result["device_id"], result["device_id"], SYNC_REPORT_MAX_ROWS))
+        conn.commit()
+        row = conn.execute("SELECT * FROM sync_reports WHERE id=?",
+                           (cur.lastrowid,)).fetchone()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        if msg_id:
+            existing = conn.execute(
+                "SELECT * FROM sync_reports WHERE device_id=? AND msg_id=?",
+                (result["device_id"], msg_id)).fetchone()
+            if existing is not None:
+                return JSONResponse(status_code=200, content={
+                    "code": "OK", "ok": True, "idempotent": True,
+                    "report": _sync_report_view(existing)})
+        return JSONResponse(status_code=409, content={
+            "code": "CONFLICT", "ok": False, "error": "duplicate sync report"})
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"store sync report failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=201, content={
+        "code": "OK", "ok": True, "idempotent": False,
+        "report": _sync_report_view(row)})
+
+
+@app.get("/api/v1/sync/status")
+def get_sync_status(request: Request):
+    """离线与补传总览：?device_id=…（必填）&limit=…（消息流水条数 1-100，默认 20）。"""
+    device_id = (request.query_params.get("device_id") or "").strip()
+    if not device_id:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing 'device_id'"})
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    raw_limit = request.query_params.get("limit")
+    if raw_limit in (None, ""):
+        limit = SYNC_DEFAULT_LIMIT
+    else:
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False, "error": "invalid 'limit'"})
+        if limit < 1 or limit > SYNC_MAX_LIMIT:
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False,
+                "error": f"invalid 'limit' (expect 1-{SYNC_MAX_LIMIT})"})
+
+    now = time.time()
+    conn = _connect()
+    try:
+        active = _sync_active_injection(conn, device_id, now)
+        latest = conn.execute(
+            "SELECT * FROM sync_reports WHERE device_id=? ORDER BY id DESC LIMIT 1",
+            (device_id,)).fetchone()
+        link = _sync_link_view(conn, device_id, now, active)
+        outbox = _sync_outbox_view(latest)
+        messages = _sync_messages(conn, device_id, limit)
+        injections = [
+            _sync_injection_view(r, now) for r in conn.execute(
+                "SELECT * FROM link_injections WHERE device_id=?"
+                " ORDER BY id DESC LIMIT 10", (device_id,)).fetchall()]
+    except sqlite3.Error as e:
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False, "error": f"sync status failed: {e}"})
+    finally:
+        conn.close()
+
+    notices = []
+    if active is not None and active["mode"] in SYNC_INJECTION_HINT_MODES:
+        notices.append({
+            "mode": active["mode"],
+            "label": SYNC_INJECTION_MODE_CN[active["mode"]],
+            "note": SYNC_INJECTION_HINT_NOTE[active["mode"]],
+            "source": "injected",
+            "display_only": True,
+            "affects_gate": False,
+            "expires_at": active["expires_at"],
+            "expires_at_str": (_fmt_time(active["expires_at"])
+                               if active["expires_at"] else None),
+            "expires_in_s": (round(active["expires_at"] - now, 1)
+                             if active["expires_at"] else None),
+        })
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True,
+        "device_id": device_id,
+        "generated_at": now,
+        "generated_at_str": _fmt_time(now),
+        "link": link,
+        "injection": (_sync_injection_view(active, now)
+                      if active is not None else None),
+        "injections": injections,
+        "notices": notices,
+        "outbox": outbox,
+        "report": _sync_report_view(latest) if latest is not None else None,
+        "messages": messages,
+        "policy": _sync_policy(),
+    })
+
+
+@app.get("/api/v1/sync/policy")
+def get_sync_policy():
+    """原始数据保留期 与 控制指令有效期（/sync/status 里也带同一份）。"""
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "policy": _sync_policy()})
+
+
+@app.post("/api/v1/sync/inject")
+async def post_sync_inject(request: Request):
+    """登记链路故障注入（operator+）。真闸门会真的拒绝板端请求；仅展示类不会。
+
+    body: {device_id, mode, duration_s?=120, reason?}
+    同一设备同时只保留一条生效注入（新注入顶掉旧的，旧行记 clear_reason=superseded）。
+    """
+    principal, denied = _sync_operator_auth(request)
+    if denied is not None:
+        return denied
+    payload, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "payload must be a JSON object"})
+
+    device_id = payload.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing or empty 'device_id'"})
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+
+    mode = payload.get("mode")
+    if not isinstance(mode, str) or mode.strip() not in SYNC_INJECTION_MODES:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": f"invalid 'mode' (expect one of {'/'.join(SYNC_INJECTION_MODES)})"})
+    mode = mode.strip()
+
+    raw_dur = payload.get("duration_s")
+    if raw_dur in (None, ""):
+        duration_s = SYNC_INJECTION_DEFAULT_DURATION_S
+    else:
+        if isinstance(raw_dur, bool):
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False, "error": "invalid 'duration_s'"})
+        try:
+            duration_s = float(raw_dur)
+        except (TypeError, ValueError):
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False, "error": "invalid 'duration_s'"})
+        if duration_s < 1 or duration_s > SYNC_INJECTION_MAX_DURATION_S:
+            return JSONResponse(status_code=400, content={
+                "code": "INVALID", "ok": False,
+                "error": (f"invalid 'duration_s' (expect 1-"
+                          f"{SYNC_INJECTION_MAX_DURATION_S:g} seconds)")})
+
+    reason = payload.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "'reason' must be a string"})
+    reason = (reason or "").strip()[:200] or None
+
+    now = time.time()
+    expires_at = now + duration_s
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE link_injections SET cleared_at=?, clear_reason='superseded'"
+            " WHERE device_id=? AND cleared_at IS NULL"
+            " AND (expires_at IS NULL OR expires_at > ?)",
+            (now, device_id, now))
+        cur = conn.execute(
+            "INSERT INTO link_injections (device_id, mode, reason, duration_s,"
+            " expires_at, created_by, created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (device_id, mode, reason, duration_s, expires_at,
+             principal.actor, now))
+        conn.commit()
+        row = conn.execute("SELECT * FROM link_injections WHERE id=?",
+                           (cur.lastrowid,)).fetchone()
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"create injection failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=201, content={
+        "code": "OK", "ok": True,
+        "injection": _sync_injection_view(row, now),
+        "affects_gate": row["mode"] in SYNC_INJECTION_GATE_MODES,
+    })
+
+
+@app.delete("/api/v1/sync/inject/{device_id}")
+def delete_sync_inject(device_id: str, request: Request):
+    """立即清除该设备当前生效的注入（幂等：没有生效注入时 cleared=0）。"""
+    _principal, denied = _sync_operator_auth(request)
+    if denied is not None:
+        return denied
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    now = time.time()
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE link_injections SET cleared_at=?, clear_reason='manual'"
+            " WHERE device_id=? AND cleared_at IS NULL"
+            " AND (expires_at IS NULL OR expires_at > ?)",
+            (now, device_id, now))
+        conn.commit()
+        cleared = cur.rowcount
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"clear injection failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id,
+        "cleared": cleared, "cleared_at": now, "cleared_at_str": _fmt_time(now)})
+
+
+# /trace 的跨表追溯表：每张表按哪些列匹配 q（text=字符串相等，int=数字相等）。
+_TRACE_COLUMNS = (
+    ("uploads", (("msg_id", "text"), ("request_id", "text"), ("id", "int"))),
+    ("photos", (("msg_id", "text"), ("request_id", "text"), ("id", "int"))),
+    ("observations", (("msg_id", "text"), ("id", "int"))),
+    ("events", (("request_id", "text"),)),
+    ("voice_notes", (("msg_id", "text"), ("request_id", "text"), ("id", "int"))),
+    ("tasks", (("request_id", "text"), ("upload_id", "int"))),
+    ("task_receipts", (("request_id", "text"), ("id", "int"))),
+    ("sync_reports", (("msg_id", "text"), ("id", "int"))),
+    ("vision_results", (("photo_id", "int"),)),
+)
+_TRACE_TIME_FIELDS = {
+    "uploads": ("received_at", "ts_ms"),
+    "photos": ("received_at", "ts_ms"),
+    "observations": ("received_at", "ts_ms"),
+    "events": ("created_at", "device_ts_ms"),
+    "voice_notes": ("received_at", "ts_ms"),
+    "tasks": ("created_at", None),
+    "task_receipts": ("received_at", None),
+    "sync_reports": ("received_at", "ts_ms"),
+    "vision_results": ("created_at", None),
+}
+
+
+@app.get("/api/v1/trace")
+def trace_lookup(request: Request):
+    """按 msg_id / request_id / 行号跨表追溯一条消息的前后经过（验收排障用）。"""
+    q = (request.query_params.get("q") or "").strip()
+    if not q:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "missing 'q'"})
+    if len(q) > 64:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "'q' too long (max 64)"})
+    is_num = q.isdigit() and len(q) <= 18
+    conn = _connect()
+    try:
+        matches = []
+        for table, cols in _TRACE_COLUMNS:
+            clauses, args = [], []
+            for col, typ in cols:
+                if typ == "int":
+                    if not is_num:
+                        continue
+                    clauses.append(f"{col}=?")
+                    args.append(int(q))
+                else:
+                    clauses.append(f"{col}=?")
+                    args.append(q)
+            if not clauses:
+                continue
+            rows = conn.execute(
+                f"SELECT * FROM {table} WHERE " + " OR ".join(clauses)
+                + " LIMIT 10", args).fetchall()
+            rcol, tcol = _TRACE_TIME_FIELDS[table]
+            for r in rows:
+                d = dict(r)
+                d["_table"] = table
+                if d.get(rcol) is not None:
+                    d[rcol + "_str"] = _fmt_time(d[rcol])
+                if tcol and d.get(tcol) is not None:
+                    d[tcol + "_str"] = _fmt_epoch_ms(d[tcol])
+                matches.append(d)
+    except sqlite3.Error as e:
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False, "error": f"trace failed: {e}"})
+    finally:
+        conn.close()
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "q": q, "count": len(matches),
+        "matches": matches})
+
+
+_FILE_HASH_CACHE = {}
+
+
+def _file_sha256(path):
+    """文件 SHA-256（带 mtime/size 缓存）；不存在返回 None，不抛异常。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_mtime_ns, st.st_size)
+    cached = _FILE_HASH_CACHE.get(path)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    digest = h.hexdigest()
+    _FILE_HASH_CACHE[path] = (key, digest)
+    return digest
+
+
+def _asset_info(path, label=None):
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = None
+    return {
+        "path": label or os.path.relpath(path, _BASE_DIR).replace("\\", "/"),
+        "exists": size is not None,
+        "bytes": size,
+        "sha256": _file_sha256(path),
+    }
+
+
+def _versions_payload(firmware=None):
+    """各周能力版本汇总：验收时一眼看到「这份服务端带了哪些口径」。"""
+    vision_dir = os.path.join(_BASE_DIR, "models", "vision")
+    model_files = [
+        _asset_info(os.path.join(vision_dir, "vision-mnv3-v1.2.0.ts.pt"),
+                    "models/vision/vision-mnv3-v1.2.0.ts.pt"),
+        _asset_info(os.path.join(vision_dir, "labels.json"),
+                    "models/vision/labels.json"),
+    ]
+    page_assets = [
+        _asset_info(os.path.join(_BASE_DIR, "static", "index.html"),
+                    "static/index.html"),
+        _asset_info(os.path.join(_BASE_DIR, "static", "app.js"),
+                    "static/app.js"),
+    ]
+    return {
+        "generated_at": time.time(),
+        "generated_at_str": _fmt_time(time.time()),
+        "server_version": SERVER_VERSION,
+        "firmware_expected_version": FW_EXPECTED_VERSION,
+        "firmware": firmware,
+        "rule_versions": {
+            "context": CONTEXT_RULE_VERSION,
+            "sync_policy": SYNC_POLICY_VERSION,
+            "reminders_actions": list(REMINDER_ACTIONS),
+        },
+        "model": {
+            "name": "vision-mnv3-v1.2.0",
+            "files": model_files,
+        },
+        "page_assets": page_assets,
+        "features": [
+            {"id": "multi_source", "name": "多源五态与原观测时间", "since": "week10",
+             "detail": {"sources": list(SOURCE_ORDER), "states": list(SOURCE_STATES),
+                        "stale_after_s": {k: v["stale_after_s"]
+                                          for k, v in SOURCE_SPECS.items()},
+                        "clock_skew_tol_s": CLOCK_SKEW_TOL_S}},
+            {"id": "context", "name": "三层交互上下文", "since": "week11",
+             "detail": {"rule_version": CONTEXT_RULE_VERSION}},
+            {"id": "reminders", "name": "主动提醒与用户纠错", "since": "week12",
+             "detail": {"actions": list(REMINDER_ACTIONS),
+                        "quiet_s": REMINDER_QUIET_S}},
+            {"id": "runtime_catalog", "name": "运行位置与能力清单", "since": "week13",
+             "detail": {"runtime_location": "near_edge_host_pc",
+                        "target_device_inference": False}},
+            {"id": "offline_sync", "name": "离线与补传", "since": "week14",
+             "detail": {"policy_version": SYNC_POLICY_VERSION,
+                        "backfill_flag_s": BACKFILL_FLAG_S,
+                        "msg_id_tables": ["uploads", "photos", "observations",
+                                          "voice_notes", "sync_reports"],
+                        "injection_modes": list(SYNC_INJECTION_MODES)}},
+            {"id": "task_faults", "name": "重复、迟到、过期任务处理", "since": "week15",
+             "detail": {"task_terminal_states": list(TASK_TERMINAL_STATES),
+                        "cancel_endpoint": "POST /api/v1/tasks/{request_id}/cancel",
+                        "late_upload": "stored as history with late_for_task=1",
+                        "late_applied": "accepted only if trusted applied_at_ms <= expires_at",
+                        "receipt_audit_table": "task_receipts"}},
+        ],
+    }
+
+
+@app.get("/api/v1/versions")
+def get_versions():
+    """各周能力版本汇总（验收留档用）：含固件最近自报版本与模型/页面资源校验和。"""
+    firmware = None
+    try:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT device_id, fw_version, fw_build, received_at"
+                " FROM sync_reports WHERE fw_version IS NOT NULL"
+                " ORDER BY id DESC LIMIT 1").fetchone()
+            if row is not None:
+                firmware = {
+                    "device_id": row["device_id"],
+                    "fw_version": row["fw_version"],
+                    "fw_build": row["fw_build"],
+                    "reported_at": row["received_at"],
+                    "reported_at_str": _fmt_time(row["received_at"]),
+                }
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        firmware = None
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, **_versions_payload(firmware)})
+
+
+# ---------------------------------------------------------------------------
 # 第 11 周：三层上下文组装。规则口径见文件头 CONTEXT_RULES / CONTEXT_CONFLICT_CN。
 # 全部只读派生，唯一的写动作是把检出的冲突留档（_record_context_conflicts）。
 # ---------------------------------------------------------------------------
+def _vision_inference_text(row):
+    """vision_results 行 → 一句明确标注「模型推断、不是观测」的证据文本（R9）。"""
+    mv = row["model_version"] or row["model_name"] or "未知模型"
+    if row["error"]:
+        return (f"模型推断失败（{row['error']}）；这是模型推断、不是观测事实；"
+                f"画面遮挡/不可用不解释为危险；模型版本 {mv}")
+    label = _vision_label_text(row["label"])
+    pct = int(round((row["score"] or 0) * 100))
+    return (f"模型推断：{label}（{pct}%，决策 {row['decision'] or '—'}）；"
+            f"这是模型推断、不是观测事实；画面遮挡/不可用不解释为危险；"
+            f"模型版本 {mv}")
+
+
 def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
-                  device_ts_ms=None):
-    """一条原始观测。板端时刻只在可信时才当 epoch 展示（R3）。"""
+                  device_ts_ms=None, outcome=None, origin=None,
+                  evidence_type="observation", late_for_task=False):
+    """一条原始观测。板端时刻只在可信时才当 epoch 展示（R3）。
+
+    outcome 与 ok 并存：ok 只有真假，分不出「失败」和「无解」。L1 是证据层，
+    它必须保留这个区别，否则上层再怎么判都还原不出「网络在线但位置未更新」。
+    origin 同理：`observations#12(device)` 与 `(server_derived)` 是两种证据，
+    混在一起会让「凭什么说它在这」变成系统自证。
+    evidence_type 区分「观测」与「模型推断」（R9）：模型推断只作参考，
+    不改源状态、不替代观测。
+    """
     usable = device_ts_ms is not None and device_ts_ms >= EPOCH_SANE_MS
-    age = round(now - received_at, 3) if received_at is not None else None
+    observed_at, time_basis = _observation_clock(device_ts_ms, received_at)
+    bf = _backfill_meta(device_ts_ms, received_at, late_for_task=late_for_task)
+    age = (round(now - observed_at, 3)
+           if observed_at is not None else None)
+    is_infer = evidence_type == "model_inference"
     return {
         "evidence_id": f"{table}#{ref}",
         "layer": CONTEXT_LAYER_RAW,
@@ -6094,17 +8306,34 @@ def _ctx_raw_item(source, table, ref, ok, text, received_at, now, window_s,
         "table": table,
         "ref": str(ref),
         "ok": bool(ok),
+        "outcome": outcome or ("ok" if ok else "fail"),
+        "origin": origin or "device",
+        "evidence_type": evidence_type,
+        "evidence_type_cn": "模型推断" if is_infer else "观测",
+        "is_model_inference": is_infer,
         "text": text,
         "device_ts_ms": device_ts_ms,
         "device_ts_usable": usable,
         "device_ts_str": _fmt_epoch_ms(device_ts_ms) if usable else None,
+        # 观测时刻：板端时刻可信时按原观测时间（补传回看当时），否则按接收时刻。
+        "observed_at": observed_at,
+        "observed_at_str": _fmt_time(observed_at),
+        "time_basis": time_basis,
+        "time_basis_cn": ("按原观测时间" if time_basis == "device"
+                          else "按服务端接收时刻"),
         "received_at": received_at,
         "received_at_str": _fmt_time(received_at),
+        # 第 14/15 周：统一补传元数据（原观测时间 / 补传延迟 / 是否补传 / 是否迟到）。
+        "origin_at": bf["origin_at"],
+        "origin_at_str": bf["origin_at_str"],
+        "backfill_s": bf["backfill_s"],
+        "backfilled": bf["backfilled"],
+        "late_for_task": bf["late_for_task"],
         "age_s": age,
         "age_text": _fmt_age(age),
         "window_s": window_s,
         "within_window": bool(age is not None and age <= window_s),
-        "rule_id": "R3",
+        "rule_id": "R9" if is_infer else "R3",
         "rule_version": CONTEXT_RULE_VERSION,
     }
 
@@ -6119,26 +8348,45 @@ def _ctx_raw_evidence(conn, device_id, now):
     def win(src):
         return SOURCE_SPECS[src]["stale_after_s"]
 
+    # 补传数据按原观测时间解释（R3）：按有效观测时刻取最新，补传旧批次不冒充最新。
     r = conn.execute(
-        "SELECT id, ts_ms, received_at, sample_count, trigger FROM uploads"
-        " WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
+        "SELECT id, ts_ms, received_at, sample_count, trigger, late_for_task FROM uploads"
+        f" WHERE device_id=? ORDER BY {_obs_time_sql()} DESC, id DESC LIMIT 1",
         (device_id,)).fetchone()
     if r is not None:
         how = "按需采集" if r["trigger"] == "manual" else "周期上报"
         out.append(_ctx_raw_item(
             "imu", "uploads", r["id"], True,
             f"第 {r['id']} 批 {r['sample_count']} 点（{how}）",
-            r["received_at"], now, win("imu"), r["ts_ms"]))
+            r["received_at"], now, win("imu"), r["ts_ms"],
+            late_for_task=bool(r["late_for_task"])))
 
     p = conn.execute(
-        "SELECT id, ts_ms, received_at, width, height FROM photos"
+        "SELECT id, ts_ms, received_at, width, height, late_for_task FROM photos"
         " WHERE device_id=? AND purged_at IS NULL"
-        " ORDER BY received_at DESC LIMIT 1", (device_id,)).fetchone()
+        f" ORDER BY {_obs_time_sql()} DESC, id DESC LIMIT 1",
+        (device_id,)).fetchone()
     if p is not None:
         out.append(_ctx_raw_item(
             "camera", "photos", p["id"], True,
             f"照片 #{p['id']}（{p['width']}×{p['height']}）",
-            p["received_at"], now, win("camera"), p["ts_ms"]))
+            p["received_at"], now, win("camera"), p["ts_ms"],
+            late_for_task=bool(p["late_for_task"])))
+
+    # 模型推断单列（R9）：与观测分开标 evidence_type=model_inference，
+    # 只作参考，不改源状态；遮挡/不可用不解释为危险。
+    vr = conn.execute(
+        "SELECT vr.*, p.ts_ms AS photo_ts_ms, p.received_at AS photo_received_at"
+        " FROM vision_results vr JOIN photos p ON p.id = vr.photo_id"
+        " WHERE vr.device_id=? AND p.purged_at IS NULL"
+        " ORDER BY vr.created_at DESC LIMIT 1", (device_id,)).fetchone()
+    if vr is not None:
+        infer_ok = not vr["error"]
+        out.append(_ctx_raw_item(
+            "camera", "vision_results", vr["photo_id"], infer_ok,
+            _vision_inference_text(vr), vr["created_at"], now, win("camera"),
+            None, outcome=("inference" if infer_ok else "inference_failed"),
+            origin="model_inference", evidence_type="model_inference"))
 
     for src, kind in (("imu", "capture"), ("camera", "camera")):
         t = conn.execute(
@@ -6154,14 +8402,18 @@ def _ctx_raw_evidence(conn, device_id, now):
 
     for ok_flag, cond in ((True, "status='ok'"), (False, "status<>'ok'")):
         v = conn.execute(
-            "SELECT id, status, text, error, created_at FROM voice_notes"
-            f" WHERE device_id=? AND {cond} ORDER BY created_at DESC LIMIT 1",
+            "SELECT id, status, text, error, created_at, ts_ms, received_at"
+            f" FROM voice_notes WHERE device_id=? AND {cond}"
+            f" ORDER BY {_obs_time_sql('ts_ms', 'COALESCE(received_at, created_at)')}"
+            " DESC, id DESC LIMIT 1",
             (device_id,)).fetchone()
         if v is not None:
             text = (f"识别到「{v['text']}」" if ok_flag else
                     f"识别失败 {v['status']}：{v['error'] or '未给出原因'}")
-            out.append(_ctx_raw_item("voice", "voice_notes", v["id"], ok_flag,
-                                     text, v["created_at"], now, win("voice")))
+            out.append(_ctx_raw_item(
+                "voice", "voice_notes", v["id"], ok_flag, text,
+                v["received_at"] if v["received_at"] is not None else v["created_at"],
+                now, win("voice"), v["ts_ms"]))
 
     # 直播读路径同样不淘汰（与 /live、/sources 一致）：停推后仍承认最后一帧。
     with _live_lock:
@@ -6176,15 +8428,20 @@ def _ctx_raw_evidence(conn, device_id, now):
     for src in SOURCE_ORDER:
         o = _obs_latest(conn, device_id, src)
         if o is not None:
+            oc = o["outcome"] or ("ok" if o["ok"] else "fail")
+            if oc == "no_fix":
+                text = o["detail"] or "本次没有拿到结果（能力正常，不是故障）"
+            else:
+                text = o["detail"] or ("板端自检通过" if o["ok"] else "板端自检失败")
             out.append(_ctx_raw_item(
-                src, "observations", o["id"], bool(o["ok"]),
-                o["detail"] or ("板端自检通过" if o["ok"] else "板端自检失败"),
-                o["received_at"], now, win(src), o["ts_ms"]))
+                src, "observations", o["id"], bool(o["ok"]), text,
+                o["received_at"], now, win(src), o["ts_ms"], outcome=oc,
+                origin=(o["origin"] if "origin" in o.keys() else "device")))
     return out
 
 
 def _ctx_derived(sources, raw):
-    """L2：六源四态 + 指回 L1 的 evidence_refs。状态本身复用 _device_sources。"""
+    """L2：七源五态 + 指回 L1 的 evidence_refs。状态本身复用 _device_sources。"""
     refs = {}
     for r in raw:
         refs.setdefault(r["source"], []).append(r["evidence_id"])
@@ -6198,6 +8455,7 @@ def _ctx_derived(sources, raw):
         d["within_window"] = bool(s["age_s"] is not None
                                   and s["age_s"] <= s["stale_after_s"])
         d["rule_id"] = ("R4" if state == SOURCE_STATE_NEVER else
+                        "R8" if state == SOURCE_STATE_NO_FIX else
                         "R2" if state == SOURCE_STATE_FAILED else "R1")
         d["rule_version"] = CONTEXT_RULE_VERSION
         out.append(d)
@@ -6238,7 +8496,7 @@ def _ctx_decisions(conn, device_id, now):
         })
     tasks = conn.execute(
         "SELECT * FROM tasks WHERE device_id=?"
-        " AND status NOT IN ('completed','failed','timeout')"
+        " AND status NOT IN ('completed','failed','timeout','cancelled')"
         " ORDER BY created_at DESC LIMIT ?",
         (device_id, CONTEXT_MAX_PENDING)).fetchall()
     for t in tasks:
@@ -6290,7 +8548,7 @@ def _ctx_conflicts(derived, raw, decisions):
     out = []
     cam_obs, cam_ph = find("camera", "observations", False), find("camera", "photos", True)
     if cam_obs is not None and cam_ph is not None and cam_ph["within_window"]:
-        newer = "照片" if cam_ph["received_at"] >= cam_obs["received_at"] else "观测"
+        newer = "照片" if cam_ph["observed_at"] >= cam_obs["observed_at"] else "观测"
         out.append(_ctx_conflict(
             "C1", ("camera",),
             f"板端观测说摄像头失败（{cam_obs['age_text']}前：{cam_obs['text']}），"
@@ -6317,8 +8575,8 @@ def _ctx_conflicts(derived, raw, decisions):
             "C3", ("clock", sane["source"]),
             f"板端报未对时（{clk['age_text']}前），但 {sane['evidence_id']} "
             f"带着可信 epoch {sane['device_ts_str']}。",
-            "按 R3 两条都留：新鲜度一律只用服务端接收时刻，"
-            "板端时刻仅作参考；对时状态以较晚的观测为准。",
+            "按 R3 两条都留：板端时刻可信且不超前时按原观测时间解释（补传数据按原观测时间）；"
+            "未对时只用服务端接收时刻；对时状态以较晚的观测为准。",
             (clk["evidence_id"], sane["evidence_id"])))
 
     cam = by.get("camera")
@@ -6443,8 +8701,9 @@ def _ctx_facts(derived, raw, reminders, now):
         usable = [r for r in sane if r["device_ts_usable"]]
         out.append({
             "fact_id": "clock#trust",
-            "text": (f"板端时刻可信（{len(usable)}/{len(sane)} 条证据带合理 epoch），"
-                     "新鲜度仍以服务端接收时刻为准。" if usable else
+            "text": (f"板端时刻可信（{len(usable)}/{len(sane)} 条证据带合理 epoch）："
+                     "按原观测时间解释（补传数据回看当时，不当作刚发生）；"
+                     "明显超前时回退服务端接收时刻。" if usable else
                      "板端未对时：所有 ts_ms 都是 1970 起的开机秒数，"
                      "不能当时刻用，新鲜度只认服务端接收时刻。"),
             "layer": CONTEXT_LAYER_RAW,
@@ -6458,12 +8717,35 @@ def _ctx_facts(derived, raw, reminders, now):
             "rule_id": "R3",
             "rule_version": CONTEXT_RULE_VERSION,
         })
+    # 模型推断也是「已知」的一种，但必须单列并保留「不是观测事实」的措辞（R9）。
+    for r in raw:
+        if r.get("evidence_type") != "model_inference":
+            continue
+        out.append({
+            "fact_id": f"inference#{r['evidence_id']}",
+            "text": r["text"],
+            "layer": CONTEXT_LAYER_RAW,
+            "source": r["source"],
+            "evidence_refs": [r["evidence_id"]],
+            "updated_at": r["observed_at"],
+            "updated_at_str": r["observed_at_str"],
+            "age_s": r["age_s"],
+            "age_text": r["age_text"],
+            "window_s": r["window_s"],
+            "within_window": r["within_window"],
+            "rule_id": "R9",
+            "rule_version": CONTEXT_RULE_VERSION,
+        })
     out += _ctx_feedback_facts(reminders, now)
     return out
 
 
 def _ctx_pending(derived, decisions, conflicts, reminders):
-    """待确认信息：缺失/失败/矛盾都变成一句可以直接问人的话 + 可选回答。"""
+    """待确认信息：缺失/失败/矛盾都变成一句可以直接问人的话 + 可选回答。
+
+    answerable 标记能不能在上下文页点选项记录澄清（R10）：缺失/无解/失败与
+    冲突可以回答；进行中的询问/任务属于交互决策，只读展示，指向对应页面处理。
+    """
     out = []
     for d in derived:
         if d["state"] == SOURCE_STATE_NEVER:
@@ -6474,7 +8756,30 @@ def _ctx_pending(derived, decisions, conflicts, reminders):
                 "why": d["note"],
                 "options": ["这个源本来就没启用", "让板端补报一次自检", "建一个任务试一次"],
                 "evidence_refs": list(d["evidence_refs"]),
+                "answerable": True,
+                "answer_hint": "点下面选项记录你的澄清（短期有效，不改变底层源状态）；"
+                               "源本身仍需在板端或任务里补报证据。",
                 "rule_id": "R4",
+                "rule_version": CONTEXT_RULE_VERSION,
+            })
+        elif d["state"] == SOURCE_STATE_NO_FIX:
+            if d["source"] == "position":
+                hint = ("点选项记录你的澄清（短期有效）；位置需要在『多源状态』页的"
+                        "AP 登记卡片登记后才会转成功。")
+            else:
+                hint = "点选项记录你的澄清（短期有效，不改变底层源状态）；必要时再重试一次。"
+            out.append({
+                "pending_id": f"src#{d['source']}",
+                "source": d["source"],
+                "question": (f"{d['name_cn']}本次没有结果（能力正常），"
+                             f"要现在处理吗？"),
+                "why": d["note"],
+                "options": ["去登记这个 AP 的位置", "换个位置再试一次",
+                            "这是正常工况，暂不处理"],
+                "evidence_refs": list(d["evidence_refs"]),
+                "answerable": True,
+                "answer_hint": hint,
+                "rule_id": "R8",
                 "rule_version": CONTEXT_RULE_VERSION,
             })
         elif d["state"] == SOURCE_STATE_FAILED:
@@ -6485,6 +8790,9 @@ def _ctx_pending(derived, decisions, conflicts, reminders):
                 "why": d["note"],
                 "options": ["已排除，重试一次", "还没排除，先别重试", "这不是故障，忽略"],
                 "evidence_refs": list(d["evidence_refs"]),
+                "answerable": True,
+                "answer_hint": "点选项记录你的澄清（短期有效，不改变底层源状态）；"
+                               "重试或排查后由后续证据更新状态。",
                 "rule_id": "R2",
                 "rule_version": CONTEXT_RULE_VERSION,
             })
@@ -6496,6 +8804,8 @@ def _ctx_pending(derived, decisions, conflicts, reminders):
             "why": c["detail"],
             "options": [c["resolution"], "两条都不对，我来纠正"],
             "evidence_refs": list(c["evidence_refs"]),
+            "answerable": True,
+            "answer_hint": "点选项确认采用哪条口径并记为澄清（短期有效，不改变底层证据）。",
             "rule_id": c["rule_id"],
             "rule_version": CONTEXT_RULE_VERSION,
         })
@@ -6504,6 +8814,10 @@ def _ctx_pending(derived, decisions, conflicts, reminders):
         if reminders["snoozed"] and str(d["kind"]).startswith(VISION_INQUIRY_PREFIX):
             continue
         if d["actions"]:
+            if str(d["kind"]).startswith(VISION_INQUIRY_PREFIX):
+                hint = "在『提醒与纠错』页响应这条提醒（确认/纠正/忽略/稍后）。"
+            else:
+                hint = "在『事件闭环』页回应这条事件。"
             out.append({
                 "pending_id": d["decision_id"],
                 "source": d["source"],
@@ -6511,13 +8825,64 @@ def _ctx_pending(derived, decisions, conflicts, reminders):
                 "why": f"{d['kind_cn']} · {d['status_cn']} · {d['age_text']}前登记",
                 "options": ["确认并重拍", "忽略", "先受理，稍后决定"],
                 "evidence_refs": list(d["evidence_refs"]),
+                "answerable": False,
+                "answer_hint": hint,
                 "rule_id": "R5",
                 "rule_version": CONTEXT_RULE_VERSION,
             })
     return out[:CONTEXT_MAX_PENDING]
 
 
-def _ctx_reply(facts, pending, conflicts, explained):
+def _ctx_answers(conn, device_id, now):
+    """短期内的待确认回答：按 pending_id 留最新一条，超出 TTL 的自动忽略。"""
+    if CONTEXT_ANSWER_TTL_S <= 0:
+        return {}
+    rows = conn.execute(
+        "SELECT pending_id, answer, by, answered_at FROM context_answers"
+        " WHERE device_id=? AND answered_at >= ?"
+        " ORDER BY answered_at DESC, id DESC",
+        (device_id, now - CONTEXT_ANSWER_TTL_S)).fetchall()
+    out = {}
+    for r in rows:
+        pid = r["pending_id"]
+        if pid in out:
+            continue
+        exp = r["answered_at"] + CONTEXT_ANSWER_TTL_S
+        out[pid] = {
+            "answer": r["answer"],
+            "by": r["by"],
+            "answered_at": r["answered_at"],
+            "answered_at_str": _fmt_time(r["answered_at"]),
+            "expires_at": exp,
+            "expires_at_str": _fmt_time(exp),
+        }
+    return out
+
+
+def _split_ctx_pending(pending, answers):
+    """把已回答且可回答的待确认项移进 clarified；其余保持 pending。"""
+    remaining, clarified = [], []
+    for p in pending:
+        a = answers.get(p["pending_id"]) if p.get("answerable") else None
+        if a is None:
+            remaining.append(p)
+            continue
+        item = dict(p)
+        item.update({
+            "clarified": True,
+            "answer": a["answer"],
+            "by": a["by"],
+            "answered_at": a["answered_at"],
+            "answered_at_str": a["answered_at_str"],
+            "answer_expires_at": a["expires_at"],
+            "answer_expires_at_str": a["expires_at_str"],
+            "answer_ttl_s": CONTEXT_ANSWER_TTL_S,
+        })
+        clarified.append(item)
+    return remaining, clarified
+
+
+def _ctx_reply(facts, pending, conflicts, explained, clarified=None):
     """把三层拼成一段人话：先说已知，再说待确认，矛盾与豁免单独点出来。"""
     lines = ["已知事实："]
     lines += [f"· {f['text']}" for f in facts]
@@ -6532,6 +8897,10 @@ def _ctx_reply(facts, pending, conflicts, explained):
         lines += [f"· {p['question']}" for p in pending]
     else:
         lines.append("待确认：暂无，所有源都有窗口内的证据。")
+    if clarified:
+        lines.append("已澄清（用户回答，短期有效）：")
+        lines += [f"· {c['pending_id']}：{c['answer']}"
+                  f"（{c['answered_at_str']}）" for c in clarified]
     return "\n".join(lines)
 
 
@@ -6580,7 +8949,9 @@ def _device_context(conn, device_id, now=None):
     explained = _ctx_explained(derived)
     reminders = _ctx_reminders(_reminder_prefs(conn, device_id), now)
     facts = _ctx_facts(derived, raw, reminders, now)
-    pending = _ctx_pending(derived, decisions, conflicts, reminders)
+    pending_all = _ctx_pending(derived, decisions, conflicts, reminders)
+    answers = _ctx_answers(conn, device_id, now)
+    pending, clarified = _split_ctx_pending(pending_all, answers)
     _record_context_conflicts(conn, device_id, conflicts, now)
     conn.commit()
     return {
@@ -6595,10 +8966,12 @@ def _device_context(conn, device_id, now=None):
         "decisions": decisions,
         "known_facts": facts,
         "pending": pending,
+        "clarified": clarified,
+        "answers_ttl_s": CONTEXT_ANSWER_TTL_S,
         "conflicts": conflicts,
         "explained": explained,
         "reminders": reminders,
-        "reply": _ctx_reply(facts, pending, conflicts, explained),
+        "reply": _ctx_reply(facts, pending, conflicts, explained, clarified),
     }
 
 
@@ -6631,6 +9004,96 @@ def get_context(request: Request):
         conn.close()
     return JSONResponse(status_code=200,
                         content={"code": "OK", "ok": True, **ctx})
+
+
+@app.post("/api/v1/context/pending/answer")
+async def answer_context_pending(request: Request):
+    """页面回答待确认项：只记澄清事实（TTL 内有效），不改底层源状态（R10）。
+
+    body: {"device_id":"…","pending_id":"src#voice","answer":"…","by":"web"}
+    已回答过的同一 pending_id 可在 TTL 内改答（留最新一条）；过 TTL 后该 pending
+    重新回到待确认，旧回答不再生效。
+    """
+    body, bad = await _read_json_limited(request)
+    if bad is not None:
+        return bad
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "request body must be a JSON object"})
+    device_id = body.get("device_id")
+    if not isinstance(device_id, str) or not device_id.strip():
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "missing 'device_id'"})
+    device_id = device_id.strip()
+    if len(device_id) > MAX_DEVICE_ID_LEN or not _device_id_ok(device_id):
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'device_id'"})
+    pending_id = body.get("pending_id")
+    if not isinstance(pending_id, str) or not pending_id.strip() \
+            or len(pending_id.strip()) > 200:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'pending_id'"})
+    pending_id = pending_id.strip()
+    answer = body.get("answer")
+    if not isinstance(answer, str) or not answer.strip() \
+            or len(answer.strip()) > CONTEXT_ANSWER_MAX_LEN:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False,
+            "error": "invalid 'answer' (expect 1..%d chars)"
+                     % CONTEXT_ANSWER_MAX_LEN})
+    answer = answer.strip()
+    by = body.get("by")
+    if by is None:
+        by = "web"
+    elif not isinstance(by, str) or len(by.strip()) > 64:
+        return JSONResponse(status_code=400, content={
+            "code": "INVALID", "ok": False, "error": "invalid 'by'"})
+    else:
+        by = by.strip() or "web"
+
+    now = time.time()
+    conn = _connect()
+    try:
+        ctx = _device_context(conn, device_id, now)
+        item = next((p for p in ctx["pending"]
+                     if p["pending_id"] == pending_id), None)
+        if item is None:
+            item = next((c for c in ctx["clarified"]
+                         if c["pending_id"] == pending_id), None)
+        if item is None:
+            return JSONResponse(status_code=404, content={
+                "code": "NOT_FOUND", "ok": False,
+                "error": "未知或已回答的待确认项（可能已过期）"})
+        if not item.get("answerable"):
+            return JSONResponse(status_code=409, content={
+                "code": "NOT_ANSWERABLE", "ok": False,
+                "error": "该待确认项需要在对应页面处理，不能在这里回答",
+                "hint": item.get("answer_hint", "")})
+        conn.execute(
+            "INSERT INTO context_answers (device_id, pending_id, answer, by,"
+            " answered_at) VALUES (?,?,?,?,?)",
+            (device_id, pending_id, answer, by, now))
+        conn.commit()
+    except sqlite3.Error as e:
+        conn.rollback()
+        return JSONResponse(status_code=500, content={
+            "code": "DB_ERROR", "ok": False,
+            "error": f"answer context pending failed: {e}"})
+    finally:
+        conn.close()
+    exp = now + CONTEXT_ANSWER_TTL_S
+    return JSONResponse(status_code=200, content={
+        "code": "OK", "ok": True, "device_id": device_id,
+        "pending_id": pending_id,
+        "answer": {
+            "answer": answer, "by": by,
+            "answered_at": now, "answered_at_str": _fmt_time(now),
+            "expires_at": exp, "expires_at_str": _fmt_time(exp),
+        },
+        "ttl_s": CONTEXT_ANSWER_TTL_S,
+    })
 
 
 @app.get("/api/v1/context/conflicts")
@@ -6954,7 +9417,7 @@ def _reminder_source_evidence(conn, device_id, start, end):
     }
     for src, sql in queries.items():
         out[src] = conn.execute(sql, (device_id, start, end)).fetchone()["n"]
-    for src in ("network", "clock"):
+    for src in ("network", "clock", "position"):
         out[src] = conn.execute(
             "SELECT COUNT(*) AS n FROM observations"
             " WHERE device_id=? AND source=? AND received_at>=? AND received_at<?",
@@ -7531,7 +9994,7 @@ def devices():
             " (SELECT COUNT(*) FROM photos p WHERE p.device_id = d.device_id"
             "  AND p.purged_at IS NULL) AS photos,"
             " (SELECT COUNT(*) FROM tasks t WHERE t.device_id = d.device_id"
-            "  AND t.status NOT IN ('completed','failed','timeout')) AS pending_tasks"
+            "  AND t.status NOT IN ('completed','failed','timeout','cancelled')) AS pending_tasks"
             " FROM (SELECT device_id FROM uploads UNION SELECT device_id FROM photos) d"
             " ORDER BY d.device_id"
         ).fetchall()
@@ -7605,6 +10068,9 @@ def latest(request: Request):
             (up["id"],),
         ).fetchall()
         up["received_at_str"] = _fmt_time(up.get("received_at"))
+        up["ts_ms_str"] = _fmt_epoch_ms(up.get("ts_ms"))
+        up.update(_backfill_meta(up.get("ts_ms"), up.get("received_at"),
+                                 late_for_task=bool(up.get("late_for_task"))))
         return JSONResponse(
             status_code=200,
             content={
@@ -7632,6 +10098,9 @@ def _upload_view(row):
     up.pop("payload", None)
     up["received_at_str"] = _fmt_time(up.get("received_at"))
     up["ts_ms_str"] = _fmt_epoch_ms(up.get("ts_ms"))
+    # 第 14 周：补传元数据（原观测时间 / 接收时间 / 补传延迟 / 是否补传 / 是否迟到）。
+    up.update(_backfill_meta(up.get("ts_ms"), up.get("received_at"),
+                             late_for_task=bool(up.get("late_for_task"))))
     return up
 
 
@@ -7862,22 +10331,39 @@ def window(request: Request):
 # ---------------------------------------------------------------------------
 def _voice_note_view(row):
     """voice_notes 行 → 对外结构（页面轮询与板端回执共用）。"""
-    audio_path = row["audio_path"]
+    d = dict(row)
+    audio_path = d.get("audio_path")
+    recv = d.get("received_at") if d.get("received_at") is not None \
+        else d.get("created_at")
+    bf = _backfill_meta(d.get("ts_ms"), recv)
     return {
-        "note_id": row["id"],
-        "request_id": row["request_id"],
-        "device_id": row["device_id"],
-        "source": row["source"],
-        "sample_rate": row["sample_rate"],
-        "duration_ms": row["duration_ms"],
-        "bytes": row["bytes"],
-        "text": row["text"] or "",
-        "status": row["status"],
-        "engine": row["engine"],
-        "error": row["error"] or "",
-        "created_at": row["created_at"],
-        "created": _fmt_time(row["created_at"]),
-        "audio_url": (f"{VOICE_API_PATH}/{row['id']}/audio" if audio_path else None),
+        "note_id": d["id"],
+        "request_id": d["request_id"],
+        "device_id": d["device_id"],
+        "source": d["source"],
+        "sample_rate": d["sample_rate"],
+        "duration_ms": d["duration_ms"],
+        "bytes": d["bytes"],
+        "text": d["text"] or "",
+        "status": d["status"],
+        "engine": d["engine"],
+        "error": d["error"] or "",
+        "created_at": d["created_at"],
+        "created": _fmt_time(d["created_at"]),
+        "msg_id": d.get("msg_id"),
+        "ts_ms": d.get("ts_ms"),
+        "ts_ms_str": _fmt_epoch_ms(d["ts_ms"]) if d.get("ts_ms") else None,
+        # 第 14/15 周：补传元数据（板端录音时刻 ts_ms vs 接收 received_at）。
+        "origin_at": bf["origin_at"],
+        "origin_at_str": bf["origin_at_str"],
+        "time_basis": bf["time_basis"],
+        "time_basis_cn": bf["time_basis_cn"],
+        "received_at": bf["received_at"],
+        "received_at_str": bf["received_at_str"],
+        "backfill_s": bf["backfill_s"],
+        "backfilled": bf["backfilled"],
+        "late_for_task": False,
+        "audio_url": (f"{VOICE_API_PATH}/{d['id']}/audio" if audio_path else None),
     }
 
 
@@ -7921,12 +10407,26 @@ async def upload_voice(request: Request):
             "invalid 'device_id' (only letters, digits, '.', '-' and '_'"
             " are accepted)")
 
+    gate = await run_in_threadpool(_sync_gate, device_id)
+    if gate is not None:
+        return gate
+
     request_id = (params.get("request_id") or "").strip()
     if request_id and not REQUEST_ID_RE.match(request_id):
         return _voice_bad_request(
             "invalid 'request_id' (expect 6-64 chars of [A-Za-z0-9_-])")
     if not request_id:
         request_id = "voice-" + uuid.uuid4().hex[:20]
+    mid_ok, msg_id = _parse_msg_id(params.get("msg_id"))
+    if not mid_ok:
+        return _voice_bad_request(msg_id)
+    ts_ms = None
+    raw_ts = params.get("ts_ms")
+    if raw_ts not in (None, ""):
+        try:
+            ts_ms = int(raw_ts)
+        except (TypeError, ValueError):
+            return _voice_bad_request("'ts_ms' must be an integer epoch millisecond")
 
     try:
         sample_rate = int(params.get("sample_rate") or VOICE_DEFAULT_RATE)
@@ -7937,18 +10437,25 @@ async def upload_voice(request: Request):
     if source not in (VOICE_SOURCE_DEVICE, VOICE_SOURCE_UPLOAD):
         source = VOICE_SOURCE_DEVICE
 
-    # 幂等：板端断网重试会带同一个 request_id，不重复识别、不重复落盘
+    # 幂等：板端断网重试会带同一个 request_id（第 14 周起也支持 msg_id），
+    # 不重复识别、不重复落盘。
     conn = _connect()
     try:
         existing = conn.execute(
             "SELECT * FROM voice_notes WHERE request_id=?", (request_id,)
         ).fetchone()
+        if existing is None and msg_id:
+            existing = conn.execute(
+                "SELECT * FROM voice_notes WHERE device_id=? AND msg_id=?",
+                (device_id, msg_id)).fetchone()
     finally:
         conn.close()
     if existing is not None:
         return JSONResponse(status_code=200, content={
             "ok": True, "code": "DUPLICATE", "duplicate": True,
-            "request_id": request_id,
+            "idempotent": True, "late": False,
+            "request_id": existing["request_id"],
+            "msg_id": existing["msg_id"] if "msg_id" in existing.keys() else None,
             "text": existing["text"] or "",
             "status": existing["status"],
             "note": _voice_note_view(existing),
@@ -7979,33 +10486,57 @@ async def upload_voice(request: Request):
                 "INSERT OR IGNORE INTO voice_notes"
                 " (request_id, device_id, source, sample_rate, duration_ms,"
                 "  bytes, text, status, engine, error, audio_path, ip,"
-                "  created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "  created_at, msg_id, ts_ms, received_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (request_id, device_id, source, result["sample_rate"],
                  result["duration_ms"], len(result["wav"]), result["text"],
                  result["status"], result["engine"], result["error"] or "",
                  filename, request.client.host if request.client else None,
-                 now),
+                 now, msg_id, ts_ms, now),
             )
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM voice_notes WHERE request_id=?", (request_id,)
             ).fetchone()
+            if row is None and msg_id:
+                # 并发同 msg_id：INSERT OR IGNORE 没写进去，回已存在的那一行。
+                row = conn.execute(
+                    "SELECT * FROM voice_notes WHERE device_id=? AND msg_id=?",
+                    (device_id, msg_id)).fetchone()
+            if row is None:
+                return JSONResponse(status_code=500, content={
+                    "code": "DB_ERROR", "ok": False,
+                    "error": "store voice note failed: row missing after insert"})
         finally:
             conn.close()
     except sqlite3.Error as exc:
         return JSONResponse(status_code=500, content={
             "code": "DB_ERROR", "ok": False,
             "error": f"store voice note failed: {exc}"})
+    if row["request_id"] != request_id:
+        # 命中同一 msg_id 的并发/重试写入：按幂等返回已有记录。
+        return JSONResponse(status_code=200, content={
+            "ok": True, "code": "DUPLICATE", "duplicate": True,
+            "idempotent": True, "late": False,
+            "request_id": row["request_id"],
+            "msg_id": msg_id,
+            "text": row["text"] or "",
+            "status": row["status"],
+            "note": _voice_note_view(row),
+        })
 
     ok = result["status"] == "ok"
     return JSONResponse(status_code=200, content={
         "ok": ok,
         "code": "OK" if ok else str(result["status"]).upper(),
         "duplicate": False,
+        "idempotent": False,
+        "late": False,
         "request_id": request_id,
         "device_id": device_id,
         "source": source,
+        "msg_id": msg_id,
+        "ts_ms": ts_ms,
         "text": result["text"],
         "status": result["status"],
         "duration_ms": result["duration_ms"],

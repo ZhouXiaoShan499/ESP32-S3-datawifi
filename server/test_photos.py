@@ -152,19 +152,31 @@ def main_run():
     assert r.content == body, "取回的 JPEG 与上传的不一致"
     print("[PASS] GET %s 原样返回 %s B image/jpeg" % (photo["url"], len(r.content)))
 
-    # 6) 列表：按设备过滤、limit 生效、新的在前、total 一致
+    # 6) 列表：按设备过滤、limit 生效、新的在前、total 一致；offset/has_more 分页
     r = post_photo(DIRECT_DEV, body=jpeg_bytes(16, marker=0x44))
     assert r.status_code == 201, r.text
     second_id = r.json()["photo_id"]
     lst = client.get("/api/v1/photos", params={"device_id": DIRECT_DEV}).json()
     assert lst["count"] == 2 and lst["total"] == 2, lst
+    assert lst["offset"] == 0 and lst["has_more"] is False, lst
     assert [p["id"] for p in lst["photos"]] == [second_id, pid], "应按 id 倒序"
     r = client.get("/api/v1/photos", params={"device_id": DIRECT_DEV, "limit": 1})
     assert r.status_code == 200 and r.json()["count"] == 1, r.text
     assert r.json()["total"] == 2, "total 应是不受 limit 影响的设备内总数"
+    assert r.json()["has_more"] is True, r.json()
+    page2 = client.get("/api/v1/photos",
+                       params={"device_id": DIRECT_DEV, "limit": 1, "offset": 1}).json()
+    assert [p["id"] for p in page2["photos"]] == [pid], "offset=1 应翻到第二条（较旧那张）"
+    assert page2["offset"] == 1 and page2["has_more"] is False, page2
+    tail = client.get("/api/v1/photos",
+                      params={"device_id": DIRECT_DEV, "offset": 2}).json()
+    assert tail["count"] == 0 and tail["has_more"] is False, tail
     for bad in ("0", "201", "abc"):
         assert client.get("/api/v1/photos", params={"limit": bad}).status_code == 400, bad
-    print("[PASS] 列表：device 过滤/limit 1..200/倒序/total=%s 全部正确" % lst["total"])
+    for bad in ("-1", "abc"):
+        assert client.get("/api/v1/photos", params={"offset": bad}).status_code == 400, bad
+    print("[PASS] 列表：device 过滤/limit 1..200/offset 分页/has_more/倒序/total=%s 全部正确"
+          % lst["total"])
 
     # 6b) 只有照片、没有任何样本上传的设备也必须出现在设备下拉里（/devices 是
     #     uploads ∪ photos 的并集），否则画廊按设备过滤就看不到自己的照片

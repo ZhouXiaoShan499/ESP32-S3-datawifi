@@ -17,6 +17,7 @@ AI Agent（自然语言 → 意图 → 受限工具调用）自测。
 """
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -133,6 +134,9 @@ def main_run():
         "暂停周期上报": "pause_periodic",
         "恢复周期上报": "resume_periodic",
         "为什么没有数据": "query_context",
+        "设备在哪里": "query_context",
+        "查一下位置": "query_context",
+        "给我坐标": "query_context",
     }
     for text, intent in expect.items():
         got = parser.parse(text)
@@ -188,6 +192,46 @@ def main_run():
         body = chat(client, text)
         assert body["status"] in ("not_found", "success"), body
     ok("空库查询：不 500，如实返回 not_found/success")
+
+    # 4b) 位置 / 坐标（第 4 周当堂验证）：无位置或过期位置必须说明不足，
+    #     有位置只报区域名，任何情况下都不能生成坐标。
+    import re as _re
+    coord_re = _re.compile(r"-?\d{1,3}\.\d+\s*[,，]\s*-?\d{1,3}\.\d+")
+    body = chat(client, "设备在哪里", device_id=DEV, request_id="test-pos-0001")
+    assert body["status"] in ("not_found", "success"), body
+    assert "位置" in body["message"] and "不能给出" in body["message"], body["message"]
+    assert not coord_re.search(body["message"]), body["message"]
+    r = client.post("/api/v1/observations", json={
+        "device_id": DEV, "source": "position", "ok": True, "detail": "3F-A 区"})
+    assert r.status_code == 201, r.text
+    body = chat(client, "设备在哪个房间", device_id=DEV, request_id="test-pos-0002")
+    assert body["status"] == "success", body
+    assert "3F-A 区" in body["message"], body["message"]
+    assert "经纬度" in body["message"] and "不含" in body["message"], body["message"]
+    assert not coord_re.search(body["message"]), body["message"]
+    r = client.post("/api/v1/observations", json={
+        "device_id": DEV, "source": "position", "ok": False,
+        "outcome": "no_fix", "detail": "该 AP 未登记位置"})
+    assert r.status_code == 201, r.text
+    body = chat(client, "查一下位置", device_id=DEV, request_id="test-pos-0003")
+    assert body["status"] == "success", body
+    assert "无解" in body["message"] and "不能给出" in body["message"], body["message"]
+    assert "不是设备故障" in body["message"], body["message"]
+    assert not coord_re.search(body["message"]), body["message"]
+    # 过期位置（成功行回拨 400s > 300s 阈值）同样必须说明不足，不给坐标
+    conn = main._connect()
+    try:
+        conn.execute(
+            "UPDATE observations SET received_at=? WHERE device_id=? AND source='position'",
+            (time.time() - 400, DEV))
+        conn.commit()
+    finally:
+        conn.close()
+    body = chat(client, "给我坐标", device_id=DEV, request_id="test-pos-0004")
+    assert body["status"] == "success", body
+    assert "位置" in body["message"] and "不能给出" in body["message"], body["message"]
+    assert not coord_re.search(body["message"]), body["message"]
+    ok("位置/坐标：未尝试/无解/过期必须说明不足，有解只报区域名，全程不生成坐标")
 
     # 5) 歧义 → 追问 → /clarify 闭环
     body = chat(client, "嗯……那个")
@@ -348,10 +392,25 @@ def main_run():
             {"i": i, "t_ms": i * 10, "ax": 0, "ay": 0, "az": 9.81}
             for i in range(100)],
     })
-    assert late_upload.status_code == 409, late_upload.text
-    assert late_upload.json()["code"] == "TASK_CANCELLED", late_upload.text
+    # 第 15 周口径：终态（已取消/失败/超时）任务的迟到上传仍作历史入库并标
+    # late_for_task=1，不再 409 拒绝，也不回改任务状态。
+    assert late_upload.status_code in (200, 201), late_upload.text
+    assert late_upload.json().get("late") is True, late_upload.text
+    conn = main._connect()
+    try:
+        late_task = conn.execute(
+            "SELECT status, error FROM tasks WHERE request_id=?",
+            (cancelled_task["request_id"],)).fetchone()
+        late_row = conn.execute(
+            "SELECT late_for_task FROM uploads WHERE request_id=?",
+            (cancelled_task["request_id"],)).fetchone()
+    finally:
+        conn.close()
+    assert late_task["status"] == "failed" and late_task["error"] == "cancelled by user", \
+        dict(late_task)
+    assert late_row is not None and late_row["late_for_task"] == 1, late_row
     agent_api._requests.pop(inflight_rid, None)
-    ok("request_id 取消：Event 唤醒在飞 Agent，任务落库取消，迟到上传被 409 隔离")
+    ok("request_id 取消：Event 唤醒在飞 Agent，任务落库取消，迟到上传作历史入库且标 late_for_task=1")
 
     # 8) 防幻觉（核心，两条不变量）：
     #    a) 没有真机领任务并回传时，start_capture 只能 no_evidence；
@@ -462,6 +521,84 @@ def main_run():
         assert "LAYOUT_OK" in (p.stdout or ""), \
             (module_name, p.stdout, p.stderr)
     ok("包导入布局：顶层 agent 与 server.agent 两种落点下相对导入均成立")
+
+    # 13b) 实际解析模式如实透出（第 13 周）：
+    #      · 关键词回退 → parser_mode=keyword_fallback 且带 fallback_reason；
+    #      · LLM 模拟成功 → parser_mode=llm，fallback_reason 为空；
+    #      · 配置了 LLM 但调用失败 → 不 500，回退关键词并标注真实原因；
+    #      · /clarify 响应同样带实际 parser_mode/fallback_reason。
+    body = chat(client, "查看系统状态")
+    assert body["parser_mode"] == "keyword_fallback", body
+    assert body["fallback_reason"], body
+
+    def _fake_llm(content=None, exc=None):
+        class _Msg:
+            def __init__(self, c):
+                self.content = c
+
+        class _Choice:
+            def __init__(self, c):
+                self.message = _Msg(c)
+
+        class _Usage:
+            total_tokens = 12
+
+        class _Resp:
+            def __init__(self, c):
+                self.choices = [_Choice(c)]
+                self.usage = _Usage()
+
+        class _Completions:
+            def create(self, **kw):
+                if exc is not None:
+                    raise exc
+                return _Resp(content)
+
+        class _Chat:
+            completions = _Completions()
+
+        class _Client:
+            chat = _Chat()
+
+        return _Client()
+
+    old_mode = agent_config.AGENT_NLU_MODE
+    old_parser = nlu_mod._nlu_parser
+    try:
+        agent_config.AGENT_NLU_MODE = "auto"
+        llm_payload = json.dumps({
+            "intent": "query_health", "parameters": {}, "confidence": 0.91,
+            "ambiguous": False})
+        p_ok = nlu_mod.NLUParser()
+        p_ok._client = _fake_llm(content=llm_payload)
+        nlu_mod._nlu_parser = p_ok
+        body = chat(client, "看看现在怎么样")
+        assert body["status"] == "success", body
+        assert body["parser_mode"] == "llm" and body["fallback_reason"] == "", body
+        assert body["parser_model"], body
+
+        p_bad = nlu_mod.NLUParser()
+        p_bad._client = _fake_llm(exc=RuntimeError("network unreachable"))
+        nlu_mod._nlu_parser = p_bad
+        body = chat(client, "查看系统状态")
+        assert body["status"] == "success", body
+        assert body["parser_mode"] == "keyword_fallback", body
+        assert "LLM 调用失败" in body["fallback_reason"], body
+        assert "network unreachable" in body["fallback_reason"], body
+        # 歧义 → /clarify 的响应也要带实际解析模式
+        amb = chat(client, "嗯……那个", session_id="parser-mode-sess")
+        assert amb["type"] == "clarification", amb
+        assert amb["parser_mode"] == "keyword_fallback" and amb["fallback_reason"], amb
+        r_cl = client.post("/api/v1/agent/clarify", json={
+            "session_id": "parser-mode-sess", "choice": "查看设备列表"})
+        assert r_cl.status_code == 200, r_cl.text
+        cl_body = r_cl.json()
+        assert cl_body["parser_mode"] == "keyword_fallback", cl_body
+        assert "LLM 调用失败" in cl_body["fallback_reason"], cl_body
+    finally:
+        agent_config.AGENT_NLU_MODE = old_mode
+        nlu_mod._nlu_parser = old_parser
+    ok("实际解析模式透出：keyword_fallback 带原因、模拟 LLM 成功标 llm、LLM 失败回退不 500（含 /clarify）")
 
     # 14) 收尾：清理临时库（与 test_photos.py 同一约定 —— Windows 上进程仍持有
     #     连接时删不掉，所以只清理不断言，正式库/正式 photos 目录从未被写入）

@@ -20,6 +20,9 @@ SYSTEM_PROMPT = """你是 ESP32-S3-EYE 智能数据采集助手，运行在 IMU 
 - **只有上下文明确写了「当前有待回应的视觉询问」时，才允许输出 respond_inquiry**。
   没有这条上下文时，「好」「可以」「确认」一律不得当作回应询问——用户多半是在
   回答别的问题或想查数据。宁可不执行，也不能误触发一次重拍。
+- **位置 / 坐标 / 在哪 类问题一律输出 query_context**（如「设备在哪里」「查一下位置」「给我坐标」）。
+  系统只有区域级位置（AP BSSID 查表），没有任何经纬度或地图坐标：不得编造坐标，
+  位置未尝试 / 无解 / 陈旧 / 失败时由工具如实说明位置不足，不做猜测。
 
 ## 支持的意图（intent）
 
@@ -35,7 +38,7 @@ SYSTEM_PROMPT = """你是 ESP32-S3-EYE 智能数据采集助手，运行在 IMU 
 | resume_periodic | 恢复周期上报 | "恢复上报"、"继续上传" |
 | query_events | 查询闭环事件 | "事件列表"、"有没有待处理的事件" |
 | query_health | 查询系统健康状态 | "系统状态"、"健康检查" |
-| query_context | 按多源证据解释设备状况并列出待确认/冲突 | "为什么没有数据"、"现在什么情况"、"凭什么这么判" |
+| query_context | 按多源证据解释设备状况并列出待确认/冲突；位置/坐标类问题也走它 | "为什么没有数据"、"现在什么情况"、"设备在哪里"、"查一下位置" |
 | respond_inquiry | 回应视觉主动询问（仅当上下文有未终态询问） | "确认重拍"、"忽略"、"稍后再拍" |
 
 ## 参数说明
@@ -152,7 +155,9 @@ def build_system_prompt(allowed_devices=None):
         allowed_devices = _default_devices
 
     devices_str = ", ".join(allowed_devices) if allowed_devices else "（尚无授权设备）"
-    return SYSTEM_PROMPT.format(allowed_devices=devices_str)
+    # 模板里含大量 JSON 示例花括号，不能用 str.format（会报 KeyError）；
+    # 只替换设备白名单占位符，其余内容原样保留。
+    return SYSTEM_PROMPT.replace("{allowed_devices}", devices_str)
 
 
 def build_user_message(user_input, context=None):
