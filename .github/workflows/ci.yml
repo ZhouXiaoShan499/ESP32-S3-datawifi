@@ -114,12 +114,14 @@ jobs:
           cache: pip
           cache-dependency-path: server/requirements-vision.txt
 
-      - name: 安装依赖（torch 走 CPU 轮子，别拉 CUDA）
+      # torch 2.16 移除了 torch.jit.load（TorchScript 前端下线），仓库模型还是
+      # TorchScript 归档，因此锁在 2.16 之前；视觉自测不需要 torchvision。
+      - name: 安装依赖（torch 走 CPU 轮子，锁 <2.16 别拉 CUDA）
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r server/requirements.txt
           python -m pip install --index-url https://download.pytorch.org/whl/cpu \
-            torch torchvision
+            "torch<2.16"
           python -m pip install numpy Pillow
 
       # 模型（3.6 MB TorchScript）在仓库里，job 不需要任何下载或训练步骤。
