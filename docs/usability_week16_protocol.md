@@ -68,7 +68,7 @@
 
 ## 四、记录模板
 
-1. **会话记录**：`docs/usability/round2/sessions.csv`（表头已建好，**默认不含任何数据行**）。
+1. **会话记录**：`docs/usability/round2/sessions.csv`（表头已建好；2026-12-30 起含 P01 的 5 行真实记录，**不接受补造行**）。
    列含义：
 
    | 列 | 含义 |

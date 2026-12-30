@@ -21,7 +21,7 @@
 | 真实 GNSS 定位 | GNSS 模块（本设备未配） | ❌ 不可替代 | 位置源目前是 AP 登记派生（`position` 五态）；真实 GNSS 属未完成能力 |
 | 4G 双链路切换 | 4G 模组（未配） | ❌ 未实现，不可由任何环境替代 | `switching_notice` 仅展示提示，不拦请求、不冒充切换 |
 | 目标端（端侧）推理 | 端侧推理运行时 / 模型部署 | ❌ 不可替代 | 本机推理如实标「近端边缘验证，目标设备验收待补」，`target_device_inference=false` |
-| 真实用户可用性测试 | ≥18 岁自愿成年同伴 | ❌ 不可替代 | 不可补造参与者/数据；第 16 周当前 **n=0**，见 `docs/usability_week16_report.md` |
+| 真实用户可用性测试 | ≥18 岁自愿成年同伴 | ❌ 不可替代 | 不可补造参与者/数据；第 16 周已由 1 位自愿成年同伴完成 5 场景（**n=1**，P01，2026-12-30），小样本不外推，见 `docs/usability_week16_report.md` |
 | VPS 公网部署 | 远程 VPS（已部署） | ✅ 可用 | 本机 `vps_upload/` 已忽略不入库；VPS 侧视觉/语音推理靠本机 `run_worker.bat` 代跑，局域网口径仍可独立复现 |
 
 ---
@@ -106,13 +106,14 @@ python server/test_faults.py
 | 2026-12-21 | 第 15 周：重复 / 迟到 / 过期 / 乱序 / 故障归属 | 真板时序难稳定复现 | `python server/test_faults.py`（F01–F14 全通过，确定性固定时钟）；`docs/joint_test_week15.md`；`python server/test_reminders.py`（19 项） | 确定性故障矩阵已复现并修复真实问题（F08 迟到复活任务等）；固件 `expires_at` 上板行为、真实 `applied_at_ms` 回执待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 13 周：外网不可达时本地推理 / 语音 / Agent 回退 | 外网隔离 | `python server/e2e_offline_check.py`（5 项 PASS）；`docs/runtime_capabilities_week13.md` | 已复现（近端边缘主机，**不是端侧推理**）；目标端推理接入记录仍待补 | ZhouXiaoShan499 |
 | 2026-12-30 | 第 18 周：VPS 现场验收（`--label site_run`，真机在线自报固件） | 现场真板 + 学校 VPS | `docs/acceptance_week18/run_site_run_20261230-142832.md`（**28 PASS / 0 FAIL / 0 INFO**）；VPS 部署当前服务端：`static/index.html` 与本地逐字节一致（子路径适配改由启动器响应期注入）、模型 `.ts.pt` 随包部署，A4 四项 SHA-256 与本地一致；`server/e2e_acceptance.py` 新增 `--basic`；A5 真板 `esp32s3-eye-0001` 自报 `fw_version=week18-rc1` / `fw_build=Dec 30 2026 13:47:08` 转 PASS | **VPS 现场验收通过**；任务侧 C/D 仍为脚本模拟板端 HTTP + 服务端注入，物理拔网线/板端 LCD/outbox 观测待补 | ZhouXiaoShan499 |
+| 2026-12-30 | 第 16 周：真实同伴测试（5 场景） | 自愿成年同伴 1 位（≥18 岁，匿名 P01） | `docs/usability/round2/sessions.csv`（P01 5 行）+ `obs_P01.md`；`python server/usability_metrics.py --report docs/usability_week16_report.md`：完成率 4/5、首次 4/5、状态理解 5/5、误触发 0/5、恢复 1/1、等待中位数 189 s（wait_s 由页面时间戳推算，非秒表）；证据与 VPS 记录逐条核对（task c7107342fb82 / db1fb3b8a0d9 / 11a19ba5…c70b、photo #31、inquiry c3f767f2…、trace ob-0be59597…→#3562、reminders v1/v2） | **已采集 n=1**（真板 `esp32s3-eye-0001` + 学校 VPS，参与者本人操作）；暴露 E4（断网时任务卡未提示离线/待补传）、E5（outbox 丢弃 109）；样本小不可外推，建议补第 2 位 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 18 周：正常任务 + 异常恢复 + 版本/运行位置/数据来源 | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md`（27 PASS / 0 FAIL / 1 INFO：板端固件自报待上板） | 参考环境验收通过；真机现场验收（`--label site_run`）待补 | ZhouXiaoShan499 |
 | 待现场 | 物理拔网线 → 板端重连 → 首轮补传 | 现场网线 / 路由器 | 不可由注入替代（注入只在服务端拒绝请求） | **待补**（现场按 `docs/acceptance_week18/README.md` §2 执行） | — |
 | 待现场 | 真机按键 / LCD / 板端 outbox 落盘与断电恢复 | ESP32-S3-EYE 开发板 | 不可替代 | **待补**（`week18-rc1` 已重编并烧录 **COM3** 成功：2026-12-30 `BUILD_EXIT=0` / `FLASH_EXIT=0`、`Hash of data verified`，bin 1,600,320 B SHA-256 `fa5512f6…`；上电后上传 201 与 `POST /sync/report` 201 正常，LCD / outbox 落盘 / 断电恢复现场观测未做） | — |
 | 待补 | 目标端（端侧）推理接入记录 | 端侧运行时 / 模型部署 | 不可替代，不得以近端推理或模拟输出充数 | **未完成**（如实保留「近端边缘验证，目标设备验收待补」） | — |
 | 待补 | 真实 GNSS 定位源 | GNSS 模块（未配） | 不可替代 | **未完成**（现状：AP 登记派生位置源） | — |
 | 待补 | 4G 双链路切换 | 4G 模组（未配） | 未实现，不可替代 | **未完成**（仅 `switching_notice` 展示提示，不宣称通过） | — |
-| 待补 | 真实用户可用性测试（第 16 周） | ≥18 岁自愿成年同伴 | 不可替代，不可补造 | **n=0 待开展**（协议 / CSV 模板 / 指标脚本已就绪） | — |
+| 待补 | 真实用户可用性测试（第 16 周，扩样） | ≥18 岁自愿成年同伴 | 不可替代，不可补造 | **已测 1 位（P01，2026-12-30，n=1）**；样本小、不外推，建议再补 ≥1 位同伴 | — |
 
 ---
 
@@ -126,12 +127,12 @@ python server/test_faults.py
 | 第 15 周任务终态治理（迟到历史留档、cancel、applied 门控、乱序保护、回执审计） | 个人能力 | 已实现并自测 | `test_faults.py` 14 例 |
 | Web 第 12 分区「离线与补传」与整体页面 | 个人能力 | 已实现并做无头浏览器自测（293 项） | — |
 | 个人迁移模块 `personal_migration/`（五态 + 原观测时间 + msg_id 幂等） | 个人能力 | 已实现，纯标准库，61 项断言 | 不依赖 FastAPI / SQLite |
-| 第 16 周可用性协议、CSV 模板、指标脚本 | 个人能力 | 已实现并验证计算口径 | 真实参与者数据受外部条件限制（n=0） |
+| 第 16 周可用性协议、CSV 模板、指标脚本 | 个人能力 | 已实现并验证计算口径；2026-12-30 首次真实同伴测试（P01，n=1） | 报告 `docs/usability_week16_report.md`；小样本仅作改进线索 |
 | 现场真机烧录 / 按键 / LCD / 板端 outbox 观测 | 外部条件 | 待现场 | 能力已在代码与编译层面就绪，缺板子/现场时间 |
 | 物理拔网线验证 | 外部条件 | 待现场 | 服务端已用真闸门注入验证同口径拒绝与补传 |
 | VPS 公网部署 | 外部条件 | 已部署（仓库外，2026-12-30 同步当前服务端并重启，资源哈希与仓库对齐） | 局域网口径同样可完整验收；VPS 侧视觉/语音需本机 `run_worker.bat` 常驻 |
 | 端侧推理 / 真实 GNSS / 4G 双链路 | 未完成能力（缺硬件 / 未实现） | 未完成 | 不靠参考环境补；如实列入未完成清单 |
-| 真实同伴测试 | 外部条件（需自愿成年同伴） | 未开展（n=0） | 不补造 |
+| 真实同伴测试 | 外部条件（需自愿成年同伴） | 已开展 1 位（P01，n=1，2026-12-30） | 不补造；样本小，建议扩样 |
 
 ---
 

@@ -328,12 +328,30 @@ ENGINEERING_ISSUES = [
     },
     {
         "id": "E3",
-        "issue": "同伴测试数据尚未采集：sessions.csv 仅表头，真实指标为 n=0",
-        "evidence": "docs/usability/round2/sessions.csv 0 数据行；usability_metrics.py 拒绝为 0 样本计算",
-        "evidence_request_id": "—",
-        "suggestion": "按 protocol 完成自愿成年同伴测试后填入真实行并重新运行脚本与 --report",
-        "status": "待补（不得补造）",
-        "priority": "必修",
+        "issue": "同伴测试样本仍只有 1 位参与者（P01，5 条场景记录，n=1）：只够做描述与排坑，不可外推到总体用户",
+        "evidence": "docs/usability/round2/sessions.csv（P01 5 行）；docs/usability/round2/obs_P01.md；脚本对 0 样本仍按契约拒算（exit 3）",
+        "evidence_request_id": "P01",
+        "suggestion": "继续按 protocol 招募第 2 位以上 ≥18 岁自愿同伴补样，补测后重跑 usability_metrics.py --report",
+        "status": "已采集 n=1（待扩样）",
+        "priority": "中",
+    },
+    {
+        "id": "E4",
+        "issue": "断网期间在页面提交按需采集：任务停在「已提交」55 s 后「超时」，未提示设备离线导致无法下发、恢复后也不会补执行，也无任务级「已存本地/待补传」口径",
+        "evidence": "P01 场景 4 观察（docs/usability/round2/obs_P01.md）；task 11a19ba5f5944d979f52f2b6156fc70b capture timeout（07:54:21 创建→07:55:21）；sessions.csv P01「断网操作与恢复补传」success=false",
+        "evidence_request_id": "11a19ba5f5944d979f52f2b6156fc70b",
+        "suggestion": "任务卡在离线时给出明确文案（设备离线/当前无法下发；控制任务恢复后不补执行；板端已产生的观测走 outbox 补传），并区分「等待领取」与「设备不可达」",
+        "status": "待修复",
+        "priority": "高",
+    },
+    {
+        "id": "E5",
+        "issue": "断网持久化（注入 1800 s、队列上限 64）下板端自报丢弃 109 条（dropped）；页面已注明该计数为板端自报、服务端无法独立复核",
+        "evidence": "P01 场景 4：/api/v1/sync/status outbox pending=0 flushed=65 dropped=109 queue_limit=64 spool_available=true；obs_P01.md",
+        "evidence_request_id": "ob-0be59597f9e75ae2",
+        "suggestion": "页面在 outbox 丢弃计数 >0 时给出「容量不足导致丢弃」说明与容量建议；固件 dropped 定义写入文档",
+        "status": "待评估",
+        "priority": "中",
     },
 ]
 
@@ -360,7 +378,7 @@ def render_report(result, csv_path, zero_sample):
         lines.append("- 本轮数据来自真实同伴测试记录（`%s`），共 %d 行、%d 位参与者（%s）。"
                      % (rel_csv, result["csv_rows"], result["participant_count"],
                         ", ".join(result["participants"])))
-        lines.append("- 所有数据由观察者现场按协议记录；未补造、未复制他人数据。")
+        lines.append("- 数据来自参与者当场操作与观察者整理（`docs/usability/round2/obs_P*.md`），证据按 `evidence_request_id` 与服务端记录核对；未补造、未复制他人数据。")
         lines.append("- 样本量小，只用于改进本界面与流程，**不可外推到总体用户**。")
     lines.append("")
     lines.append("## 二、两轮对比")
@@ -411,6 +429,8 @@ def render_report(result, csv_path, zero_sample):
         lines.append("- 运行脚本输出示例：`ERR 样本数=0：sessions.csv 只有表头，没有真实参与者记录；不计算指标、不生成假数据`（退出码 3；仅 `--report ... --allow-empty` 允许写出本「待测」报告）。")
     else:
         lines.append("- 本次运行：读取 `%s`，校验列/布尔/数值/场景/尝试序号全部通过；逐行统计结果见第三节（JSON 可用 `--json` 获取）。" % rel_csv)
+        lines.append("- 口径备注：本轮 `wait_s` 未用秒表计时，由页面时间戳差值推算（逐行见 `notes` 列）；`success` / `state_understood` / `false_trigger` / `recovery_success` 按 `docs/usability_week16_protocol.md` 第六节口径由观察者记录。")
+        lines.append("- 流程偏差（如实）：场景 4 的 `offline` 注入由参与者在页面上自行点击（协议要求主持人注入）；`esp32s3-eye-0001` 为正式库真设备号（场景 2/3 需真板领取任务，未改用测试设备号）。")
     lines.append("")
     lines.append("## 五、问题—证据—建议表")
     lines.append("")
@@ -422,6 +442,7 @@ def render_report(result, csv_path, zero_sample):
             it["suggestion"], it["priority"], it["status"]))
     lines.append("")
     lines.append("> 说明：E1/E2 来自第 15 周确定性故障测试（`server/test_faults.py`，模拟请求）中工程自测暴露并修复的小问题，**不是同伴测试样本**；")
+    lines.append("> E4/E5 来自 2026-12-30 同伴测试 P01（`docs/usability/round2/obs_P01.md`）真实暴露的页面提示缺口与 outbox 容量口径；")
     lines.append("> 同伴测试暴露的问题须按观察表与 `sessions.csv` 的 `evidence_request_id` 补入本表，并记录修复前后对照。")
     lines.append("")
     lines.append("## 六、小样本 / 不可外推声明")

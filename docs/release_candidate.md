@@ -53,7 +53,7 @@
 | `python server/e2e_acceptance.py --base http://127.0.0.1:8766 --label local_ref` | **PASS**：27 通过 / 0 失败 / 1 说明（A5 板端固件自报待上板）；记录 [`docs/acceptance_week18/run_local_ref_20261221-111357.md`](acceptance_week18/run_local_ref_20261221-111357.md)（本机临时 uvicorn + 临时库；口径 `script_simulated_device_http` / `server_injected` / `script_simulated_outbox`，**非真机**） |
 | `python server/demo_sync.py` | 8/8 步通过（近端临时 uvicorn；`source=injected`，无板演示；见 `docs/joint_test_week15.md` 第四节说明） |
 | `python personal_migration/test_module.py` | 全部通过 61 项断言（纯标准库；不依赖 FastAPI / SQLite） |
-| `python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --json` | 0 样本按契约拒绝计算（退出码 3；`--allow-empty` 可生成诚实的 n=0 报告 `docs/usability_week16_report.md`） |
+| `python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --report docs/usability_week16_report.md` | 真实同伴 P01 5 行 / 1 人：完成率 4/5、首次 4/5、状态理解 5/5、误触发 0/5、恢复 1/1、等待中位数 189 s（含 Wilson 区间）；0 样本仍按契约拒绝（退出码 3；`--allow-empty` 只写 n=0 待测报告） |
 | `python check_secrets.py` | 干净（源码默认值仍是占位符，未发现内网地址） |
 | `build_idf.bat`（ESP-IDF v5.4.3） | 2026-12-30 13:47 全量重编 `BUILD_EXIT=0`（0x186b40 B，75% free，含 `week18-rc1` 串）；随后 `flash_idf.bat COM3` 烧录 `FLASH_EXIT=0`、`Hash of data verified`；bin SHA-256 `fa5512f6…` |
 | `python server/e2e_acceptance.py --base http://123.58.43.162/groups/zhouxiaoshan --device esp32s3-eye-accept --label site_run --basic …` | **PASS**：28 通过 / 0 失败 / 0 说明（VPS 现场，A5 真板自报 `week18-rc1` / `Dec 30 2026 13:47:08`；记录 [`docs/acceptance_week18/run_site_run_20261230-142832.md`](acceptance_week18/run_site_run_20261230-142832.md)；C/D 仍为脚本模拟板端 HTTP + 服务端注入） |
@@ -70,7 +70,7 @@
 - **固件已烧录，上板现场观测仍有余项**：2026-12-30 `flash_idf.bat COM3` 烧录 `week18-rc1` 成功（`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `fa5512f6…`）；上电后已见周期上传 201、`[sync] report` 201、`[outbox]` 补传 `flushed=2`，`site_run` A5 已 PASS。仍待现场留档：LCD `NET:-- / OUT:N / LOOP:QUEUED`、板端 outbox 落盘与断电恢复、`expired_locally`、真实 `applied_at_ms` 回执、物理拔网线补验，见 `docs/joint_test_week15.md` §6 与 `reference_env.md` §3。
 - **端侧推理未接入**：视觉 / 语音推理运行在近端边缘主机（电脑），`target_device_inference=false`，保留「近端边缘验证，目标设备验收待补」。
 - **未实现能力**：真实 GNSS、4G 双链路切换（`switching_notice` 仅展示提示）。远程 VPS 已在仓库外按 `docs/vps_full_service_deploy.md` 部署，VPS 侧无 `vosk`/`torch`，视觉与语音推理需保持本机运行 `run_worker.bat`（`remote_worker.py`）。
-- **第 16 周用户测试 n=0**：协议、CSV 模板与指标脚本就绪；无真实参与者数据，不补造。
+- **第 16 周用户测试 n=1（P01）**：2026-12-30 1 位自愿成年同伴本人操作 5 场景（真板 `esp32s3-eye-0001` + 学校 VPS，`docs/usability/round2/obs_P01.md`）；样本小、不外推，建议再补同伴；暴露 E4（断网时任务卡提示缺口）、E5（outbox 丢弃 109）待处理。
 - **旧周待补真机证据**：第 8 周真机正常样本对照、第 9 周真语音协同与板端 ASK、第 10 周 `bssid` 上板、第 6 周实测首反馈耗时、第 12 周长窗口对照、第 3 周双人走查时间线（见 `docs/delivery_matrix.md` 第三节）。
 
 ---
@@ -102,8 +102,8 @@ python server/e2e_offline_check.py
 python personal_migration/test_module.py
 python personal_migration/replay_csv.py --csv personal_migration/sample_stream.csv
 
-# 第 16 周指标（0 样本诚实报告）
-python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --allow-empty --report docs/usability_week16_report.md
+# 第 16 周指标（真实同伴 P01，n=1）
+python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --report docs/usability_week16_report.md
 
 # 第 18 周验收（参考环境或现场真机）
 #   reference_env.md §2.1 启动隔离服务端后：
