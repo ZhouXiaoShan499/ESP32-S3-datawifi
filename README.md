@@ -77,7 +77,7 @@ data_capture_sim/
 │   ├── vision/                 # 视觉推理引擎（懒加载 TorchScript）+ 三档口径
 │   ├── models/vision/          # 模型产物（v1.2.0，进仓库，clone 即可推理）
 │   ├── train/                  # 数据合成 + 训练（复跑用，运行时不需要）
-│   ├── usability_metrics.py    # 第 16 周同伴测试指标（0 样本不计算任何比率）
+│   ├── usability_metrics.py    # 第 16 周同伴测试指标（真实同伴 n=1；0 样本不计算任何比率）
 │   ├── test_receive.py         # 单元自测
 │   ├── test_photos.py          # 拍照链路 + 画廊分页（offset / has_more）
 │   ├── test_capture_permission.py  # 按需拍照权限 / 审计
@@ -111,11 +111,11 @@ data_capture_sim/
     ├── offline_sync_week14.md          # 第 14 周：断网告知与补传（outbox / 幂等 / 注入 / 追溯）
     ├── joint_test_week15.md            # 第 15 周：重复/迟到/过期任务治理与故障归属
     ├── usability_week16_protocol.md    # 第 16 周：同伴测试方案
-    ├── usability_week16_report.md      # 第 16 周：体验报告（当前 n=0，不补造数据）
+    ├── usability_week16_report.md      # 第 16 周：体验报告（真实同伴 P01，n=1；不补造数据）
     ├── personal_explanation_week17.md  # 第 17 周：个人迁移说明（sensor_evidence 模块）
     ├── acceptance_week18/README.md     # 第 18 周：验收合并报告（第 1–18 周证据索引）
     ├── release_candidate.md            # 第 18 周：发布候选冻结（v1.0.0-rc1 / week18-rc1）
-    ├── usability/round2/               # 第 16 周：同伴测试观察模板与 sessions.csv（仅表头）
+    ├── usability/round2/               # 第 16 周：同伴测试观察模板、obs_P01.md 与 sessions.csv（P01 5 行）
     ├── ai_agent_work_log.md
     ├── manual_capture_task.md
     ├── realtime_photo_capture.md
@@ -439,9 +439,10 @@ AI 助手的 `query_context` 工具（问「为什么没有数据」「凭什么
 ### 可用性、个人迁移与第 18 周验收（第 16–18 周）
 
 - **第 16 周可用性**：同伴测试方案 [`docs/usability_week16_protocol.md`](docs/usability_week16_protocol.md)
-  与指标脚本 `server/usability_metrics.py`；`docs/usability/round2/sessions.csv` 当前只有表头，
-  报告 [`docs/usability_week16_report.md`](docs/usability_week16_report.md) 如实写 **n=0**：
-  0 样本不计算任何比率，不补造参与者或数据。
+  与指标脚本 `server/usability_metrics.py`；2026-12-30 首位真实同伴 P01 完成 5 场景（真板 + VPS），
+  `docs/usability/round2/sessions.csv` 5 行 + `obs_P01.md`；报告
+  [`docs/usability_week16_report.md`](docs/usability_week16_report.md) 为 **n=1**（完成率 4/5、状态理解 5/5、
+  误触发 0/5、恢复 1/1），小样本不外推，不补造参与者或数据；0 样本时脚本仍拒算。
 - **第 17 周个人迁移**：`personal_migration/` 把五态判据、原观测时间口径、补传标记与 `msg_id` 幂等
   抽成纯标准库模块（不依赖 FastAPI / SQLite / torch），配 CSV 时间序列回放与 61 项独立断言；
   说明见 [`docs/personal_explanation_week17.md`](docs/personal_explanation_week17.md)。
@@ -722,7 +723,7 @@ python server/e2e_device_check.py  # 真机验收（可选；无板则 SKIP）
 python server/e2e_live_check.py    # 直播自检
 python server/e2e_acceptance.py    # 第 18 周验收（默认 --base http://127.0.0.1:8000；参考环境与真机现场共用，真机项无板如实标 SKIP；运行记录写 docs/acceptance_week18/）
 python personal_migration/test_module.py  # 第 17 周个人迁移模块独立自测（61 项；纯标准库）
-python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --report docs/usability_week16_report.md  # 第 16 周可用性指标（0 样本不计算比率）
+python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --report docs/usability_week16_report.md  # 第 16 周可用性指标（真实同伴 P01，n=1；0 样本不计算比率）
 ```
 
 > 板端编译验证：`idf.py build`（根目录 `build_idf.bat` 会写 `build_log.txt`，末尾 `BUILD_EXIT=0` = 成功）。
@@ -754,7 +755,7 @@ python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --re
 - **第 13 周运行位置清单、本地/联网能力表与断网验收记录（必须本地可用的交互 · 目标端推理缺口如实标注）** → `docs/runtime_capabilities_week13.md`
 - **第 14 周断网告知与补传（outbox · msg_id 幂等 · 补传元数据 · 同步报告/状态/策略/注入/追溯/版本 · 页面第 12 分区）** → `docs/offline_sync_week14.md`
 - **第 15 周重复 / 迟到 / 过期任务治理与故障归属（任务终态 · late_for_task · 410 回执 · 确定性故障自测 F01–F14）** → `docs/joint_test_week15.md`
-- **第 16 周同伴测试方案与体验报告（5 个场景 · 匿名 CSV 模板 · 当前 n=0，不补造数据）** → `docs/usability_week16_protocol.md`、`docs/usability_week16_report.md`
+- **第 16 周同伴测试方案与体验报告（5 个场景 · 匿名 CSV 模板 · 真实同伴 P01，n=1，不补造数据）** → `docs/usability_week16_protocol.md`、`docs/usability_week16_report.md`
 - **第 17 周个人迁移说明（sensor_evidence 模块 · CSV 时间序列回放 · 61 项独立断言）** → `docs/personal_explanation_week17.md`（模块在 `personal_migration/`）
 - **第 18 周验收合并报告（第 1–18 周证据索引 · 参考环境 27 通过 / 真机现场待补）** → `docs/acceptance_week18/README.md`
 - **第 18 周发布候选冻结（v1.0.0-rc1 / week18-rc1 · 模型与页面哈希）** → `docs/release_candidate.md`

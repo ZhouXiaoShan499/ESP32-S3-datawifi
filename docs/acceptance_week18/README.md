@@ -15,10 +15,10 @@
 | 本机自测 / 无头浏览器 / 离线隔离 | ✅ 通过 | 服务端 14 个测试脚本全绿；`e2e_ui_check.py` 293 项；`e2e_offline_check.py` 5 项；`personal_migration/test_module.py` 61 项；`check_secrets.py` 通过；固件 `build_idf.bat` `BUILD_EXIT=0` |
 | 第 18 周验收（参考环境） | ✅ 通过 | `docs/acceptance_week18/run_local_ref_20261221-111357.md`：27 通过 / 0 失败 / 1 说明（板端固件自报 A5 待上板） |
 | 第 18 周验收（真机现场） | ✅ VPS 现场已跑（余下物理项待补） | `docs/acceptance_week18/run_site_run_20261230-142832.md`：**28 通过 / 0 失败 / 0 说明**（对学校 VPS 执行 `--label site_run`）；A5 由在线真板 `esp32s3-eye-0001` 自报 `week18-rc1` 转 PASS。**注意**：C/D 段仍是脚本经 HTTP 模拟板端（`script_simulated_device_http` / `server_injected` / `script_simulated_outbox`），物理拔网线、板端 LCD 与 outbox 落盘观测仍待补（见 §2.3） |
-| 第 16 周真实用户测试 | ⚠ **n=0 待测** | 协议 / CSV 模板 / 指标脚本已就绪；无真实同伴数据，不补造 |
+| 第 16 周真实用户测试 | ✅ 已测 1 位（P01，n=1；待扩样） | 协议 / CSV 模板 / 指标脚本已就绪；2026-12-30 1 位自愿成年同伴本人操作 5 场景，`docs/usability/round2/sessions.csv` 5 行 + `obs_P01.md`，报告重算 n=1；小样本不外推 |
 | 未完成能力 | ⚠ 如实列出 | 端侧推理、真实 GNSS、4G 双链路、物理拔网线现场验证（见 §6）；不宣称通过 |
 
-> 一句话：**服务端、页面、固件代码、参考环境与 VPS 现场验收（`site_run`，真板上线自报固件）已闭环；物理拔网线 / 板端 LCD·outbox 观测、第 16 周真实同伴测试与未完成能力仍如实标「待补 / 未完成」，不用模拟输出或近端推理充数。**
+> 一句话：**服务端、页面、固件代码、参考环境与 VPS 现场验收（`site_run`，真板上线自报固件）已闭环；第 16 周完成首位真实同伴测试（P01，n=1，待扩样）；物理拔网线 / 板端 LCD·outbox 观测与未完成能力仍如实标「待补 / 未完成」，不用模拟输出或近端推理充数。**
 
 ---
 
@@ -107,7 +107,7 @@ python server/e2e_acceptance.py --base http://<VPS>/groups/<账号> \
 | 13 | 运行位置与能力清单；外网不可达本地可用；端侧推理接入 | [`runtime_capabilities_week13.md`](../runtime_capabilities_week13.md) | `python server/e2e_offline_check.py`（5 项）；`test_agent.py`（解析模式）；`e2e_ui_check.py` | ⚠ 本地可用性 / 降级标注 / 能力表完成；**目标端真实推理接入记录待补**（如实保留「近端边缘验证，目标设备验收待补」） |
 | 14 | 断网明确告知；恢复后正确补传 | [`offline_sync_week14.md`](../offline_sync_week14.md) | `python server/test_sync.py`（11 组）；`python server/demo_sync.py`（无板演示，`source=injected`）；`e2e_ui_check.py`（第 12 分区）；本目录 `run_local_ref_*` D1–D10 | ✅ 服务端 / 页面 / 模拟板端 HTTP；⚠ 板端 LCD 与 SPIFFS/SD outbox 真机待补 |
 | 15 | 重复、迟到、过期任务治理；确定性故障自测；版本冻结 | [`joint_test_week15.md`](../joint_test_week15.md) | `python server/test_faults.py`（F01–F14 全通过）；`test_reminders.py`（19 项）；`test_faults.py` 真实暴露并修复 2 个服务端缺陷 + 3 处测试期望修正 | ✅ 服务端代码 / 确定性自测；⚠ 固件 `expired_locally`、控制任务不入 outbox、真实 `applied_at_ms` 上板待补 |
-| 16 | 可用性协议、观察模板与指标统计 | [`usability_week16_protocol.md`](../usability_week16_protocol.md)、[`usability/round2/`](../usability/round2/)、[`usability_week16_report.md`](../usability_week16_report.md) | `python server/usability_metrics.py`（校验 + Wilson 区间 + 0 样本拒绝计算）；`sessions.csv` 仅表头 | ⚠ 协议 / 模板 / 工具就绪；**真实同伴参与者 n=0（不补造）** |
+| 16 | 可用性协议、观察模板与指标统计 | [`usability_week16_protocol.md`](../usability_week16_protocol.md)、[`usability/round2/`](../usability/round2/)（[`sessions.csv`](../usability/round2/sessions.csv)、[`obs_P01.md`](../usability/round2/obs_P01.md)）、[`usability_week16_report.md`](../usability_week16_report.md) | `python server/usability_metrics.py --report docs/usability_week16_report.md`（P01 5 行 / 1 人，n=1）；0 样本仍拒绝计算 | ✅ 真实同伴 P01 完成 5 场景（真板 + VPS）；⚠ 样本小（n=1）待扩样；暴露 E4/E5 |
 | 17 | 个人项目迁移（五态 + 原观测时间 + `msg_id` 幂等/补传） | [`personal_explanation_week17.md`](../personal_explanation_week17.md)、`personal_migration/` | `python personal_migration/test_module.py`（61 项，纯标准库，不依赖 FastAPI / SQLite）；`replay_csv.py --csv sample_stream.csv` | ✅ 可独立拷走运行；含 F08 真实小修改 diff 与前后对照 |
 | 18 | 现场验收：一条正常任务 + 一条异常恢复；版本 / 运行位置 / 数据来源；合并报告与参考环境 | 本文件；[`release_candidate.md`](../release_candidate.md)；[`reference_env.md`](../../reference_env.md) | `python server/e2e_acceptance.py`；[`run_local_ref_20261221-111357.md`](run_local_ref_20261221-111357.md)（27 PASS / 0 FAIL / 1 INFO）；[`run_site_run_20261230-142832.md`](run_site_run_20261230-142832.md)（28 PASS / 0 FAIL / 0 INFO，VPS 现场 + 真板自报固件） | ✅ 参考环境 + VPS 现场验收；⚠ 物理拔网线 / 板端 LCD·outbox 观测待补 |
 
@@ -150,7 +150,7 @@ python server/e2e_acceptance.py --base http://<VPS>/groups/<账号> \
 | 4G 双链路切换 | **未实现** | `switching_notice` 只是「仅展示」注入，不拦请求、不冒充切换 | 需要 4G 模组与双链路管理；未实现前不宣称通过 |
 | 物理拔网线现场验证 | **待现场** | 已用服务端真闸门 `offline` 注入验证同口径（拒绝 + 补传 + 原观测时间）；注入不等同拔网线 | 现场按 §2.3 真机步骤补一次物理拔网线与记录 |
 | 真机烧录 / 上板记录 | **已烧录，上板现场验收待补** | 2026-12-21 `flash_idf.bat COM5` 烧录 `week18-rc1` 成功（`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `5eec8660…`）；上电联网后的现场观测未做，`e2e_acceptance.py` A5（板端自报固件版本）当前为 INFO | 板端上电联网后运行 `--label site_run`，A5 转 PASS，更新 `reference_env.md` §3 登记 |
-| 第 16 周真实同伴测试 | **待测（n=0）** | 无真实参与者样本，按口径不补造；指标脚本 0 样本拒绝计算 | 按 [`usability_week16_protocol.md`](../usability_week16_protocol.md) 执行后填 CSV 并重跑 `usability_metrics.py --report` |
+| 第 16 周真实同伴测试 | **已测 1 位（P01，n=1，待扩样）** | 2026-12-30 参与者本人操作 5 场景，`sessions.csv` 5 行 + `obs_P01.md`，已与 VPS 记录逐条核对；不补造 | 可再补 ≥1 位自愿成年同伴并重跑 `usability_metrics.py --report` |
 | 第 8 周真机正常样本 / 第 9 周真语音协同 / 第 6 周实测首反馈耗时 / 第 12 周长窗口对照 / 第 3 周双人走查时间线 | **待补** | 依 [`delivery_matrix.md`](../delivery_matrix.md) 第三节 | 现场有板时逐项补记录并更新矩阵 |
 | VPS 公网部署 | **已部署（仓库外）** | 本机 `vps_upload/` 已忽略不入库；VPS 无 `vosk`/`torch`，视觉/语音推理依赖本机常驻 `run_worker.bat`（`remote_worker.py`）；局域网口径同样可独立复现 | 会话外长期运行需保持 `run_worker.bat` 在线 |
 
@@ -190,13 +190,13 @@ python server/e2e_acceptance.py --base http://<VPS>/groups/<账号> \
 | 7 | 真机 outbox 补传全流程（LCD、SPIFFS/SD、断电）、物理拔网线、语音 `msg_id` 真机携带、板端 `applied_at_ms` | ⚠ 待现场 | `docs/joint_test_week15.md` §6 #1–#5；本文件 §2.3 |
 | 8 | 端侧推理未接入（当前为近端边缘主机推理） | ⚠ 未完成 | 本文件 §6；`docs/runtime_capabilities_week13.md` |
 | 9 | 真实 GNSS / 4G 双链路未实现 | ⚠ 未完成 | 本文件 §6；`docs/offline_sync_week14.md` §6 |
-| 10 | 真实用户测试样本为 0（不补造） | ⚠ 待测 | `docs/usability_week16_report.md`；`docs/usability_week16_protocol.md` |
+| 10 | 真实用户测试样本仅 1 位（P01，n=1；不补造） | ⚠ 已测待扩样 | `docs/usability_week16_report.md`；`docs/usability_week16_protocol.md` |
 
 ---
 
 ## 8. 诚实声明
 
-- 第 16 周报告中的 n=0 表示**没有**真实参与者数据，未补造任何参与者 / 样本 / 指标；第 9 周自动化基线已明确标为非用户样本。
+- 第 16 周报告现有 1 位真实同伴 P01（n=1）：参与者本人操作、证据可核对，未补造任何参与者 / 样本 / 指标；小样本不外推；第 9 周自动化基线已明确标为非用户样本。
 - 第 18 周参考环境运行记录（`run_local_ref_*`）由 `e2e_acceptance.py` 经 HTTP 模拟板端生成：正常任务 `script_simulated_device_http`、断网 `server_injected`、本地已存/补传 `script_simulated_outbox`，**不是真机实测**；页面 DOM 渲染由 `e2e_ui_check.py` 覆盖而非本脚本。
 - 视觉与语音推理运行在**近端边缘主机（电脑）**，如实保留「近端边缘验证，目标设备验收待补」，不冒充端侧推理验收。
 - 未实现 4G 双链路切换；`switching_notice` 仅为展示注入，不拦请求、不宣称通过。
