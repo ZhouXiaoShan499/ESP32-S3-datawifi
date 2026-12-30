@@ -1,7 +1,7 @@
 # 第 18 周验收合并报告（第 1–18 周证据索引）
 
 > 对象：`data_capture_sim`（ESP32-S3-EYE 固件 + FastAPI 服务端 + 原生 Web）
-> 口径日期：2026-12-21　分支：`feature/offline-sync-week14`（基于 `feat/position-five-state`）
+> 口径日期：2026-12-30（原冻结 2026-12-21）　分支：`main`（`43fc082`，原 `feature/offline-sync-week14` 及 PR #7/#8/#9/#10 已 squash 合并）
 > 主表：[`docs/delivery_matrix.md`](../delivery_matrix.md)　版本冻结：[`docs/release_candidate.md`](../release_candidate.md)
 > 外部条件补验登记：[`reference_env.md`](../../reference_env.md)
 
@@ -83,7 +83,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 
 | 周 | 主题 | 主证据文档 | 命令 / 运行证据 | 状态（如实） |
 |---|---|---|---|---|
-| 1 | 采集—存储—Web；远程部署 | [`vps_full_service_deploy.md`](../vps_full_service_deploy.md)、`README.md` 快速开始 | `python server/test_receive.py`；`python server/e2e_server_check.py` | ✅ 局域网远程可复现；真 VPS 未租用（迁移步骤已给） |
+| 1 | 采集—存储—Web；远程部署 | [`vps_full_service_deploy.md`](../vps_full_service_deploy.md)、`README.md` 快速开始 | `python server/test_receive.py`；`python server/e2e_server_check.py` | ✅ 局域网与远程 VPS 均已部署可复现（`vps_upload/` 不入库） |
 | 2 | Web 远程采集；请求—回执—完成/失败/超时 | [`manual_capture_task.md`](../manual_capture_task.md)、[`manual_capture_task_acceptance.md`](../manual_capture_task_acceptance.md) | `python server/test_receive.py` | ✅ |
 | 3 | 按键触发—本地反馈—远端显示—回应/取消 | [`loop_trigger_callback.md`](../loop_trigger_callback.md) | `python server/test_events.py`（33 项）；`e2e_ui_check.py`（事件闭环段） | ✅ 代码与自测；双人走查时间线待补 |
 | 4 | 自然语言映射「查记录」与「请求采集」 | [`ai_agent_work_log.md`](../ai_agent_work_log.md)、[`ai_agent_event_loop_fix_work_log.md`](../ai_agent_event_loop_fix_work_log.md) | `python server/test_agent.py`（26 项，含 `parser_mode` / `fallback_reason`） | ✅ |
@@ -108,7 +108,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 
 | 项 | 冻结值 |
 |---|---|
-| 分支 / 代码提交 | `feature/offline-sync-week14`；代码提交 `3933c89311c0509757955d95b7f8dc5e2ab0b395`（第 14–18 周代码 + 测试 + 脚本）；本报告所在文档提交见 `git log` |
+| 分支 / 代码提交 | `main` @ `43fc082`（由原 `feature/offline-sync-week14` 代码提交 `3933c89311c0509757955d95b7f8dc5e2ab0b395` 及 PR #7/#8/#9/#10 squash 合并而来；见 `git log`） |
 | 服务端版本 | `SERVER_VERSION = "v1.0.0-rc1"` |
 | 固件期望 / 固件 | `FW_EXPECTED_VERSION = "week18-rc1"`；`main/main.c` `FW_VERSION "week18-rc1"` + `FW_BUILD`（编译时间） |
 | 规则版本 | 上下文 `ctx-3`（R1–R10）；同步策略 `sync-v1`；提醒动作 5 个 |
@@ -143,7 +143,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 \
 | 真机烧录 / 上板记录 | **已烧录，上板现场验收待补** | 2026-12-21 `flash_idf.bat COM5` 烧录 `week18-rc1` 成功（`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `5eec8660…`）；上电联网后的现场观测未做，`e2e_acceptance.py` A5（板端自报固件版本）当前为 INFO | 板端上电联网后运行 `--label site_run`，A5 转 PASS，更新 `reference_env.md` §3 登记 |
 | 第 16 周真实同伴测试 | **待测（n=0）** | 无真实参与者样本，按口径不补造；指标脚本 0 样本拒绝计算 | 按 [`usability_week16_protocol.md`](../usability_week16_protocol.md) 执行后填 CSV 并重跑 `usability_metrics.py --report` |
 | 第 8 周真机正常样本 / 第 9 周真语音协同 / 第 6 周实测首反馈耗时 / 第 12 周长窗口对照 / 第 3 周双人走查时间线 | **待补** | 依 [`delivery_matrix.md`](../delivery_matrix.md) 第三节 | 现场有板时逐项补记录并更新矩阵 |
-| VPS 公网部署 | **未租用** | 当前为局域网远程口径；迁移步骤按 [`vps_full_service_deploy.md`](../vps_full_service_deploy.md) | 需要公网时迁移 |
+| VPS 公网部署 | **已部署（仓库外）** | 本机 `vps_upload/` 已忽略不入库；VPS 无 `vosk`/`torch`，视觉/语音推理依赖本机常驻 `run_worker.bat`（`remote_worker.py`）；局域网口径同样可独立复现 | 会话外长期运行需保持 `run_worker.bat` 在线 |
 
 ---
 

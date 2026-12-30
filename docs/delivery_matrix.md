@@ -2,9 +2,9 @@
 
 > 对象：`data_capture_sim`（ESP32-S3-EYE 固件 + FastAPI 服务端 + 原生 Web）
 > 依据：课程 12 周表 + 第 13 周课表（连接目标端推理与联网服务）+ 第 14–18 周课表（离线补传、联合测试与故障归属、可用性、个人迁移、验收）
-> 口径日期：2026-12-21　分支：`feature/offline-sync-week14`（基于 `feat/position-five-state`）
-> 部署口径：**本机即服务端（局域网远程）**，无租用 VPS；如后续租用 VPS，按
-> [`vps_full_service_deploy.md`](vps_full_service_deploy.md) 迁移即可，不重构。
+> 口径日期：2026-12-30（原冻结 2026-12-21）　分支：`main`（`43fc082`，由 `feature/offline-sync-week14` 及 PR #7/#8/#9/#10 squash 合并）
+> 部署口径：**局域网本机服务端可独立复现；同时已部署远程 VPS（`vps_upload/` 已忽略不入库，视觉/语音推理经本机 `remote_worker.py` 代跑）**。迁移与部署步骤见
+> [`vps_full_service_deploy.md`](vps_full_service_deploy.md)。
 > 合并验收报告：[`docs/acceptance_week18/README.md`](acceptance_week18/README.md)　版本冻结：[`docs/release_candidate.md`](release_candidate.md)　参考环境：[`reference_env.md`](../reference_env.md)
 > 本文档是答辩时的目录页：一行一周，四列可点击证据；行号以当前分支为准，代码变了以符号名为准。
 
@@ -14,7 +14,7 @@
 
 | 周 | 课表要求 | 实现位置（文件:行号） | 验收证据（命令或文件） | 状态 |
 |---|---|---|---|---|
-| 1 | 采集—存储—Web；部署到远程空间 | 上传与入库：`server/main.py:2983`（`POST /api/v1/upload`）、表 `uploads`/`samples`（`server/main.py:976`/`999`）；查询：`server/main.py:8189`（`GET /api/v1/uploads`）；Web 挂载：`server/main.py:643`（`/ui`）；页面：`server/static/index.html`、`server/static/app.js`；启动脚本：`start_server.bat`；部署文档：`docs/vps_full_service_deploy.md`、`README.md`「快速开始」 | `python server/test_receive.py`；`python server/e2e_server_check.py`；`README.md` 快速开始（局域网访问 `http://<本机IP>:8000/ui/`） | ✅ 局域网远程可复现；真 VPS 未租用（迁移清单已给） |
+| 1 | 采集—存储—Web；部署到远程空间 | 上传与入库：`server/main.py:2983`（`POST /api/v1/upload`）、表 `uploads`/`samples`（`server/main.py:976`/`999`）；查询：`server/main.py:8189`（`GET /api/v1/uploads`）；Web 挂载：`server/main.py:643`（`/ui`）；页面：`server/static/index.html`、`server/static/app.js`；启动脚本：`start_server.bat`；部署文档：`docs/vps_full_service_deploy.md`、`README.md`「快速开始」 | `python server/test_receive.py`；`python server/e2e_server_check.py`；`README.md` 快速开始（局域网访问 `http://<本机IP>:8000/ui/`） | ✅ 局域网与远程 VPS 均已部署可复现（`vps_upload/` 不入库，凭据隔离） |
 | 2 | Web 远程采集；请求—回执—完成/失败/超时 | 任务状态机：`server/main.py:4880`（`POST /tasks`）、`:5033`（`GET /tasks/next`）、`:5237` ack、`:5279` fail、`:5337` applied；惰性超时：`server/main.py:2516`（`_expire_stale_tasks`，上限 `TASK_DEFAULT_TIMEOUT_S` `:162`）；板端轮询：`main/main.c:5309`（`task_poll_task`） | `python server/test_receive.py`；`docs/manual_capture_task_acceptance.md`（含关机/重复点击/超时记录）；`docs/manual_capture_task.md` | ✅ |
 | 3 | 按键触发—本地反馈—远端显示—回应/取消 | 固件：`main/main.c:5527`（`loop_trigger_button_cb`）、`:5553`/`:5591`（回应/取消）、`:5735`（`loop_task`）、`:5388`–`:5454`（灯效）；服务端：`server/main.py:5511`（`POST /events/trigger`）、`:5594`（`POST /events/respond`）、`:5778`（`GET /events`）；页面：`server/static/index.html` `#panel-event` | `python server/test_events.py`（33 项）；`python server/e2e_ui_check.py`（事件闭环段）；`docs/loop_trigger_callback.md` | ✅ 代码与自测；文档里双人走查时间线待补 |
 | 4 | 自然语言分别映射「查记录」与「请求采集」 | 解析：`server/agent/nlu.py:47`（`NLUParser.parse`，返回 `parser_mode`/`parser_model`/`fallback_reason`）、`:159`/`:173`–`186`（位置/坐标问法 → `query_context`）；路由与工具注册：`server/agent/router.py:23`–`:30`（12 个受限工具）；工具：`server/agent/tools/query_history.py:8`/`:89`、`capture.py:11`、`photo.py:11`、`task.py:11`/`:225`/`:248`、`events.py:12`/`:71`、`context.py:19`/`:47`；提示词：`server/agent/prompt.py:23`/`:155`（`.replace("{allowed_devices}", …)` 修复真实 LLM 模板花括号 KeyError）；接口：`server/agent/api.py:199`（`POST /agent/chat`）、`:350`/`:463`（响应带实际解析模式三字段） | `python server/test_agent.py`（26 项，含位置/坐标 4 例防编造坐标、`parser_mode` / `fallback_reason` / LLM 模拟成功 / LLM 调用失败回退 / `/clarify`）；`docs/ai_agent_work_log.md`；`docs/ai_agent_event_loop_fix_work_log.md` | ✅ |
@@ -117,7 +117,7 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 --device <真�
 
 ---
 
-## 五、第 14–18 周新增证据（2026-12-21，`feature/offline-sync-week14`）
+## 五、第 14–18 周新增证据（2026-12-21，已 squash 合并至 `main`）
 
 代码提交：`3933c89311c0509757955d95b7f8dc5e2ab0b395`；版本冻结与完整自测清单见
 [`release_candidate.md`](release_candidate.md)，合并验收报告见

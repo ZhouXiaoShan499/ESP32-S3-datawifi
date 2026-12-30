@@ -1,6 +1,6 @@
 # 第 18 周发布候选（Release Candidate）冻结说明
 
-> 口径日期：2026-12-21　分支：`feature/offline-sync-week14`（基于 `feat/position-five-state`）
+> 口径日期：2026-12-30（原冻结 2026-12-21）　分支：`main`（`43fc082`，原 `feature/offline-sync-week14` 及 PR #7/#8/#9/#10 已 squash 合并）
 > 代码提交：`3933c89311c0509757955d95b7f8dc5e2ab0b395`
 > （`feat(sync): 第15周重复/迟到/过期任务治理 + 确定性故障自测与演示脚本`，含第 14–18 周代码、测试与脚本；
 > 第 14 周设计与验收文档、第 15–18 周文档与 `personal_migration/`、`reference_env.md`、本文件在其后的文档提交中，见 `git log`）
@@ -68,7 +68,7 @@
 - **参考环境 ≠ 真机**：第 18 周验收运行记录由脚本经 HTTP 模拟板端生成；真机现场验收（`--label site_run`）待补，板端固件自报（A5）待上板转 PASS。
 - **固件已烧录，上板现场观测待补**：2026-12-21 `flash_idf.bat COM5` 烧录 `week18-rc1` 成功（`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `5eec8660…`）；上电联网后的 LCD（`NET:-- / OUT:N / LOOP:QUEUED`）、板端 outbox（SPIFFS/SD）、`expired_locally`、真实 `applied_at_ms` 回执、物理拔网线补验与 `site_run`（A5 转 PASS）仍待现场记录，见 `docs/joint_test_week15.md` §6 与 `reference_env.md` §3。
 - **端侧推理未接入**：视觉 / 语音推理运行在近端边缘主机（电脑），`target_device_inference=false`，保留「近端边缘验证，目标设备验收待补」。
-- **未实现能力**：真实 GNSS、4G 双链路切换（`switching_notice` 仅展示提示）、VPS 公网部署（局域网口径，迁移手册已给）。
+- **未实现能力**：真实 GNSS、4G 双链路切换（`switching_notice` 仅展示提示）。远程 VPS 已在仓库外按 `docs/vps_full_service_deploy.md` 部署，VPS 侧无 `vosk`/`torch`，视觉与语音推理需保持本机运行 `run_worker.bat`（`remote_worker.py`）。
 - **第 16 周用户测试 n=0**：协议、CSV 模板与指标脚本就绪；无真实参与者数据，不补造。
 - **旧周待补真机证据**：第 8 周真机正常样本对照、第 9 周真语音协同与板端 ASK、第 10 周 `bssid` 上板、第 6 周实测首反馈耗时、第 12 周长窗口对照、第 3 周双人走查时间线（见 `docs/delivery_matrix.md` 第三节）。
 
@@ -118,6 +118,6 @@ python check_secrets.py
 
 ## 5. 发布流程
 
-1. 本 RC 位于分支 `feature/offline-sync-week14`（基于 `feat/position-five-state`），按 GitHub Flow 推送并发起 PR 到 `main`，不直接向 `main` 提交。
+1. 本 RC 原在分支 `feature/offline-sync-week14` 冻结，现已连同 PR #7/#8/#9/#10 一并 squash 合并至 `main`（`43fc082`）；后续改动仍按 GitHub Flow 走 PR 到 `main`，不直接向 `main` 提交。
 2. 现场真机验收通过后，将 `run_site_run_*.md` 纳入 `docs/acceptance_week18/`，并在 `reference_env.md` §3 与 `docs/delivery_matrix.md` 更新对应行。
 3. 任何口径变更（规则版本、补传阈值、接口字段）须同步更新 `ctx-* / sync-*` 版本号、本冻结表与测试断言。

@@ -344,7 +344,7 @@ def render_report(result, csv_path, zero_sample):
     lines = []
     lines.append("# 第 16 周：任务与运行数据检验体验报告")
     lines.append("")
-    lines.append("> 生成时间：%s　生成脚本：`server/usability_metrics.py`")
+    lines.append("> 生成时间：%s　生成脚本：`server/usability_metrics.py`" % now)
     lines.append("> 输入：`%s`（%d 行有效记录，%d 位匿名参与者）"
                  % (rel_csv, result["csv_rows"], result["participant_count"]))
     lines.append("> 方案与口径：`docs/usability_week16_protocol.md`")
