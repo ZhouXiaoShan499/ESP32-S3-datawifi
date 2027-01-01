@@ -654,7 +654,16 @@ static float s_latest_accel_x;
 static float s_latest_accel_y;
 static float s_latest_accel_z;
 static uint32_t s_sample_count;
-static uint64_t s_base_timestamp_ms;          /* NTP-anchored base timestamp for sample #0 */
+/* 样本时间戳 = 单调钟 + 映射偏移（见 clock_map_rebase_locked()）。
+ * 旧实现是「会话锚点 + 样本序号 × 10 ms」合成：采样循环实际节奏略慢于 100 Hz
+ * 且受 SD/相机抖动影响，时间戳相对真实时钟持续落后（现场 4 h 落后 23.5 s，
+ * 超过服务端 15 s「补传」判定线）；复位后 RTC 带回的有效而偏慢的纪元也会
+ * 让 SNTP 任务误以为已对时而跳过对时。详见「样本时间戳时钟映射」一节。 */
+static int64_t  s_clock_offset_ms;              /* epoch_ms − esp_timer_ms（s_state_mutex 保护） */
+static bool     s_clock_mapped;                 /* s_clock_offset_ms 是否已初始化 */
+static volatile bool     s_clock_rebase_pending;/* SNTP 对时回调置位：下次取时间戳前重算 */
+static volatile uint32_t s_sntp_sync_count;     /* 本次开机 SNTP 成功同步次数（含周期重同步） */
+static volatile uint32_t s_sntp_last_sync_up_s; /* 最近一次对时成功的开机秒数（失联检测用） */
 static char s_status_text[UI_TEXT_LEN];
 static char s_file_path[FILE_PATH_LEN];
 static char s_time_str[64];
@@ -1442,6 +1451,20 @@ static void wifi_init_sta(void)
  *   → 成功就刷新 LCD 时间并每 30 s 复查」。重试用 esp_netif_sntp_start()，它内部
  *  是 sntp_stop() + sntp_init()，即真正重新解析域名并发一次新请求（否则
  *  sntp_init() 在 PCB 已存在时会直接返回，不会再发请求）。
+ *
+ *  2027-01-01 补修（现场：复位后时钟落后 96 s、开机 4 h 漂移 23.5 s，实时上传
+ *  全被服务端标成「补传」）：
+ *   1) 「已同步」不再只看 time() >= 2020：软件复位后 RTC 会带回一个有效但偏慢
+ *      的纪元，旧逻辑据此直接跳过 SNTP，本次开机永远不再对时。现在必须
+ *      **本次开机真的收到过 SNTP 回调**（s_sntp_sync_count > 0）才算已同步，
+ *      refresh_time_str() / 时钟观测的 synced 口径随之收紧。
+ *   2) 已同步后 lwIP 默认 1 h 才自动重对一次（RC 慢钟 1 h 能漂 ~6 s，已经会
+ *      触发服务端 15 s 的补传判定）。改用 sntp_set_sync_interval() 把间隔缩到
+ *      SNTP_RESYNC_INTERVAL_MS（10 min）；本任务再兜一层「连续 3 个周期没对上
+ *      就强制重新发起」。
+ *   3) 首次请求不再白等 10 s：init（start=false）之后立刻 esp_netif_sntp_start()。
+ *   4) 每次 SNTP 回调都置 s_clock_rebase_pending，采样循环按新钟重算时间戳映射
+ *      （见「样本时间戳时钟映射」一节）——开机/复位后不必再停一次采集重开会话。
  * ================================================================ */
 
 /* epoch 小于此值即视为「没同步」：未同步时 time() 是从 1970 起算的上电时长，
@@ -1452,6 +1475,11 @@ static void wifi_init_sta(void)
 #define SNTP_RETRY_MIN_MS        5000     /* 首次失败后 5 s 重试 */
 #define SNTP_RETRY_MAX_MS        60000    /* 退避上限 60 s（一直重试，不放弃） */
 #define SNTP_RESYNC_CHECK_MS     30000    /* 已同步后的复查周期 */
+/* 已同步后的周期重对间隔：RTC 慢钟实测漂移约 0.16%/h，10 min 内 < 1 s，
+ * 远低于服务端「补传」判定线 BACKFILL_FLAG_S（15 s）。连续 3 个周期都没对上
+ * （SNTP_STALE_MULT）就判为失联，由任务强制重新发起一轮请求。 */
+#define SNTP_RESYNC_INTERVAL_MS  600000   /* 10 min */
+#define SNTP_STALE_MULT          3
 #define SNTP_TASK_STACK          4096
 #define SNTP_TASK_PRIO           4
 
@@ -1482,7 +1510,11 @@ static void refresh_time_str(void)
 {
     char buf[64];
     format_time_str(buf, sizeof(buf));
-    bool synced = (time(NULL) >= SNTP_MIN_VALID_EPOCH_S);
+    /* 「已同步」= 本次开机真的被 SNTP 对过时。只看 time() 是否像真实 epoch 不够：
+     * 软件复位后 RTC 会带回一个有效但偏慢的纪元（实测落后 96 s），那只是
+     * 「钟有值」，不代表对过时（见本节省首说明）。 */
+    bool synced = (time(NULL) >= SNTP_MIN_VALID_EPOCH_S)
+                  && (s_sntp_sync_count > 0);
 
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
@@ -1496,16 +1528,23 @@ static void refresh_time_str(void)
 
 static void time_sync_notification_cb(struct timeval *tv)
 {
-    /* 在 tcpip 线程里被回调：只打日志（系统时间已由 lwIP 设好，
-     * LCD/状态由 sntp_sync_task 负责刷新）。把同步到的时刻打进日志，
-     * 现场用串口就能确认板子时间对不对，不必去看网页。 */
+    /* 在 tcpip 线程里被回调（IDF 的 sntp_sync_time(): 先 settimeofday 再调本回调，
+     * 所以此刻 gettimeofday 已是新时间）。这里只做三件轻活：
+     *   ① 计数 + 记时刻 → 让 refresh_time_str / 任务知道「本次开机真的对过时」；
+     *   ② 置重锚标志 → 采样循环下一次取时间戳前按新钟重算 epoch−单调钟映射；
+     *   ③ 打日志：串口直接能看到同步到的时刻，不必去看网页。
+     * 不在这里取 s_state_mutex，也不做耗时操作（tcpip 线程不能被阻塞）。 */
     char buf[64] = {0};
     struct tm timeinfo;
     time_t sec = tv ? (time_t)tv->tv_sec : time(NULL);
     if (localtime_r(&sec, &timeinfo) != NULL) {
         strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
     }
-    ESP_LOGI(TAG, "SNTP time synchronized: %s (UTC+8)", buf);
+    s_sntp_sync_count++;
+    s_sntp_last_sync_up_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    s_clock_rebase_pending = true;
+    ESP_LOGI(TAG, "SNTP time synchronized: %s (UTC+8) sync#=%u", buf,
+             (unsigned)s_sntp_sync_count);
 }
 
 /* SNTP 同步任务：永不放弃地重试，成功后持续刷新 LCD 时间。
@@ -1521,13 +1560,27 @@ static void sntp_sync_task(void *arg)
     bool inited = false;
     int retry_ms = SNTP_RETRY_MIN_MS;
 
-    ESP_LOGI(TAG, "SNTP task started: server=%s, retry %d ms -> %d ms",
-             SNTP_SERVER, SNTP_RETRY_MIN_MS, SNTP_RETRY_MAX_MS);
+    ESP_LOGI(TAG, "SNTP task started: server=%s, retry %d ms -> %d ms, resync every %d s",
+             SNTP_SERVER, SNTP_RETRY_MIN_MS, SNTP_RETRY_MAX_MS,
+             SNTP_RESYNC_INTERVAL_MS / 1000);
+
+    /* lwIP 的自动重对间隔默认取 CONFIG_LWIP_SNTP_UPDATE_DELAY（1 h）。在首次
+     * init/start 之前改小：sntp_recv() 收到响应后按这个值排下一次请求。 */
+    sntp_set_sync_interval(SNTP_RESYNC_INTERVAL_MS);
 
     while (true) {
-        /* 已同步：lwIP 会按 SNTP_UPDATE_DELAY(1 h) 自动再同步，这里只把时间刷到
-         * LCD 上，并低频复查（掉电/时钟被改时能及时发现并回到重试分支）。 */
-        if (time(NULL) >= SNTP_MIN_VALID_EPOCH_S) {
+        /* 「已同步」= 本次开机真的收到过 SNTP 回调（见本节注释 1），并且最近没失联
+         * （lwIP 每 SNTP_RESYNC_INTERVAL_MS 自动重对，回调会刷新 last_sync）。 */
+        bool synced_once = (s_sntp_sync_count > 0);
+        bool stale = false;
+        if (synced_once) {
+            uint32_t now_up_s = (uint32_t)(esp_timer_get_time() / 1000000);
+            stale = (now_up_s - s_sntp_last_sync_up_s)
+                    > (uint32_t)(SNTP_RESYNC_INTERVAL_MS / 1000) * SNTP_STALE_MULT;
+        }
+
+        if (synced_once && !stale) {
+            /* 已同步：只把时间刷到 LCD，并低频复查（RTC 被清/时钟失联时能发现） */
             bool was_synced = false;
             if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
                 was_synced = s_time_synced;
@@ -1539,14 +1592,14 @@ static void sntp_sync_task(void *arg)
                     set_status_locked("Time synced");
                     xSemaphoreGive(s_state_mutex);
                 }
-                refresh_ui();      /* 同步成功：立刻把正确时间画到 LCD 上 */
+                refresh_ui();      /* 首次同步成功：立刻把正确时间画到 LCD 上 */
             }
             retry_ms = SNTP_RETRY_MIN_MS;
             vTaskDelay(pdMS_TO_TICKS(SNTP_RESYNC_CHECK_MS));
             continue;
         }
 
-        /* 未同步：先等 Wi-Fi 拿到 IP（DHCP 成功），否则 SNTP 连域名都解析不了 */
+        /* 需要（首次 / 失联后强制 / 复位后 RTC 不可信）对时：先等 Wi-Fi 拿到 IP */
         if (!s_wifi_connected || !s_wifi_link_up) {
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
@@ -1561,14 +1614,16 @@ static void sntp_sync_task(void *arg)
                 continue;
             }
             inited = true;
-        } else {
-            /* 显式重启客户端 = sntp_stop() + sntp_init()：立刻重新解析域名并发出
-             * 一次真正的新请求（lwIP 自己的重试节奏是 15 s 且不可观测）。 */
-            esp_netif_sntp_start();
         }
 
+        /* 显式重启客户端 = sntp_stop() + sntp_init()：立刻重新解析域名并发出一
+         * 次真正的新请求（lwIP 自己的重试节奏是 15 s 且不可观测）。init 用
+         * start=false 时不会自己发请求，所以首次也走这里，不再白等 10 s。 */
+        esp_netif_sntp_start();
+
+        uint32_t before = s_sntp_sync_count;
         esp_err_t err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(SNTP_SYNC_ATTEMPT_MS));
-        if (err == ESP_OK || time(NULL) >= SNTP_MIN_VALID_EPOCH_S) {
+        if (err == ESP_OK || s_sntp_sync_count != before) {
             continue;   /* 下一轮循环开头统一刷新 LCD / 状态文本 */
         }
 
@@ -4349,6 +4404,59 @@ static int64_t manual_now_epoch_ms(void)
     return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
+/* ================================================================
+ *  样本时间戳时钟映射（第 14 周补修，2027-01-01）
+ *
+ *  旧实现：会话第一个样本取 gettimeofday 记作锚点 s_base_timestamp_ms，
+ *  之后每个样本的时间戳 = 锚点 + 样本序号 × 10 ms。问题：
+ *   1) 采样循环实际节奏略慢于 100 Hz（且有 SD 写盘/相机等抖动），按序号合成
+ *      的时间戳相对真实时钟持续落后 —— 现场 4 h 落后 23.5 s，超过服务端
+ *      BACKFILL_FLAG_S(15 s)，每条实时上传都被标成「补传」；
+ *   2) 锚点在会话开始时取一次就不再变：开机时 SNTP 还没同步（锚到 1970）或
+ *      软件复位后 RTC 带回偏慢纪元（实测落后 96 s），整段会话都错下去；
+ *   3) 服务端「原观测时间 / 补传延迟」全靠这个 ts 算，错了整条链都不可信。
+ *
+ *  现在：ts_ms 由单调钟映射到墙钟，不再按序号合成：
+ *      ts_ms = s_clock_offset_ms + esp_timer_get_time() / 1000
+ *  offset = 当前 epoch(ms) − 单调钟(ms)，在以下时刻重算：
+ *    - 每次 SNTP 对时成功（time_sync_notification_cb 置 s_clock_rebase_pending）；
+ *    - 每次新采样会话开始（顺带刷新一次，等同旧实现的「会话锚定」）。
+ *  单调钟本身不回跳，所以两次重锚之间 ts 严格递增、diff 跟着真实采样节奏走
+ *  （约 10 ms）；SNTP 把时钟往前后步进时 ts 跟着对齐真实时间（串口 `[clock]`
+ *  日志会打 offset 变化量）。这样开机未对时、复位后 RTC 偏慢都能自愈，
+ *  不必停采集重开会话。
+ *  调用方必须持有 s_state_mutex（采样循环取时间戳时本来就在锁内）。
+ * ================================================================ */
+static void clock_map_rebase_locked(void)
+{
+    int64_t epoch = manual_now_epoch_ms();
+    int64_t mono  = (int64_t)(esp_timer_get_time() / 1000);
+    int64_t off   = epoch - mono;
+
+    if (s_clock_mapped) {
+        int64_t shift = off - s_clock_offset_ms;
+        if (shift != 0) {
+            /* 对时把时钟步进 / 回退了多少：现场看这一行就知道原始时间对不对 */
+            ESP_LOGI(TAG, "[clock] time base re-anchored: epoch=%" PRId64
+                          " ms shift=%+" PRId64 " ms (SNTP syncs=%u)",
+                     epoch, shift, (unsigned)s_sntp_sync_count);
+        }
+    } else {
+        ESP_LOGI(TAG, "[clock] time base anchored: epoch=%" PRId64 " ms (synced=%d)",
+                 epoch, (int)s_time_synced);
+    }
+    s_clock_offset_ms = off;
+    s_clock_mapped = true;
+}
+
+static uint64_t clock_map_now_ms_locked(void)
+{
+    if (!s_clock_mapped) {
+        clock_map_rebase_locked();
+    }
+    return (uint64_t)(s_clock_offset_ms + (int64_t)(esp_timer_get_time() / 1000));
+}
+
 static manual_state_t manual_capture_state(void)
 {
     manual_state_t state;
@@ -7044,15 +7152,14 @@ static void sampler_task(void *arg)
             bool gate_open = (s_collecting || manual_capture_is_active());
 
             /* A gate that opens after being closed starts a brand-new sampling
-             * session, so its timestamp anchor (s_base_timestamp_ms, taken at
-             * the first sample of a session) must be taken again. The button /
-             * SD session start_* paths zero s_sample_count themselves, but an
-             * on-demand capture claims the sampler while the board is idle, so
-             * without this its timestamps would keep counting from the previous
-             * session (s_base_timestamp_ms + n * 10 ms) and land in the past -
-             * the server rejects such a batch with "ts_ms is older than the
-             * task creation time". A session that never stopped (s_collecting
-             * stays true across a manual capture) keeps its timeline. */
+             * session: s_sample_count / s_upload_count are zeroed and the block
+             * below refreshes the timestamp clock mapping on the first sample.
+             * The button / SD session start_* paths zero s_sample_count
+             * themselves, but an on-demand capture claims the sampler while the
+             * board is idle, so without this its upload window would carry a
+             * partial second over from the last session. A session that never
+             * stopped (s_collecting stays true across a manual capture) keeps
+             * its timeline. */
             if (gate_open && !gate_was_open) {
                 s_sample_count = 0;
                 s_upload_count = 0;
@@ -7087,19 +7194,27 @@ static void sampler_task(void *arg)
                     continue;
                 }
 
-                /* 2. Anchor base timestamp on first sample of the session */
+                /* 2. 时间戳：单调钟 → 墙钟映射（见「样本时间戳时钟映射」一节）。
+                 *    不再用「会话锚点 + 样本序号 × 10 ms」：那样会在采样节奏
+                 *    略慢于 100 Hz 时持续漂移，且开机未对时 / 复位后 RTC 偏慢
+                 *    的整段会话都错。
+                 *    - 新会话首样本：按当前钟重算映射（等同旧的「会话锚定」）
+                 *      并丢掉未满的 1 s 周期窗口；
+                 *    - SNTP 刚对完时（pending）：等到周期批次边界再切到新钟，
+                 *      避免同一批样本的 t_ms 里突然出现一个大跳变。 */
                 if (s_sample_count == 0) {
-                    struct timeval tv;
-                    gettimeofday(&tv, NULL);
-                    s_base_timestamp_ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+                    s_clock_rebase_pending = false;
+                    clock_map_rebase_locked();
                     /* New capture session: start a fresh 1 s upload window. */
                     s_upload_count = 0;
+                } else if (s_clock_rebase_pending && s_upload_count == 0) {
+                    s_clock_rebase_pending = false;
+                    clock_map_rebase_locked();
                 }
-                
-                /* Generate strictly monotonic timestamp: base + sample_index * 10ms
-                 * This guarantees np.diff(timestamp_ms) == 10 for all records,
-                 * independent of FreeRTOS scheduling jitter. */
-                uint64_t timestamp_ms = s_base_timestamp_ms + (uint64_t)s_sample_count * SAMPLE_PERIOD_MS;
+
+                /* 单调钟本身不回跳 → 两次重锚之间时间戳严格递增，diff 跟着
+                 * 真实采样节奏（约 10 ms）。 */
+                uint64_t timestamp_ms = clock_map_now_ms_locked();
 
                 /* 2b. 时间字段由采样循环每 1 s 的 refresh_time_str() 统一维护
                  *     （未同步时显示 uptime）。这里不再做 strftime —— 10 ms 的

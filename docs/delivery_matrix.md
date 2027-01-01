@@ -150,3 +150,16 @@ python server/e2e_acceptance.py --base http://<服务端IP>:8000 --device <真�
 | 第 16 周真实同伴测试 P01（n=1） | 自愿成年同伴本人在浏览器操作 5 场景（2026-12-30 15:34–16:09；真板 `esp32s3-eye-0001` + 学校 VPS）；`sessions.csv` 5 行（完成 4/5、首次 4/5、状态理解 5/5、误触发 0/5、恢复 1/1、等待中位数 189 s；wait_s 为页面时间戳推算）、`obs_P01.md`；证据与 VPS 记录逐条核对 | `docs/usability/round2/sessions.csv`、`docs/usability/round2/obs_P01.md`、`docs/usability_week16_report.md` |
 | 第 16 周真实同伴测试 P02（n=2）+ E4 复测 | 自愿成年同伴本人操作 5 场景（2026-12-31 16:20–16:29；真板 + 学校 VPS，VPS 已部署 E4 修复版）；`sessions.csv` 追加 P02 5 行、`obs_P02.md`；报告重算 n=2（完成率 9/10、状态理解 10/10、误触发 0/10、恢复 2/2、等待中位数 121 s）；E4 修复后断网任务提示可读、P02 场景4 success=true；新观察 E6 | `docs/usability/round2/sessions.csv`、`docs/usability/round2/obs_P02.md`、`docs/usability_week16_report.md` |
 | 仍未做（如实） | 物理拔网线 / 板端 LCD·outbox 落盘 / 断电恢复 / 第 15 周 `expired_locally`·真实 `applied_at_ms` 上板观测；第 16 周同伴测试 2 位（n=2，建议继续扩样）；E5 页面容量说明、E6 旧任务告警残留待评估；P02 场景3 视觉服务不可用（worker 未运行）待环境补验 | 见 §三；`reference_env.md` §3 |
+
+---
+
+## 七、2027-01-01 联网恢复、时钟与时间戳补修（第 14 周口径）
+
+| 项 | 内容 | 证据 |
+|---|---|---|
+| 板子无数据的根因：WiFi SSID 仍是旧热点 | 串口 `Connecting to WiFi: 431` → `reason=201 NO_AP_FOUND`，现场路由器已换成 `HUAWEI-R1CRG4`；数据全进 SD outbox（`dropped` 持续增长）。把当前 WiFi 凭据写入本机 `sdkconfig`（已 gitignore，不打印口令） | 串口抓取（17:4x）；`docs/offline_sync_week14.md` §3 |
+| 重烧后积压补传 | `BUILD_EXIT=0`（1,600,336 B，`fw_build=Jan  1 2027 17:39:45`）→ `flash_idf.bat COM3` `FLASH_EXIT=0`；上电 `Got IP 192.168.3.50`、outbox `pending 55 → 0`、`flushed 129 → 184`、`dropped=5768`、`[upload] OK … http=201` 每 1 s 稳定；VPS `/sync/status=online(device_reported)` | `serial` 抓取（17:41）；`GET /api/v1/sync/status` |
+| 发现「实时上传全被标补传」 | 复位后 RTC 带回偏慢纪元（96 s）且 SNTP 任务用「epoch 有效」冒充已同步而跳过对时；采样时间戳按 `锚点+序号×10 ms` 合成，4 h 累计落后 23.5 s（> `BACKFILL_FLAG_S=15 s`）→ 每条实时上传 `backfilled=true / backfill_s≈23.5 s`（复位后 96 s） | `GET /api/v1/uploads`；`docs/clock_sync_fix_work_log.md` §1–2 |
+| 固件时钟补修（`main/main.c`） | `s_sntp_sync_count` 收紧「已同步」；`sntp_set_sync_interval(10 min)` + 3 周期失联强制重发；首次请求不白等 10 s；样本 `ts` 改「单调钟→墙钟」映射（`clock_map_rebase_locked`，对时/新会话重锚，批次边界切换）；串口 `[clock] …`、`SNTP … sync#=n` | `docs/clock_sync_fix_work_log.md` §3；`main/main.c` |
+| 重编重烧与实测 | `BUILD_EXIT=0`（1,601,168 B，SHA-256 `cb16b48b…`，`fw_build=Jan  1 2027 22:19:07`）→ `FLASH_EXIT=0`、`Hash of data verified`；串口 `[clock] time base re-anchored … shift=+94541 ms (SNTP syncs=1)` → 上传 `ts` 立即对齐；VPS 最新批次 `ts 14:21:23 / recv 14:21:24`（差 1.2 s）、`time_basis=device`、`backfilled=false`；时钟观测对时前 `ok=False`、对时后 `ok=True`；outbox `pending=0` | `serial_clockfix.bin`；`GET /api/v1/uploads`、`/api/v1/sync/status`、`/api/v1/observations?source=clock`（22:19–22:22 北京） |
+| 仍未做（如实） | 物理断网（关 WiFi）现场验收：LCD `NET:-- / OUT:N`、串口 `[outbox] enqueue/flush`、恢复后页面「补传」与原观测时间；10 min 周期重对 `sync#` 递增复核；第 10 周位置登记（新 AP `HUAWEI-R1CRG4` 尚未登记，`position` 源 `ok=False`） | `docs/offline_sync_week14.md` §5；§三 |

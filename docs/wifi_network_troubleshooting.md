@@ -129,8 +129,12 @@ CMake 会打印 `Trying to set symbol … to n, but it is currently selected by 
 - 重试用 `esp_netif_sntp_start()`（内部 `sntp_stop()+sntp_init()`），保证每次都是**真正的新请求**：
   lwIP 的 `sntp_init()` 只在 PCB 为空时才发首次请求，`sntp_request()` 则每次都会重新解析域名
   （见 `components/lwip/lwip/src/apps/sntp/sntp.c`）。
-- 判定「已同步」只看 `time(NULL) >= 1600000000`（2020-09-13）。未同步时 `time()` 是从 1970
-  起算的上电时长，所以这个判据与 lwIP 内部的同步信号量无关，重启/时钟被改都能正确识别。
+- 判定「已同步」= `time(NULL) >= 1600000000`（2020-09-13）**且本次开机真的收到过 SNTP 回调**（`s_sntp_sync_count > 0`）。
+  只看 epoch 不够：软件复位后 RTC 会带回一个有效但偏慢的纪元（2027-01-01 现场实测落后 96 s），
+  旧判据据此直接跳过 SNTP、本次开机永不再对时。另外 lwIP 默认 1 h 才自动重对一次（慢钟 1 h 就能漂 ~6 s），
+  现在已把周期重对缩到 10 min（`sntp_set_sync_interval`），并在连续 3 个周期没对上时由任务强制重新发起；
+  样本时间戳也从「锚点 + 序号×10 ms」改为单调钟→墙钟映射（串口 `[clock] time base ...`），
+  详见 `docs/clock_sync_fix_work_log.md`。
 - LCD 的 `Time:` 字段改由采样循环**每秒**刷新（`refresh_time_str()`）：未同步时显示
   `-- (up 00:03:12)`（uptime，秒数在动）。这样「时间不对」和「板子卡死」在 LCD 上就能直接区分。
 - NTP 服务器地址移到 Kconfig（`CONFIG_SNTP_SERVER`，默认 `pool.ntp.org`）：网内 DNS 坏掉时
