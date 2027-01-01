@@ -594,6 +594,69 @@ def main_run():
     print("[PASS] /trace 按 msg_id / 行号 / request_id 跨表追溯；事件补传进流水；缺参/超长 400；查无 200+0")
     checks += 1
 
+    # ---- 12 E4：创建时链路快照 + 离线未下发超时后仍可解释 ----------------
+    # 12.1 无任何链路证据时只能标 unknown；不能为了文案把新设备说成离线。
+    e4_unknown = "esp32s3-eye-e4-unknown"
+    r = client.post("/api/v1/tasks", json={
+        "device_id": e4_unknown, "sample_count": 1, "timeout_s": 5})
+    assert r.status_code == 201, r.text
+    t_unknown = r.json()["task"]
+    d_unknown = t_unknown["dispatch"]
+    assert d_unknown["submit_link"]["state"] == "unknown", d_unknown
+    assert d_unknown["submit_link"]["source"] == "none", d_unknown
+    assert d_unknown["current_link"]["state"] == "unknown", d_unknown
+    assert d_unknown["never_dispatched"] is True, d_unknown
+    assert d_unknown["expired_without_dispatch"] is False, d_unknown
+
+    # 12.2 离线注入期间创建按需采集：接口同时给出离线快照、当前离线与未下发。
+    e4_dev = "esp32s3-eye-e4-offline"
+    inject("offline", dev=e4_dev, duration_s=120, reason="E4 断网下发")
+    r = client.post("/api/v1/tasks", json={
+        "device_id": e4_dev, "sample_count": 1, "timeout_s": 5})
+    assert r.status_code == 201, r.text
+    t_off = r.json()["task"]
+    rid_off = t_off["request_id"]
+    d_off = t_off["dispatch"]
+    assert d_off["submit_link"]["state"] == "offline", d_off
+    assert d_off["submit_link"]["source"] == "injected", d_off
+    assert d_off["current_link"]["state"] == "offline", d_off
+    assert d_off["current_link"]["source"] == "injected", d_off
+    assert d_off["never_dispatched"] is True, d_off
+    assert d_off["expired_without_dispatch"] is False, d_off
+    # 连点复用旧任务时，返回的仍是创建时的离线证据。
+    r = client.post("/api/v1/tasks", json={
+        "device_id": e4_dev, "sample_count": 1, "timeout_s": 5})
+    assert r.status_code == 200 and r.json()["duplicate"] is True, r.text
+    assert r.json()["task"]["request_id"] == rid_off, r.text
+    assert r.json()["task"]["dispatch"]["submit_link"]["state"] == "offline", r.text
+
+    # 12.3 任务过期后即使链路已恢复，仍保留「创建时离线 + 未下发即超时」。
+    backdate("UPDATE tasks SET expires_at=? WHERE request_id=?",
+             (time.time() - 1, rid_off))
+    r = client.get("/api/v1/tasks/" + rid_off)
+    assert r.status_code == 200, r.text
+    t_to = r.json()["task"]
+    d_to = t_to["dispatch"]
+    assert t_to["status"] == "timeout", t_to
+    assert d_to["never_dispatched"] is True, d_to
+    assert d_to["expired_without_dispatch"] is True, d_to
+    assert d_to["submit_link"]["state"] == "offline", d_to
+    assert d_to["submit_link"]["source"] == "injected", d_to
+    assert d_to["current_link"]["state"] == "offline", d_to
+
+    clear_inject(e4_dev)
+    r = client.get("/api/v1/tasks/" + rid_off)
+    assert r.status_code == 200, r.text
+    d_after = r.json()["task"]["dispatch"]
+    assert d_after["current_link"]["state"] != "offline", d_after
+    assert d_after["submit_link"]["state"] == "offline", d_after
+    assert d_after["submit_link"]["source"] == "injected", d_after
+    assert d_after["expired_without_dispatch"] is True, d_after
+    r = client.get("/api/v1/tasks/next", params={"device_id": e4_dev})
+    assert r.status_code == 200 and r.json()["found"] is False, r.text
+    print("[PASS] E4：任务创建快照/当前链路/未下发与过期字段正确；恢复后不抹掉离线证据，过期任务不再下发")
+    checks += 1
+
     # ---- 11 /devices 字段集合不变 -----------------------------------------
     r = client.get("/api/v1/devices")
     assert r.status_code == 200, r.text

@@ -160,6 +160,7 @@ const $ = {
   taskAcked: el('taskAcked'),
   taskCompleted: el('taskCompleted'),
   taskUploadId: el('taskUploadId'),
+  taskDispatchHint: el('taskDispatchHint'),
   taskAckHint: el('taskAckHint'),
   taskHistoryBody: el('taskHistoryBody'),
   taskHistoryInfo: el('taskHistoryInfo'),
@@ -974,8 +975,23 @@ const TASK_STATUS_META = {
 
 const taskState = { rid: '', timer: null, last: null };
 
-function renderTaskBadge(status) {
-  const meta = TASK_STATUS_META[status] || { cls: 'off', text: status || '空闲', hint: '' };
+function renderTaskBadge(status, dispatch) {
+  const base = TASK_STATUS_META[status] || { cls: 'off', text: status || '空闲', hint: '' };
+  const meta = Object.assign({}, base);
+  const d = dispatch || {};
+  const current = d.current_link || {};
+  if (status === 'submitted' && current.state === 'offline') {
+    meta.text = '已提交 · 设备离线';
+    meta.hint = '设备离线，当前无法下发；恢复后未过期仍可领取，过期不补执行';
+  } else if (status === 'submitted' && current.state === 'unknown') {
+    meta.hint = '链路未知，无法确认设备可达；恢复后未过期可领取，过期不补执行';
+  } else if (status === 'timeout' && d.never_dispatched === true) {
+    meta.text = '超时 · 未下发';
+    meta.hint = '有效期内未被板端领取；已过期，不补执行';
+  } else if (status === 'timeout' && d.never_dispatched === false) {
+    meta.text = '超时 · 已领取未完成';
+    meta.hint = '已领取但未完成；迟到数据只留档';
+  }
   if ($.taskBadge) {
     $.taskBadge.className = 'badge ' + meta.cls;
     $.taskBadge.textContent = meta.text;
@@ -983,9 +999,81 @@ function renderTaskBadge(status) {
   return meta;
 }
 
+function taskLinkSourceText(source) {
+  const names = {
+    injected: '故障注入模拟',
+    device_reported: '板端自报',
+    server_observed: '服务端观测',
+    none: '无证据',
+  };
+  return names[source] || source || '证据未知';
+}
+
+/**
+ * E4：任务级（控制面）与观测级（数据面）必须分开说明。
+ * 不能把 submitted 写死成「设备离线」：链路 unknown 只代表没有证据，
+ * 也不能把恢复后尚未过期的任务说成「一定不补执行」。
+ */
+function taskDispatchHintText(task) {
+  const d = (task && task.dispatch) || {};
+  const current = d.current_link || null;
+  const submit = d.submit_link || {};
+  const status = task && task.status;
+  const isControl = !!(task && (task.is_control || task.trigger === 'control'));
+  const lines = [];
+  if (!current) return '';
+
+  if (status === 'submitted' && current.state === 'offline') {
+    lines.push('⚠ 设备当前判定离线：' + (current.state_cn || '离线') +
+      ' · ' + (current.source_cn || taskLinkSourceText(current.source)) +
+      '。任务已提交，但当前无法下发；恢复联网后，若仍在有效期内，板端仍可领取。' +
+      '若到期前未恢复，任务会超时且不会补执行。');
+  } else if (status === 'submitted' && current.state === 'unknown') {
+    const win = (current.window_s !== null && current.window_s !== undefined)
+      ? current.window_s : '—';
+    lines.push('⚠ 当前无法确认设备可达：最近 ' + win +
+      ' s 内没有设备证据（链路未知，不等于在线或已确认离线）。' +
+      '任务可能暂时无法下发；恢复联网后，未过期任务仍可被领取，过期不补执行。' +
+      (submit.state === 'offline'
+        ? ' 创建任务时曾判定设备离线（' + taskLinkSourceText(submit.source) + '）。' : ''));
+  } else if (status === 'submitted' && current.state === 'online' &&
+             submit.state === 'offline') {
+    lines.push('设备已恢复在线，任务尚未过期，等待板端领取；若到期仍未领取则超时不补执行。');
+  } else if (status === 'timeout' && d.never_dispatched === true) {
+    lines.push('⚠ 任务在有效期内未被板端领取，已超时；不会再次下发或补执行。' +
+      (submit.state === 'offline'
+        ? ' 创建任务时判定设备离线（' + taskLinkSourceText(submit.source) +
+          '）；这是下发失败，不是采集失败。' : ''));
+  } else if (status === 'timeout' && d.never_dispatched === false) {
+    lines.push('⚠ 板端已领取，但未在有效期内完成；任务已超时。' +
+      '迟到上传只留档，不会把本任务改回完成。');
+  } else if (status === 'cancelled' && d.never_dispatched === true) {
+    lines.push('任务已取消，不会再下发。');
+  }
+
+  if ((status === 'submitted' && current.state !== 'online') ||
+      (status === 'timeout' && d.never_dispatched === true)) {
+    if (isControl) {
+      lines.push('控制任务不会进入 outbox：暂停/恢复/预览命令过期不补执行，恢复后需重新下发。');
+    } else {
+      lines.push('任务命令不会进入 outbox，过期后不补执行。');
+    }
+    lines.push('板端离线期间自行产生并写入 outbox 的观测/上传，恢复后会按原观测时间补传；' +
+      '这是观测级补传，不会让本任务完成。');
+  }
+  return lines.join(' ');
+}
+
+function renderTaskDispatchHint(task) {
+  if (!$.taskDispatchHint) return;
+  const text = taskDispatchHintText(task);
+  $.taskDispatchHint.textContent = text;
+  $.taskDispatchHint.classList.toggle('hidden', !text);
+}
+
 function renderTask(task, note, upload, photo) {
   if (!task) return;
-  const meta = renderTaskBadge(task.status);
+  const meta = renderTaskBadge(task.status, task.dispatch);
   taskState.last = task;
   taskState.rid = task.request_id || taskState.rid;
 
@@ -1054,6 +1142,7 @@ function renderTask(task, note, upload, photo) {
     }
   }
   renderNoAckHint(task);
+  renderTaskDispatchHint(task);
 }
 
 /** 「回执未收到」提示：板端 ack 失败只在设备日志里可见，服务端会一直停在 dispatched */
@@ -6953,4 +7042,3 @@ function uploadFromQuery() {
   // 等首屏设备列表落地再打开详情（列表要按设备过滤，晚了才不会先闪一次「全部设备」）
   if (autoUpload) setTimeout(() => openUploadDetail(autoUpload), 800);
 })();
-

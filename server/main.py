@@ -996,11 +996,12 @@ def _migrate_uploads_columns(conn):
 
 
 def _migrate_tasks_columns(conn):
-    """老库补列：tasks.kind / tasks.duration_s。
+    """老库补列：任务类型、来源及创建时的链路快照。
 
     同 _migrate_uploads_columns：CREATE TABLE IF NOT EXISTS 不会给已存在的表
     加字段，升级服务端后旧库必须靠 ALTER TABLE 补齐，否则插入控制任务会报错。
     kind 默认 'capture'，所以历史任务在新接口下仍按「按需采集」渲染。
+    创建时的链路快照允许为空：历史任务没有现场证据，不反推、不补造。
     """
     cols = _table_columns(conn, "tasks")
     if "kind" not in cols:
@@ -1015,6 +1016,12 @@ def _migrate_tasks_columns(conn):
         conn.execute("ALTER TABLE tasks ADD COLUMN origin TEXT")
     if "retention_days" not in cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN retention_days REAL")
+    # 第 16 周 E4：任务创建时的链路判定。页面在任务超时后仍能说明
+    # 「创建时设备离线」，但不能拿现在的在线状态反推历史。
+    for col in ("submit_link_state", "submit_link_source", "submit_link_at"):
+        if col not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (
+                col, "REAL" if col == "submit_link_at" else "TEXT"))
     # 去重键从 device+source 变成 device+source+kind，补一个匹配索引。
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_device_kind"
@@ -1282,6 +1289,9 @@ def init_db():
                     duration_s     REAL,             -- 仅 pause：暂停时长（到期板端自愈恢复）
                     origin         TEXT,             -- 仅 camera：快门来源（见 PHOTO_ORIGIN_*）
                     retention_days REAL,             -- 仅 camera：本任务产出照片的保留天数
+                    submit_link_state  TEXT,          -- 创建任务时链路判定：online/offline/unknown
+                    submit_link_source TEXT,          -- injected/device_reported/server_observed/none
+                    submit_link_at     REAL,          -- 创建任务时的链路判定时刻
                     status         TEXT NOT NULL,   -- submitted/dispatched/acked/completed/failed/timeout
                     created_at     REAL NOT NULL,
                     dispatched_at  REAL,
@@ -3205,7 +3215,46 @@ def _whole_or_none(value):
         return value
 
 
-def _task_view(row):
+def _task_link_view(conn, device_id, now=None):
+    """当前链路判定的统一入口；只做取证，不改变任务状态。"""
+    now = time.time() if now is None else now
+    active = _sync_active_injection(conn, device_id, now)
+    return _sync_link_view(conn, device_id, now, active)
+
+
+def _task_dispatch_view(task, link=None):
+    """任务下发相关证据：创建时快照 + 当前链路 + 是否从未下发。
+
+    没有现场证据时保持未知/None，不把「没消息」当成离线或在线。
+    """
+    submit_at = task.get("submit_link_at")
+    current = None
+    if link is not None:
+        current = {
+            "state": link.get("state"),
+            "state_cn": link.get("state_cn"),
+            "source": link.get("source"),
+            "source_cn": link.get("source_cn"),
+            "basis": link.get("basis"),
+            "window_s": link.get("window_s"),
+            "last_evidence_age_s": link.get("last_evidence_age_s"),
+        }
+    never_dispatched = task.get("dispatched_at") is None
+    return {
+        "submit_link": {
+            "state": task.get("submit_link_state"),
+            "source": task.get("submit_link_source"),
+            "at": submit_at,
+            "at_str": _fmt_time(submit_at),
+        },
+        "current_link": current,
+        "never_dispatched": never_dispatched,
+        "expired_without_dispatch": (
+            task.get("status") == "timeout" and never_dispatched),
+    }
+
+
+def _task_view(row, link=None):
     """tasks 行 → 对外结构（附中文状态与剩余有效期，便于 Web 直接展示）。"""
     task = dict(row)
     task["status_cn"] = TASK_STATUS_CN.get(task["status"], task["status"])
@@ -3223,6 +3272,7 @@ def _task_view(row):
     for key in ("created_at", "dispatched_at", "acked_at", "completed_at", "expires_at"):
         task[f"{key}_str"] = _fmt_time(task.get(key))
     task["expires_in_s"] = round(task["expires_at"] - time.time(), 1)
+    task["dispatch"] = _task_dispatch_view(task, link)
     return task
 
 
@@ -4672,15 +4722,18 @@ async def vision_feedback(photo_id: str, request: Request):
 def _insert_task_row(conn, result, kind, trigger, now, request_id=None, origin=None):
     """统一的 tasks 插入；camera/capture/控制任务共用同一字段口径。"""
     rid = request_id or uuid.uuid4().hex
+    link = _task_link_view(conn, result["device_id"], now)
     conn.execute(
         "INSERT INTO tasks (request_id, device_id, source, unit, sample_rate_hz,"
         " sample_count, trigger, kind, duration_s, origin, retention_days,"
-        " status, created_at, expires_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " status, created_at, expires_at, submit_link_state, submit_link_source,"
+        " submit_link_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (rid, result["device_id"], result["source"], result["unit"],
          result["sample_rate_hz"], result["sample_count"], trigger,
          kind, result["duration_s"], origin, result.get("retention_days"),
-         "submitted", now, now + result["timeout_s"]))
+         "submitted", now, now + result["timeout_s"],
+         link.get("state"), link.get("source"), now))
     return rid
 
 
@@ -5428,13 +5481,14 @@ async def create_task(request: Request):
         conn = _connect()
         try:
             capture = _capture_for_task(conn, row["request_id"])
+            link = _task_link_view(conn, result["device_id"], time.time())
         finally:
             conn.close()
         return JSONResponse(
             status_code=200 if duplicate else 201,
             content={"code": "DUPLICATE" if duplicate else "OK", "ok": True,
                      "duplicate": duplicate, "superseded": 0,
-                     "task": _task_view(row), "capture": capture,
+                     "task": _task_view(row, link), "capture": capture,
                      "permission": {
                          "actor": principal.actor,
                          "auth_mode": principal.auth_mode,
@@ -5443,6 +5497,7 @@ async def create_task(request: Request):
         )
 
     conn = _connect()
+    link = None
     try:
         # 先清超时，避免一个已过期任务把新任务挡在去重逻辑外
         _expire_stale_tasks(conn, result["device_id"])
@@ -5454,10 +5509,11 @@ async def create_task(request: Request):
         ).fetchone()
         if existing is not None:
             conn.commit()
+            link = _task_link_view(conn, result["device_id"], time.time())
             return JSONResponse(
                 status_code=200,
                 content={"code": "DUPLICATE", "ok": True, "duplicate": True,
-                         "task": _task_view(existing)},
+                         "task": _task_view(existing, link)},
             )
 
         now = time.time()
@@ -5477,30 +5533,17 @@ async def create_task(request: Request):
             superseded = cur.rowcount
 
         request_id = uuid.uuid4().hex
-        conn.execute(
-            "INSERT INTO tasks (request_id, device_id, source, unit, sample_rate_hz,"
-            " sample_count, trigger, kind, duration_s, status, created_at, expires_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                request_id,
-                result["device_id"],
-                result["source"],
-                result["unit"],
-                result["sample_rate_hz"],
-                result["sample_count"],
-                # trigger 供 uploads 侧统一口径：控制任务不产生批次，标记为 control
-                "manual" if not is_control else "control",
-                kind,
-                result["duration_s"],
-                "submitted",
-                now,
-                now + result["timeout_s"],
-            ),
-        )
+        # trigger 供 uploads 侧统一口径：控制任务不产生批次，标记为 control。
+        # 与 camera 共用 _insert_task_row，保证创建时的链路快照不会漏写。
+        _insert_task_row(
+            conn, result, kind,
+            "manual" if not is_control else "control",
+            now, request_id=request_id)
         conn.commit()
         row = conn.execute(
             "SELECT * FROM tasks WHERE request_id=?", (request_id,)
         ).fetchone()
+        link = _task_link_view(conn, result["device_id"], time.time())
     except sqlite3.Error as e:
         conn.rollback()
         return JSONResponse(
@@ -5515,7 +5558,7 @@ async def create_task(request: Request):
         status_code=201,
         content={"code": "OK", "ok": True, "duplicate": False,
                  "superseded": superseded,
-                 "task": _task_view(row)},
+                 "task": _task_view(row, link)},
     )
 
 
@@ -5599,13 +5642,15 @@ def list_tasks(request: Request):
         rows = conn.execute(sql, args).fetchall()
         caps = capture_svc.sessions_by_request_ids(
             conn, [r["request_id"] for r in rows])
+        link = (_task_link_view(conn, device_id, time.time())
+                if device_id else None)
         conn.commit()
     finally:
         conn.close()
 
     tasks = []
     for r in rows:
-        item = _task_view(r)
+        item = _task_view(r, link)
         cap_row = caps.get(r["request_id"])
         item["capture"] = _capture_view(cap_row) if cap_row is not None else None
         tasks.append(item)
@@ -5647,6 +5692,8 @@ def get_task(request_id: str):
             if ph is not None:
                 photo = _photo_view(ph)
         capture = _capture_for_task(conn, request_id)
+        link = (_task_link_view(conn, row["device_id"], time.time())
+                if row is not None else None)
         conn.commit()
     finally:
         conn.close()
@@ -5658,7 +5705,7 @@ def get_task(request_id: str):
                      "error": f"unknown request_id: {request_id}"},
         )
     return JSONResponse(status_code=200,
-                        content={"ok": True, "task": _task_view(row),
+                        content={"ok": True, "task": _task_view(row, link),
                                  "upload": upload, "photo": photo,
                                  "capture": capture})
 
@@ -10742,7 +10789,3 @@ def serve():
 
 if __name__ == "__main__":
     serve()
-
-
-
-

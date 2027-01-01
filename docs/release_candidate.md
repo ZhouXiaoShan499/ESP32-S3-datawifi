@@ -21,7 +21,7 @@
 | 视觉模型（TorchScript，推理用） | `server/models/vision/vision-mnv3-v1.2.0.ts.pt`　3,731,843 B　SHA-256 `6f82b92b824afac7614aa7fddc6ed84702b8e2158116b5bedd4fe3fcb022c705` | `GET /api/v1/versions` · `model.files[]`；`e2e_acceptance.py` A4.1 与本地文件比对一致 |
 | 视觉模型（源权重） | `server/models/vision/vision-mnv3-v1.2.0.pt`　3,856,725 B　SHA-256 `d087bf6106afbe0fd5c628eb4963a4247ee96e48ec4c79e34241d15925a09320` | `sha256sum` |
 | 标签表 | `server/models/vision/labels.json`　498 B　SHA-256 `f7126f6062521e58cd55cdb7f1dc39bbe975d0e151b3fbd6e538899d2b11a3eb` | `GET /api/v1/versions`；`e2e_acceptance.py` A4.2 一致 |
-| 页面资源 | `server/static/index.html`　91,839 B　SHA-256 `b0608e349ea6bdcd595bbbcfcdbccd1aa1e637b36f194dd3dd14ad67d5e141ba`；`server/static/app.js`　286,751 B　SHA-256 `7e52aad10afa3b68…`（2026-12-30 以 `GET /api/v1/versions` 实时值为准，见 `acceptance_week18/run_site_run_20261230-142832.md`） | `GET /api/v1/versions`；`e2e_acceptance.py` A4.3/A4.4 一致（VPS 同样逐字节一致） |
+| 页面资源 | `server/static/index.html`　91,896 B　SHA-256 `1faed2bd281ca85a7fdce9ceb4515e046d86c86149f0be485e4f0b6677bf4b3e`；`server/static/app.js`　291,453 B　SHA-256 `bb511ba7d8f974efd11b667ac976860ba02ea8f7ef73375a3ad9bad6cb83ba02`（2026-12-31 E4 任务离线提示修复后的值，以 `GET /api/v1/versions` 为准；VPS 已同步为逐字节一致） | `GET /api/v1/versions`；`e2e_acceptance.py` A4.3/A4.4 一致（VPS 同样逐字节一致） |
 | 时间 / 补传阈值 | `EPOCH_SANE_MS=1_600_000_000_000`；`SENSOR_CLOCK_SKEW_TOL_S` 默认 5 s；`SENSOR_BACKFILL_FLAG_S` 默认 15 s；`SENSOR_EVENT_TTL_S` 默认 300 s；`SENSOR_SYNC_ONLINE_WINDOW_S` 默认 180 s；`TASK_DEFAULT_TIMEOUT_S=60` | `GET /api/v1/sync/policy`；`server/main.py` 常量 |
 | 固件编译环境 | ESP-IDF **v5.4.3**（2026-12-30 重编；原冻结 v5.4.4 本机已不存在） | 构建日志末行 `BUILD_EXIT=0` |
 
@@ -46,14 +46,14 @@
 | `python server/test_sources.py` | RC=0 · 全部通过 33 项断言 |
 | `python server/test_context.py` | RC=0 · 全部通过 21 项断言 |
 | `python server/test_reminders.py` | RC=0 · 全部通过 19 项断言（含 #5b 同照片同类型重放不重复提醒） |
-| `python server/test_sync.py` | RC=0 · 全部通过 11 项断言（离线补传 / 幂等 / 注入 / 追溯 / 策略） |
+| `python server/test_sync.py` | RC=0 · 全部通过 12 项断言（离线补传 / 幂等 / 注入 / 追溯 / 策略 / E4 任务下发证据） |
 | `python server/test_faults.py` | RC=0 · 故障用例 14/14 通过（F01–F14，固定时钟 `T0=1766300000`，无随机值） |
-| `python server/e2e_ui_check.py` | 无头浏览器 `ALL 293 UI E2E CHECKS PASSED`（含第 12 分区「离线与补传」：故障注入 / 链路卡 / 消息流水 / 追溯 / 策略表；照片画廊分页：首屏 12 张 + 「加载更多」按钮与总数） |
+| `python server/e2e_ui_check.py` | 无头浏览器 `ALL 304 UI E2E CHECKS PASSED`（含第 12 分区「离线与补传」；E4 离线下发提示 / 未下发即超时 / 恢复后证据保留；照片画廊分页） |
 | `python server/e2e_offline_check.py` | 5 项通过（外网不可达时本地视觉推理 / Vosk 离线 / Agent 回退 / 运行位置标注 / 静态页无外链） |
 | `python server/e2e_acceptance.py --base http://127.0.0.1:8766 --label local_ref` | **PASS**：27 通过 / 0 失败 / 1 说明（A5 板端固件自报待上板）；记录 [`docs/acceptance_week18/run_local_ref_20261221-111357.md`](acceptance_week18/run_local_ref_20261221-111357.md)（本机临时 uvicorn + 临时库；口径 `script_simulated_device_http` / `server_injected` / `script_simulated_outbox`，**非真机**） |
 | `python server/demo_sync.py` | 8/8 步通过（近端临时 uvicorn；`source=injected`，无板演示；见 `docs/joint_test_week15.md` 第四节说明） |
 | `python personal_migration/test_module.py` | 全部通过 61 项断言（纯标准库；不依赖 FastAPI / SQLite） |
-| `python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --report docs/usability_week16_report.md` | 真实同伴 P01 5 行 / 1 人：完成率 4/5、首次 4/5、状态理解 5/5、误触发 0/5、恢复 1/1、等待中位数 189 s（含 Wilson 区间）；0 样本仍按契约拒绝（退出码 3；`--allow-empty` 只写 n=0 待测报告） |
+| `python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --report docs/usability_week16_report.md` | 真实同伴 P01/P02 10 行 / 2 人：完成率 9/10、首次 9/10、状态理解 10/10、误触发 0/10、恢复 2/2、等待中位数 121 s（含 Wilson 区间）；0 样本仍按契约拒绝（退出码 3；`--allow-empty` 只写 n=0 待测报告） |
 | `python check_secrets.py` | 干净（源码默认值仍是占位符，未发现内网地址） |
 | `build_idf.bat`（ESP-IDF v5.4.3） | 2026-12-30 13:47 全量重编 `BUILD_EXIT=0`（0x186b40 B，75% free，含 `week18-rc1` 串）；随后 `flash_idf.bat COM3` 烧录 `FLASH_EXIT=0`、`Hash of data verified`；bin SHA-256 `fa5512f6…` |
 | `python server/e2e_acceptance.py --base http://123.58.43.162/groups/zhouxiaoshan --device esp32s3-eye-accept --label site_run --basic …` | **PASS**：28 通过 / 0 失败 / 0 说明（VPS 现场，A5 真板自报 `week18-rc1` / `Dec 30 2026 13:47:08`；记录 [`docs/acceptance_week18/run_site_run_20261230-142832.md`](acceptance_week18/run_site_run_20261230-142832.md)；C/D 仍为脚本模拟板端 HTTP + 服务端注入） |
@@ -70,7 +70,7 @@
 - **固件已烧录，上板现场观测仍有余项**：2026-12-30 `flash_idf.bat COM3` 烧录 `week18-rc1` 成功（`FLASH_EXIT=0`、`Hash of data verified`，bin SHA-256 `fa5512f6…`）；上电后已见周期上传 201、`[sync] report` 201、`[outbox]` 补传 `flushed=2`，`site_run` A5 已 PASS。仍待现场留档：LCD `NET:-- / OUT:N / LOOP:QUEUED`、板端 outbox 落盘与断电恢复、`expired_locally`、真实 `applied_at_ms` 回执、物理拔网线补验，见 `docs/joint_test_week15.md` §6 与 `reference_env.md` §3。
 - **端侧推理未接入**：视觉 / 语音推理运行在近端边缘主机（电脑），`target_device_inference=false`，保留「近端边缘验证，目标设备验收待补」。
 - **未实现能力**：真实 GNSS、4G 双链路切换（`switching_notice` 仅展示提示）。远程 VPS 已在仓库外按 `docs/vps_full_service_deploy.md` 部署，VPS 侧无 `vosk`/`torch`，视觉与语音推理需保持本机运行 `run_worker.bat`（`remote_worker.py`）。
-- **第 16 周用户测试 n=1（P01）**：2026-12-30 1 位自愿成年同伴本人操作 5 场景（真板 `esp32s3-eye-0001` + 学校 VPS，`docs/usability/round2/obs_P01.md`）；样本小、不外推，建议再补同伴；暴露 E4（断网时任务卡提示缺口）、E5（outbox 丢弃 109）待处理。
+- **第 16 周用户测试 n=2（P01/P02）**：2026-12-30/31 两位自愿成年同伴本人各操作 5 场景（真板 `esp32s3-eye-0001` + 学校 VPS，`obs_P01.md` / `obs_P02.md`）；完成率 9/10、状态理解 10/10、误触发 0/10、恢复 2/2、等待中位数 121 s；样本小、不外推，建议继续扩样；E4（断网任务提示）已修复并经 P02 复测通过；E5（outbox 丢弃 109）页面容量说明、E6（首屏旧任务告警残留）待评估；P02 场景 3 因本机推理 worker 未运行无视觉询问（回应的是上下文澄清）。
 - **旧周待补真机证据**：第 8 周真机正常样本对照、第 9 周真语音协同与板端 ASK、第 10 周 `bssid` 上板、第 6 周实测首反馈耗时、第 12 周长窗口对照、第 3 周双人走查时间线（见 `docs/delivery_matrix.md` 第三节）。
 
 ---
@@ -102,7 +102,7 @@ python server/e2e_offline_check.py
 python personal_migration/test_module.py
 python personal_migration/replay_csv.py --csv personal_migration/sample_stream.csv
 
-# 第 16 周指标（真实同伴 P01，n=1）
+# 第 16 周指标（真实同伴 P01/P02，n=2）
 python server/usability_metrics.py --csv docs/usability/round2/sessions.csv --report docs/usability_week16_report.md
 
 # 第 18 周验收（参考环境或现场真机）

@@ -949,6 +949,18 @@ def main_run():
     #     不定，所以先读一次 /sources 触发惰性超时，再补一批更晚的周期上报把 imu
     #     钉回 ok。顺序反过来的话，超时判定可能落在上传之后，断言就随运行快慢时红时绿。
     #     这一步顺带在真实 HTTP 上验了「观测与数据证据谁晚谁说话」。
+    #     ⚠ 只读一次 /sources 不够稳：机器跑得快时那任务还没满 60 s，超时会拖到后面
+    #     的 dump 里才补判（2027-01-01 实测时红时绿）。这里把未终态 capture 任务的
+    #     expires_at 拨到过去，再读 /sources 触发惰性超时，保证失败证据早于新鲜上传。
+    conn = main._connect()
+    try:
+        conn.execute(
+            "UPDATE tasks SET expires_at=? WHERE device_id=? AND kind='capture'"
+            " AND status NOT IN ('completed','failed','timeout','cancelled')",
+            (time.time() - 1, DEV))
+        conn.commit()
+    finally:
+        conn.close()
     get_json("/api/v1/sources?device_id=" + DEV)
     st, body = post_json("/api/v1/upload", {
         "device_id": DEV, "source": "qma6100p", "unit": "m/s^2",
@@ -1699,6 +1711,74 @@ def main_run():
     check("photo info reports the full total beyond page 1",
           ("共 %d 张有效" % full["total"]) in field(dom_more, "photoInfo"),
           field(dom_more, "photoInfo"))
+
+    # 21) E4：断网下发按需采集。任务状态不被改写，但页面必须同时说明
+    #     「当前无法下发 / 过期不补执行 / 控制任务不入 outbox / 观测可补传」。
+    st, inj_e4 = post_json("/api/v1/sync/inject", {
+        "device_id": DEV, "mode": "offline", "duration_s": 120,
+        "reason": "E4 UI 离线任务提示回归"})
+    check("E4 offline injection armed", st == 201, str(inj_e4)[:140])
+    st, created_e4 = post_json("/api/v1/tasks", {
+        "device_id": DEV, "source": "e4test", "sample_count": 1,
+        "sample_rate_hz": 10, "unit": "m/s^2", "timeout_s": 5})
+    check("E4 task created while injected offline",
+          st == 201 and created_e4["task"]["status"] == "submitted", str(created_e4)[:180])
+    rid_e4 = created_e4["task"]["request_id"]
+    d_e4 = created_e4["task"]["dispatch"]
+    check("E4 API exposes offline submit snapshot without changing task state",
+          d_e4["submit_link"]["state"] == "offline"
+          and d_e4["submit_link"]["source"] == "injected"
+          and d_e4["current_link"]["state"] == "offline"
+          and d_e4["never_dispatched"] is True, str(d_e4)[:260])
+    dom_e4 = dump_dom(browser, BASE + "/ui/")
+    hint_e4 = any_text(dom_e4, "taskDispatchHint")
+    check("E4 offline task badge and status say cannot dispatch now",
+          "设备离线" in field(dom_e4, "taskBadge")
+          and "当前无法下发" in field(dom_e4, "taskStatus"),
+          "%s | %s" % (field(dom_e4, "taskBadge"), field(dom_e4, "taskStatus"))[:240])
+    check("E4 task-level warning separates unexpired recovery from expiry",
+          "任务已提交" in hint_e4 and "若到期前未恢复" in hint_e4
+          and "不会补执行" in hint_e4 and "链路未知" not in hint_e4, hint_e4[:320])
+    check("E4 warning separates task commands from observation backfill",
+          "任务命令不会进入 outbox" in hint_e4 and "原观测时间补传" in hint_e4
+          and "观测级补传" in hint_e4 and "不会让本任务完成" in hint_e4,
+          hint_e4[:360])
+
+    # 让任务到期：即使断网仍在，页面也必须明确是「未下发即超时」，而不是采集失败。
+    conn = main._connect()
+    try:
+        conn.execute("UPDATE tasks SET expires_at=? WHERE request_id=?",
+                     (time.time() - 1, rid_e4))
+        conn.commit()
+    finally:
+        conn.close()
+    dom_e4_to = dump_dom(browser, BASE + "/ui/")
+    hint_e4_to = any_text(dom_e4_to, "taskDispatchHint")
+    check("E4 expired-without-dispatch task keeps truthful terminal state",
+          "超时 · 未下发" in field(dom_e4_to, "taskBadge")
+          and "状态码 timeout" in field(dom_e4_to, "taskStatus"),
+          "%s | %s" % (field(dom_e4_to, "taskBadge"),
+                       field(dom_e4_to, "taskStatus"))[:240])
+    check("E4 timeout explains offline never-dispatched, not capture failure",
+          "有效期内未被板端领取" in hint_e4_to
+          and "不会再次下发或补执行" in hint_e4_to
+          and "创建任务时判定设备离线" in hint_e4_to
+          and "不是采集失败" in hint_e4_to, hint_e4_to[:360])
+
+    # 恢复链路后，创建时的离线证据仍保留（不能拿现在的在线反推历史）。
+    st, cleared_e4 = delete_json("/api/v1/sync/inject/" + DEV)
+    check("E4 offline injection cleared", st == 200, str(cleared_e4)[:120])
+    dom_e4_after = dump_dom(browser, BASE + "/ui/")
+    hint_e4_after = any_text(dom_e4_after, "taskDispatchHint")
+    check("E4 offline evidence survives link recovery",
+          "超时 · 未下发" in field(dom_e4_after, "taskBadge")
+          and "创建任务时判定设备离线" in hint_e4_after
+          and "故障注入模拟" in hint_e4_after, hint_e4_after[:320])
+    st, next_e4 = get_json("/api/v1/tasks/next?device_id=" + DEV)
+    check("E4 expired offline task is never dispatched after recovery",
+          st == 200 and (not next_e4.get("found")
+                         or next_e4["task"]["request_id"] != rid_e4),
+          str(next_e4)[:160])
 
     print("\nALL %d UI E2E CHECKS PASSED" % len(PASSED))
 

@@ -328,20 +328,20 @@ ENGINEERING_ISSUES = [
     },
     {
         "id": "E3",
-        "issue": "同伴测试样本仍只有 1 位参与者（P01，5 条场景记录，n=1）：只够做描述与排坑，不可外推到总体用户",
-        "evidence": "docs/usability/round2/sessions.csv（P01 5 行）；docs/usability/round2/obs_P01.md；脚本对 0 样本仍按契约拒算（exit 3）",
-        "evidence_request_id": "P01",
-        "suggestion": "继续按 protocol 招募第 2 位以上 ≥18 岁自愿同伴补样，补测后重跑 usability_metrics.py --report",
-        "status": "已采集 n=1（待扩样）",
+        "issue": "同伴测试样本 2 位参与者（P01、P02，10 条场景记录，n=2）：只够做描述与排坑，不可外推到总体用户",
+        "evidence": "docs/usability/round2/sessions.csv（P01 5 行 + P02 5 行）；docs/usability/round2/obs_P01.md、obs_P02.md；脚本对 0 样本仍按契约拒算（exit 3）",
+        "evidence_request_id": "P01,P02",
+        "suggestion": "继续按 protocol 招募更多 ≥18 岁自愿同伴补样（建议累计 n≥3–5），补测后重跑 usability_metrics.py --report",
+        "status": "已采集 n=2（待扩样）",
         "priority": "中",
     },
     {
         "id": "E4",
-        "issue": "断网期间在页面提交按需采集：任务停在「已提交」55 s 后「超时」，未提示设备离线导致无法下发、恢复后也不会补执行，也无任务级「已存本地/待补传」口径",
-        "evidence": "P01 场景 4 观察（docs/usability/round2/obs_P01.md）；task 11a19ba5f5944d979f52f2b6156fc70b capture timeout（07:54:21 创建→07:55:21）；sessions.csv P01「断网操作与恢复补传」success=false",
-        "evidence_request_id": "11a19ba5f5944d979f52f2b6156fc70b",
-        "suggestion": "任务卡在离线时给出明确文案（设备离线/当前无法下发；控制任务恢复后不补执行；板端已产生的观测走 outbox 补传），并区分「等待领取」与「设备不可达」",
-        "status": "待修复",
+        "issue": "断网期间在页面提交按需采集：任务停在「已提交」后「超时」，页面只写「等待板端每 3 s 轮询领取」，未提示设备离线无法下发、恢复后不补执行、任务命令不进 outbox（P01 暴露，12-31 已修复）",
+        "evidence": "P01 场景 4（obs_P01.md）：task 11a19ba5f5944d979f52f2b6156fc70b capture timeout（07:54:21 创建→07:55:21），success=false；修复后 P02 复测（obs_P02.md）：task 5d313501d8ba41f4a3（submit_link=offline/injected，08:25:52→08:26:53 超时），页面示「已提交·设备离线」→「超时·未下发」并说明下发失败/不补执行/观测级补传，success=true",
+        "evidence_request_id": "11a19ba5f5944d979f52f2b6156fc70b;5d313501d8ba41f4a3",
+        "suggestion": "已修复：任务创建时持久化链路快照 submit_link_state/source/at，任务接口返回 dispatch（创建快照 / 当前链路 / never_dispatched / expired_without_dispatch）；页面任务卡按 offline/unknown/online 动态提示，超时区分「超时·未下发」与「超时·已领取未完成」，并明确任务命令不入 outbox、观测级补传不改变任务状态（server/main.py、server/static/app.js、index.html）。P02 复测可读且复述准确",
+        "status": "已修复（P02 复测通过）",
         "priority": "高",
     },
     {
@@ -352,6 +352,15 @@ ENGINEERING_ISSUES = [
         "suggestion": "页面在 outbox 丢弃计数 >0 时给出「容量不足导致丢弃」说明与容量建议；固件 dropped 定义写入文档",
         "status": "待评估",
         "priority": "中",
+    },
+    {
+        "id": "E6",
+        "issue": "首屏遗留上一轮「超时·未下发」红色告警（12-30 07:55 的旧任务），新参与者需自行判断与本轮无关，容易误以为当前操作出错",
+        "evidence": "P02 场景 2 观察（obs_P02.md）：页面唯一红色提示为 2026-12-30 07:55:21 旧任务超时；task 11a19ba5f5944d979f52f2b6156fc70b",
+        "evidence_request_id": "11a19ba5f5944d979f52f2b6156fc70b",
+        "suggestion": "任务卡/历史表按时间衰减或默认折叠超过 N 小时的旧终态任务，首屏仅突出当前会话或近 1 小时内的异常",
+        "status": "待评估",
+        "priority": "低",
     },
 ]
 
@@ -429,8 +438,8 @@ def render_report(result, csv_path, zero_sample):
         lines.append("- 运行脚本输出示例：`ERR 样本数=0：sessions.csv 只有表头，没有真实参与者记录；不计算指标、不生成假数据`（退出码 3；仅 `--report ... --allow-empty` 允许写出本「待测」报告）。")
     else:
         lines.append("- 本次运行：读取 `%s`，校验列/布尔/数值/场景/尝试序号全部通过；逐行统计结果见第三节（JSON 可用 `--json` 获取）。" % rel_csv)
-        lines.append("- 口径备注：本轮 `wait_s` 未用秒表计时，由页面时间戳差值推算（逐行见 `notes` 列）；`success` / `state_understood` / `false_trigger` / `recovery_success` 按 `docs/usability_week16_protocol.md` 第六节口径由观察者记录。")
-        lines.append("- 流程偏差（如实）：场景 4 的 `offline` 注入由参与者在页面上自行点击（协议要求主持人注入）；`esp32s3-eye-0001` 为正式库真设备号（场景 2/3 需真板领取任务，未改用测试设备号）。")
+        lines.append("- 口径备注：本轮 `wait_s` 未用秒表计时，除 P02 场景 1 为估算（原始记录无读取起点时间戳）外，均由页面时间戳差值推算（逐行见 `notes` 列）；`success` / `state_understood` / `false_trigger` / `recovery_success` 按 `docs/usability_week16_protocol.md` 第六节口径由观察者记录。")
+        lines.append("- 流程偏差与外部条件（如实）：场景 4 的 `offline` 注入为页面故障注入（真闸门，`source=injected`），**非物理断网**；P01 注入由参与者自行点击（协议要求主持人注入）；`esp32s3-eye-0001` 为正式库真设备号（板端固件写死，场景 2/3 需真板领取）；P02 场景 3 测试时本机视觉推理不可用（缺 `torch`），无视觉询问，回应的是「交互上下文」澄清（`success=true` 按「拍照 + 处理页面询问」目标判定）。")
     lines.append("")
     lines.append("## 五、问题—证据—建议表")
     lines.append("")
@@ -442,7 +451,7 @@ def render_report(result, csv_path, zero_sample):
             it["suggestion"], it["priority"], it["status"]))
     lines.append("")
     lines.append("> 说明：E1/E2 来自第 15 周确定性故障测试（`server/test_faults.py`，模拟请求）中工程自测暴露并修复的小问题，**不是同伴测试样本**；")
-    lines.append("> E4/E5 来自 2026-12-30 同伴测试 P01（`docs/usability/round2/obs_P01.md`）真实暴露的页面提示缺口与 outbox 容量口径；")
+    lines.append("> E4/E5 来自 2026-12-30 同伴测试 P01（`docs/usability/round2/obs_P01.md`）真实暴露的页面提示缺口与 outbox 容量口径；E4 已修复并经 2026-12-31 P02 复测通过（`obs_P02.md`）；E6 来自 P02；")
     lines.append("> 同伴测试暴露的问题须按观察表与 `sessions.csv` 的 `evidence_request_id` 补入本表，并记录修复前后对照。")
     lines.append("")
     lines.append("## 六、小样本 / 不可外推声明")
