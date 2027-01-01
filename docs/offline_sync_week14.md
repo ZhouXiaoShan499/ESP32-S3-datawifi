@@ -18,7 +18,7 @@
 | 故障注入 | `POST /api/v1/sync/inject`（运维鉴权）`{device_id, mode, duration_s, reason?}`；`DELETE /api/v1/sync/inject/{device_id}` 手动清除。真闸门：`offline`→503、`reject503`→503、`rate429`→429+`Retry-After: 5`，均带 `X-Injected-Fault` 响应头与 `source:"injected"`、`code: INJECTED_*`。仅展示：`queue_full_hint`、`switching_notice`（只在 status 的 `notices[]` 里展示，不拦请求）。新注入顶替旧注入（旧行 `clear_reason=superseded`）。 |
 | 追溯 | `GET /api/v1/trace?q=` 按 `msg_id / request_id / 行号` 跨表查；`GET /api/v1/sync/policy` 返回原始数据保留口径与控制指令有效期；`GET /api/v1/versions` 列各周口径。 |
 
-自测：`python server/test_sync.py`（11 组断言，独立临时库）。
+自测：`python server/test_sync.py`（12 组断言，独立临时库）。
 
 ## 3. 固件（main/main.c + main/outbox.c/.h）
 
@@ -83,6 +83,15 @@
 5. **队列上限**
    - 离线持续超过 64 条（约 64 s 周期批次）后：日志 `[outbox] full: dropped oldest …`，同步报告 `dropped` 增长；恢复后最旧的已被淘汰、其余按序补传。
 
+### 5.1 任务级提示与观测级补传（第 16 周 E4）
+
+- **任务创建即留证**：`tasks` 固化 `submit_link_state/source/at`，任务接口返回 `dispatch`（创建快照、当前链路、`never_dispatched`、`expired_without_dispatch`）。任务超时后即使链路恢复，仍能说明创建时是否已离线。
+- **任务卡动态文案**：`submitted + offline` 明确「已提交但当前无法下发」；若在有效期内恢复，板端仍可领取；到期前未恢复则超时且不补执行。`unknown` 只写「无法确认可达」，不冒充离线；`timeout` 区分「从未下发」与「已领取未完成」。
+- **任务 ≠ 观测**：任务命令不进入 outbox，超时后不补执行；板端离线期间自行产生并写入 outbox 的上传/观测，恢复后按原观测时间补传，这是观测级补传，不会把原任务改成完成。
+- **控制任务**：暂停/恢复/预览不走 outbox，过期不补执行，恢复后需重新下发。
+- **边界**：`submit_link_*` 是创建时快照，不替代当前链路判断；当前链路仍由 `/api/v1/sync/status` 的 `injected/device_reported/server_observed/none` 依据决定。旧任务没有快照时保持 `null`，不反推历史。
+- **回归**：`python server/test_sync.py`（E4 快照/超时/恢复保留）、`python server/e2e_ui_check.py`（离线提示 / 未下发即超时 / 任务与观测口径）。
+
 ## 6. 已知边界（不属于第 14 周）
 
 - **不宣称实现 4G 切换**：`switching_notice` 只是展示提示；真实链路由故障注入模拟。
@@ -93,7 +102,7 @@
 ## 7. 自测命令
 
 ```bash
-python server/test_sync.py          # 服务端离线补传 11 组断言
+python server/test_sync.py          # 服务端离线补传 12 组断言（含 E4 任务下发证据）
 python server/e2e_ui_check.py       # 无头浏览器 UI 全量自检（含离线与补传分区）
 python server/test_sources.py && python server/test_context.py && python server/test_events.py
 python server/check_secrets.py
