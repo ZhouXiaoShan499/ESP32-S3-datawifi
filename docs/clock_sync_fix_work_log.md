@@ -79,5 +79,5 @@ VPS 侧（`/api/v1/uploads`、`/api/v1/sync/status`、`/api/v1/observations?sour
 
 - 复位后到首次 SNTP 对时之间（本次约 17 s）的批次仍带着 RTC 偏慢的 `ts`，会被服务端如实标「补传·偏移秒数」；对时后下一批自动校准——不需要再停采集重开会话，也不再污染后续数据。
 - SNTP 把时钟向后步进时（本机部署未见），`ts` 会跟随后退同一幅度，串口 `[clock] … shift=-N ms` 可见；不伪造单调性。
-- 尚未复核：10 min 周期重对的 `sync#` 递增与 `shift` 量级（建议 >10 min 后回看串口/`/sync/status`）。
+- 10 min 周期重对已复核（2027-01-01 22:41 串口常驻抓取，`dtr/rts=False` 未触发复位）：`sync#=1`（22:20:53，`shift=+94541 ms`）→ `sync#=2`（22:20:56，`shift=+9 ms`）→ 22:40:56 `sync#=4`，`[clock] time base re-anchored: epoch=1798814457188 ms shift=+8 ms (SNTP syncs=4)`；10 min 漂移仅 8 ms，重锚只在批次边界生效，前后实时上传保持 `backfilled=false`（22:42 最新批次 `received_at − ts_ms ≈ 1.19 s`）。
 - 物断网（关 WiFi）现场验收仍未做：本修复只为它提供可信的时间口径；步骤见 `docs/offline_sync_week14.md` §5。
