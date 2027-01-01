@@ -255,9 +255,10 @@ if (!manual_tick && !periodic_paused && s_wifi_connected) {
 
 - 接手任务的第一拍会 `s_upload_count = 0`，丢弃未满的周期窗口，避免周期数据混进 manual 批次。
 - 暂停窗口结束（或手动「恢复周期」）的那一拍同样丢窗口，理由相同：不把暂停前后的样本缝进同一批。
-- 时间戳按**会话**锚定：`s_base_timestamp_ms` 在会话首个样本处锚定，`timestamp_ms = 锚点 + 样本序号 × 10 ms`；
-  闸门"由关变开"即视为新会话（`s_sample_count = 0` → 重新锚定）。否则板子空闲时被任务唤起会沿用上一次会话的
-  样本序号，时间戳落到过去，被服务端以 `ts_ms is older than the task creation time` 拒收（实测复现并已修，见
+- 时间戳 = 单调钟映射到墙钟（`clock_map_rebase_locked()`，2027-01-01 起）：`timestamp_ms = offset + esp_timer_get_time()/1000`，
+  offset 在 SNTP 对时成功与新会话首样本处重算；不再用「会话锚点 + 样本序号 × 10 ms」合成（会随采样节奏漂移，
+  见 `docs/clock_sync_fix_work_log.md`）。闸门"由关变开"仍视为新会话（`s_sample_count = 0` → 重刷映射与上传窗口），
+  板子空闲后被任务唤起也不会再出现「时间戳落到过去被服务端拒收」（旧配方/修复过程见
   `docs/manual_capture_task_work_log.md` §7.4）。
 - **时间戳与新鲜度判据**（与上一条同源但原因不同）：服务端只在 `ts_ms` 看起来是**真实 epoch**
   （≥ `EPOCH_SANE_MS` = `1600000000000`，即 2020-09-13）时才做 `ts_ms < 任务创建时间 - 5 s` 的回放检查。

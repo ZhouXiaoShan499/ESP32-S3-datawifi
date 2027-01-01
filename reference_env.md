@@ -102,6 +102,7 @@ python server/test_faults.py
 
 | 日期 | 待补项 | 外部条件 | 参考环境复现方式 / 证据 | 结论 | 登记人 |
 |---|---|---|---|---|---|
+| 2027-01-01 | 第 14 周：真机时钟与时间戳口径（实时上传被误标「补传」） | 现场真板 + 学校 VPS | 修复 `main/main.c`：SNTP 本次开机必须真对过时、10 min 周期重对、首请求不白等；样本 `ts` 改单调钟→墙钟映射（对时后自动重锚，不重开会话）。重编 `BUILD_EXIT=0`（1,601,168 B，SHA-256 `cb16b48b…`，`fw_build=Jan  1 2027 22:19:07`），`flash_idf.bat COM3` `FLASH_EXIT=0`、`Hash of data verified`；串口 `SNTP time synchronized … sync#=1` → `[clock] time base re-anchored shift=+94541 ms`；VPS 实测 `time_basis=device / backfilled=false`、`received_at − ts ≈ 1.2 s`；详见 `docs/clock_sync_fix_work_log.md` | **已修复并上板验证**；物理断网（关 WiFi）验收与 10 min 周期重对复核仍待做 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 14 周：断网告知 + 恢复补传（服务端 / HTTP 口径） | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md` D1–D10 PASS；`server/demo_sync.py`；`python server/test_sync.py`（11 组）；`python server/e2e_ui_check.py`（293 项 PASS） | 服务端 / 页面 / 模拟板端 HTTP 已复现；板端 LCD、SPIFFS/SD outbox 真机待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 15 周：重复 / 迟到 / 过期 / 乱序 / 故障归属 | 真板时序难稳定复现 | `python server/test_faults.py`（F01–F14 全通过，确定性固定时钟）；`docs/joint_test_week15.md`；`python server/test_reminders.py`（19 项） | 确定性故障矩阵已复现并修复真实问题（F08 迟到复活任务等）；固件 `expires_at` 上板行为、真实 `applied_at_ms` 回执待补 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 13 周：外网不可达时本地推理 / 语音 / Agent 回退 | 外网隔离 | `python server/e2e_offline_check.py`（5 项 PASS）；`docs/runtime_capabilities_week13.md` | 已复现（近端边缘主机，**不是端侧推理**）；目标端推理接入记录仍待补 | ZhouXiaoShan499 |
@@ -110,7 +111,7 @@ python server/test_faults.py
 | 2026-12-30 | 第 16 周：真实同伴测试（5 场景） | 自愿成年同伴 1 位（≥18 岁，匿名 P01） | `docs/usability/round2/sessions.csv`（P01 5 行）+ `obs_P01.md`；`python server/usability_metrics.py --report docs/usability_week16_report.md`：完成率 4/5、首次 4/5、状态理解 5/5、误触发 0/5、恢复 1/1、等待中位数 189 s（wait_s 由页面时间戳推算，非秒表）；证据与 VPS 记录逐条核对（task c7107342fb82 / db1fb3b8a0d9 / 11a19ba5…c70b、photo #31、inquiry c3f767f2…、trace ob-0be59597…→#3562、reminders v1/v2） | **已采集 n=1**（真板 `esp32s3-eye-0001` + 学校 VPS，参与者本人操作）；暴露 E4（断网时任务卡未提示离线/待补传）、E5（outbox 丢弃 109）；样本小不可外推，建议补第 2 位 | ZhouXiaoShan499 |
 | 2026-12-21 | 第 18 周：正常任务 + 异常恢复 + 版本/运行位置/数据来源 | 现场无真板 | `docs/acceptance_week18/run_local_ref_20261221-111357.md`（27 PASS / 0 FAIL / 1 INFO：板端固件自报待上板） | 参考环境验收通过；真机现场验收（`--label site_run`）待补 | ZhouXiaoShan499 |
 | 待现场 | 物理拔网线 → 板端重连 → 首轮补传 | 现场网线 / 路由器 | 不可由注入替代（注入只在服务端拒绝请求） | **待补**（现场按 `docs/acceptance_week18/README.md` §2 执行） | — |
-| 待现场 | 真机按键 / LCD / 板端 outbox 落盘与断电恢复 | ESP32-S3-EYE 开发板 | 不可替代 | **待补**（`week18-rc1` 已重编并烧录 **COM3** 成功：2026-12-30 `BUILD_EXIT=0` / `FLASH_EXIT=0`、`Hash of data verified`，bin 1,600,320 B SHA-256 `fa5512f6…`；上电后上传 201 与 `POST /sync/report` 201 正常，LCD / outbox 落盘 / 断电恢复现场观测未做） | — |
+| 待现场 | 真机按键 / LCD / 板端 outbox 落盘与断电恢复 | ESP32-S3-EYE 开发板 | 不可替代 | **待补**（`week18-rc1` 已重编并烧录 **COM3** 成功：2026-12-30 `BUILD_EXIT=0` / `FLASH_EXIT=0`、`Hash of data verified`，bin 1,600,320 B SHA-256 `fa5512f6…`；2027-01-01 时钟补修重烧 1,601,168 B SHA-256 `cb16b48b…`（`fw_build=Jan  1 2027 22:19:07`）；上电后上传 201 与 `POST /sync/report` 201 正常，LCD / outbox 落盘 / 断电恢复现场观测未做） | — |
 | 待补 | 目标端（端侧）推理接入记录 | 端侧运行时 / 模型部署 | 不可替代，不得以近端推理或模拟输出充数 | **未完成**（如实保留「近端边缘验证，目标设备验收待补」） | — |
 | 待补 | 真实 GNSS 定位源 | GNSS 模块（未配） | 不可替代 | **未完成**（现状：AP 登记派生位置源） | — |
 | 待补 | 4G 双链路切换 | 4G 模组（未配） | 未实现，不可替代 | **未完成**（仅 `switching_notice` 展示提示，不宣称通过） | — |

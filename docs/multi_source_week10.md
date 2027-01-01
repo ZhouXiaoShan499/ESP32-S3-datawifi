@@ -153,7 +153,7 @@ CREATE INDEX IF NOT EXISTS idx_obs_device_source
 | 源 | ok 判据 | detail / metrics |
 |---|---|---|
 | `network` | `s_wifi_connected`（拿到 L3 IP） | RSSI（`esp_wifi_sta_get_ap_info`）、IP、`link_up` |
-| `clock` | `s_time_synced`（SNTP 已过 `SNTP_MIN_VALID_EPOCH_S`） | `epoch_s`、`synced` |
+| `clock` | `s_time_synced`（本次开机 SNTP 真的同步过：`time()` 过 `SNTP_MIN_VALID_EPOCH_S` 且 `s_sntp_sync_count > 0`；复位后 RTC 残留的有效纪元不算，2027-01-01 收紧） | `epoch_s`、`synced` |
 | `imu` | `s_accel != NULL`（I2C 探测 + WHO_AM_I + 唤醒 + 量程都过了） | `initialized`、`read_errors` 累计 |
 
 四个实现要点：

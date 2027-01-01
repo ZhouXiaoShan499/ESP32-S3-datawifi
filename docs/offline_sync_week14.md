@@ -53,6 +53,15 @@
 - 状态栏：`SD:OK 100Hz:OK Live:OFF`；有离线待发时末位变为 `OUT:N`（待发条数）；直播中优先 `Live:ON`。
 - 闭环：离线触发不再 `LOOP:NO NET`，而是入队并显示 `LOOP:QUEUED`（outbox 不可用才回退 `LOOP:NO NET`）。
 
+### 3.5 时钟与样本时间戳（2027-01-01 补修）
+
+现场暴露两处会把「原观测时间 / 补传延迟」带偏的问题，已修（详见 [`docs/clock_sync_fix_work_log.md`](clock_sync_fix_work_log.md)）：
+
+- **时间戳不再按样本序号合成**：旧实现 `ts_ms = 会话锚点 + 样本序号 × 10 ms`。采样循环实际节奏略慢于 100 Hz（实测 4 h 落后 23.5 s），超过 `BACKFILL_FLAG_S`(15 s) 后**每条实时上传都被标「补传」**；开机 SNTP 未同步时锚到 1970、软件复位后 RTC 带回偏慢纪元（96 s）也会整段会话都错。现在 `ts_ms = s_clock_offset_ms + esp_timer_get_time()/1000`，偏移在 SNTP 对时成功与新会话首样本处重算（SNTP 重锚等到周期批次边界再生效，避免同一批 `t_ms` 里跳变）。
+- **必须「本次开机真的对过时」才算已同步**：`refresh_time_str()` / 时钟观测 `synced` 改为 `time() ≥ 2020 且 s_sntp_sync_count > 0`——复位后 RTC 带回的有效纪元不再被当成已同步；此时 `sntp_sync_task` 会重新对时，首次请求不再白等 10 s（`esp_netif_sntp_init(start=false)` 后立刻 `esp_netif_sntp_start()`）。
+- **周期重对**：`sntp_set_sync_interval(SNTP_RESYNC_INTERVAL_MS = 10 min)`（lwIP 默认 1 h，慢钟 1 h 能漂 ~6 s）；任务侧连续 3 个周期没对上判失联并强制重新发起。
+- **串口可观测**：`SNTP time synchronized: … sync#=n`、`[clock] time base anchored/re-anchored ... shift=±N ms`；`[obs] clock ok=0/1` 与 `epoch` 如实反映是否已对时。正常实时上传应为 `time_basis=device`、`backfilled=false`（补传延迟 ≈ 1 s）。
+
 ## 4. Web 前端（server/static/*）
 
 新增第 12 个分区「离线与补传」（`#tab=sync`）：
@@ -66,7 +75,7 @@
 
 ## 5. 真机验收步骤（第 14 周）
 
-准备：`python server/main.py`（或 VPS 部署），页面打开「离线与补传」分区，板子上电联网后确认出现板端同步报告（`reconnect/periodic`）。
+准备：`python server/main.py`（或 VPS 部署），页面打开「离线与补传」分区，板子上电联网后确认出现板端同步报告（`reconnect/periodic`）。**先确认时钟口径**：串口有 `SNTP time synchronized … sync#=1` 与 `[clock] time base re-anchored … shift=…`，页面/`/api/v1/uploads` 上实时批次 `time_basis=device`、`backfilled=false`（`received_at − ts_ms` ≈ 1 s）。若实时上传已标「补传」，先查时钟（见 §3.5），否则断网后的补传延迟分不清真假。
 
 1. **断网明确告知（页面侧注入）**
    - `POST /api/v1/sync/inject {"device_id":"<id>","mode":"offline","duration_s":120,"reason":"验收断网"}`（或页面下拉「模拟断网」点注入）。
@@ -106,6 +115,6 @@ python server/test_sync.py          # 服务端离线补传 12 组断言（含 E
 python server/e2e_ui_check.py       # 无头浏览器 UI 全量自检（含离线与补传分区）
 python server/test_sources.py && python server/test_context.py && python server/test_events.py
 python server/check_secrets.py
-# 固件（ESP-IDF v5.4.4）
+# 固件（ESP-IDF v5.4.3）
 build_idf.bat                       # 增量编译，确认 BUILD_EXIT=0
 ```
